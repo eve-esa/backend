@@ -1,9 +1,12 @@
-"""A streamed agentic turn that does not reach the normal end still stores its latencies.
+"""Latencies of a streamed agentic turn that does not reach the normal end.
 
-Before this, only the normal end wrote ``metadata.latencies``. A turn cut by the
-deadline, the first-answer budget, an error or a Stop stored none, so after a
-reload the frontend fell back to the trace span and showed a shorter turn than
-the one the user waited for.
+A turn cut by the deadline, the first-answer budget or an error stores
+``metadata.latencies`` with the wall time since the turn started, so a reload
+shows how long the user waited, not the span of the trace. A user Stop stores
+none.
+
+Setup takes ``_SETUP_S`` on the manual clock, so a total measured from the
+start of generation instead of the start of the turn fails.
 """
 
 import asyncio
@@ -29,6 +32,19 @@ from tests.test_stop_before_first_token import (  # noqa: F401 (turn is a fixtur
 
 _RUNNER = "src.services.agents.core.runner"
 _QUERY = "where is my private field site"
+_SETUP_S = 3
+
+
+def _setup(clock, raise_exc=None):
+    """``_build_tools`` that takes ``_SETUP_S`` on ``clock``, then returns or raises."""
+
+    async def build(*args, **kwargs):
+        clock.advance(_SETUP_S)
+        if raise_exc is not None:
+            raise raise_exc
+        return []
+
+    return AsyncMock(side_effect=build)
 
 
 def _tool_call():
@@ -111,6 +127,7 @@ def _last_persist(persist: AsyncMock) -> dict:
 
 
 async def _run(graph, clock, persist, **overrides):
+    overrides.setdefault("_build_tools", _setup(clock))
     with (
         patch(f"{_RUNNER}.time.perf_counter", clock),
         _patched_runner(
@@ -129,6 +146,7 @@ async def _cut(graph, clock, persist, *, stop: bool, after_park=None):
         patch(f"{_RUNNER}.time.perf_counter", clock),
         _patched_runner(
             _build_react_graph=MagicMock(return_value=graph),
+            _build_tools=_setup(clock),
             persist_message_state=persist,
         ),
     ):
@@ -161,8 +179,9 @@ async def test_the_deadline_stores_the_wall_time_of_the_turn(turn, monkeypatch):
     row = await Message.find_by_id_on_primary(message.id)
     assert row.stopped is False
     assert row.metadata["error"]["code"] == "timeout"
-    total = row.metadata["latencies"]["total_latency"]
-    assert 0.25 <= total < 5
+    latencies = row.metadata["latencies"]
+    assert 0.25 <= latencies["total_latency"] < 1.0
+    assert latencies["generation_latency"] <= latencies["total_latency"]
 
 
 async def test_a_cancel_during_a_model_call_stores_the_time_since_the_start():
@@ -174,7 +193,7 @@ async def test_a_cancel_during_a_model_call_stores_the_time_since_the_start():
     await _cut(graph, clock, persist, stop=False, after_park=lambda: clock.advance(300))
 
     kwargs = _last_persist(persist)
-    assert kwargs["latencies"]["total_latency"] == 330
+    assert kwargs["latencies"]["total_latency"] == _SETUP_S + 330
     assert kwargs["latencies"]["generation_latency"] == 330
     assert kwargs["error"]["type"] == "CancelledError"
     assert kwargs["stopped"] is False
@@ -196,7 +215,8 @@ async def test_the_budget_timeout_stores_latencies_and_the_trace():
     kwargs = _last_persist(persist)
     assert kwargs["error"]["code"] == "timeout"
     assert kwargs["error"]["type"] == "_AgenticBudgetTimeout"
-    assert kwargs["latencies"]["total_latency"] == 6 + past
+    assert kwargs["latencies"]["total_latency"] == _SETUP_S + 6 + past
+    assert kwargs["latencies"]["generation_latency"] == 6 + past
     assert kwargs["trace"]
 
 
@@ -218,14 +238,34 @@ async def test_an_error_mid_turn_stores_latencies_and_the_trace():
     kwargs = _last_persist(persist)
     assert kwargs["error"]["type"] == "RuntimeError"
     assert kwargs["error"]["message"] == "upstream exploded"
-    assert kwargs["latencies"]["total_latency"] == 7
+    assert kwargs["latencies"]["total_latency"] == _SETUP_S + 7
+    assert kwargs["latencies"]["generation_latency"] == 7
     assert kwargs["trace"]
 
 
-# ─── 4. Stop during a tool ────────────────────────────────────────────────────
+async def test_an_error_during_setup_stores_the_setup_time():
+    clock = _ManualClock()
+    graph = _Graph(clock, [])
+    persist = AsyncMock()
+
+    events = await _run(
+        graph,
+        clock,
+        persist,
+        _build_tools=_setup(clock, raise_exc=RuntimeError("tools down")),
+    )
+
+    assert events[-1]["type"] == "error"
+    kwargs = _last_persist(persist)
+    assert kwargs["error"]["type"] == "RuntimeError"
+    assert kwargs["latencies"]["total_latency"] == _SETUP_S
+    assert kwargs["latencies"]["generation_latency"] == 0.0
 
 
-async def test_a_stop_during_a_tool_keeps_the_stop_and_adds_latencies():
+# ─── 4. A user Stop stores no latencies ───────────────────────────────────────
+
+
+async def test_a_stop_during_a_tool_keeps_the_stop_and_stores_no_latencies():
     clock = _ManualClock()
     graph = _Graph(
         clock, [(8, _tool_call()), (2, _tool_result()), (0, _tool_call())], hang=True
@@ -238,10 +278,10 @@ async def test_a_stop_during_a_tool_keeps_the_stop_and_adds_latencies():
     assert kwargs["stopped"] is True
     assert kwargs["error"] is None
     assert kwargs["trace"]
-    assert kwargs["latencies"]["total_latency"] == 22
+    assert kwargs.get("latencies") is None
 
 
-async def test_a_stop_seen_between_chunks_adds_latencies():
+async def test_a_stop_seen_between_chunks_stores_no_latencies():
     """The cancel channel set the event: the loop stops at the next chunk."""
     clock = _ManualClock()
     graph = _Graph(
@@ -254,6 +294,7 @@ async def test_a_stop_seen_between_chunks_adds_latencies():
         patch(f"{_RUNNER}.time.perf_counter", clock),
         _patched_runner(
             _build_react_graph=MagicMock(return_value=graph),
+            _build_tools=_setup(clock),
             persist_message_state=persist,
         ),
     ):
@@ -268,7 +309,25 @@ async def test_a_stop_seen_between_chunks_adds_latencies():
     kwargs = _last_persist(persist)
     assert kwargs["stopped"] is True
     assert kwargs["trace"]
-    assert kwargs["latencies"]["total_latency"] == 15
+    assert kwargs.get("latencies") is None
+
+
+async def test_a_stop_does_not_build_latencies():
+    clock = _ManualClock()
+    graph = _Graph(
+        clock, [(8, _tool_call()), (2, _tool_result()), (0, _tool_call())], hang=True
+    )
+    persist = AsyncMock()
+    builder = MagicMock(side_effect=ValueError("boom"))
+
+    with patch(f"{_RUNNER}._build_agentic_latencies", builder):
+        await _cut(graph, clock, persist, stop=True)
+
+    builder.assert_not_called()
+    kwargs = _last_persist(persist)
+    assert kwargs["stopped"] is True
+    assert kwargs.get("latencies") is None
+    assert kwargs["trace"]
 
 
 # ─── 5. Latencies never mask the original outcome ─────────────────────────────
@@ -295,22 +354,21 @@ async def test_a_latency_failure_does_not_replace_the_error(caplog):
     assert kwargs["error"]["type"] == "RuntimeError"
     assert kwargs["latencies"] is None
     assert kwargs["trace"]
-    # 6. No user text in the new log line, not even through the exception.
+    # No user text in the log line, not even through the exception.
     assert "Could not build the latencies" in caplog.text
     assert _QUERY not in caplog.text
 
 
-async def test_a_latency_failure_does_not_lose_the_stop():
+async def test_a_latency_failure_does_not_lose_the_deadline_cut():
     clock = _ManualClock()
-    graph = _Graph(
-        clock, [(8, _tool_call()), (2, _tool_result()), (0, _tool_call())], hang=True
-    )
+    graph = _Graph(clock, [(10, _tool_call()), (20, _tool_result())], hang=True)
     persist = AsyncMock()
 
     with patch(f"{_RUNNER}._build_agentic_latencies", side_effect=ValueError("boom")):
-        await _cut(graph, clock, persist, stop=True)
+        await _cut(graph, clock, persist, stop=False)
 
     kwargs = _last_persist(persist)
-    assert kwargs["stopped"] is True
+    assert kwargs["stopped"] is False
+    assert kwargs["error"]["type"] == "CancelledError"
     assert kwargs["latencies"] is None
     assert kwargs["trace"]

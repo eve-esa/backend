@@ -3681,13 +3681,33 @@ async def generate_answer_agentic_stream_helper(
             "generated_model_name": resolve_generated_model_name(endpoint_metadata),
         }
 
-    # Bound before the try: a turn cut by a Stop, the deadline or an error
-    # still stores how long it ran (``_cut_turn_latencies``).
+    # Bound before the try: a turn cut by the deadline, the first-answer budget
+    # or an error still stores how long it ran (``_cut_turn_latencies``). A
+    # user Stop stores none: the UI ignores them and the back office figures
+    # keep to turns that ran to an end the user did not choose.
     setup_latencies: Dict[str, float] = {}
     gen_start: Optional[float] = None
     node_latencies: Dict[str, float] = {}
     first_token_latency: Optional[float] = None
     fallback = _FallbackUse()
+
+    def _turn_latencies(
+        total_latency: float, generation_latency: float
+    ) -> Dict[str, Any]:
+        """``metadata.latencies`` of the turn, for the normal end and a cut alike."""
+        return fallback.merge_latencies(
+            _merge_retrieval_latencies(
+                _build_agentic_latencies(
+                    total_latency=total_latency,
+                    generation_latency=generation_latency,
+                    node_latencies=node_latencies,
+                    setup_latencies=setup_latencies,
+                    first_token_latency=first_token_latency,
+                    include_first_token=True,
+                ),
+                rag_tool_names,
+            )
+        )
 
     def _cut_turn_latencies() -> Optional[Dict[str, Any]]:
         """``metadata.latencies`` of a turn that did not reach the normal end.
@@ -3698,20 +3718,9 @@ async def generate_answer_agentic_stream_helper(
         """
         try:
             now = time.perf_counter()
-            return fallback.merge_latencies(
-                _merge_retrieval_latencies(
-                    _build_agentic_latencies(
-                        total_latency=now - total_start,
-                        generation_latency=(
-                            now - gen_start if gen_start is not None else 0.0
-                        ),
-                        node_latencies=node_latencies,
-                        setup_latencies=setup_latencies,
-                        first_token_latency=first_token_latency,
-                        include_first_token=True,
-                    ),
-                    rag_tool_names,
-                )
+            return _turn_latencies(
+                now - total_start,
+                now - gen_start if gen_start is not None else 0.0,
             )
         except Exception as exc:
             logger.warning(
@@ -4202,7 +4211,6 @@ async def generate_answer_agentic_stream_helper(
                                 output=_answer_text(),
                                 documents=cancel_documents,
                                 use_rag=cancel_use_rag,
-                                latencies=_cut_turn_latencies(),
                                 trace=trace_entries or None,
                                 artifact_ids=_collected_artifact_ids(),
                                 **_citation_fields(),
@@ -4454,19 +4462,7 @@ async def generate_answer_agentic_stream_helper(
             answer = ""
         total_latency = time.perf_counter() - total_start
 
-        latencies = fallback.merge_latencies(
-            _merge_retrieval_latencies(
-                _build_agentic_latencies(
-                    total_latency=total_latency,
-                    generation_latency=gen_latency,
-                    node_latencies=node_latencies,
-                    setup_latencies=setup_latencies,
-                    first_token_latency=first_token_latency,
-                    include_first_token=True,
-                ),
-                rag_tool_names,
-            )
-        )
+        latencies = _turn_latencies(total_latency, gen_latency)
 
         if answer:
             answer_node = current_node or "agent"
@@ -4561,6 +4557,7 @@ async def generate_answer_agentic_stream_helper(
         if final_emitted or (isinstance(exc, GeneratorExit) and not stop):
             raise
         logger.info("Agentic generation cancelled")
+        cut_latencies = None if stop else _cut_turn_latencies()
         if step_frames is not None:
             # Same worker Stop: the route cancelled this task mid-call.
             step_frames.cancel_pending()
@@ -4571,7 +4568,7 @@ async def generate_answer_agentic_stream_helper(
             output=_answer_text(),
             documents=cancelled_documents,
             use_rag=cancelled_use_rag,
-            latencies=_cut_turn_latencies(),
+            latencies=cut_latencies,
             trace=trace_entries or None,
             stopped=stop,
             error=None if stop else build_error_payload(exc),
@@ -4588,6 +4585,9 @@ async def generate_answer_agentic_stream_helper(
         return
 
     except TimeoutError as exc:
+        # Taken first: the policy write and the link rewrite below are not
+        # part of the turn.
+        cut_latencies = _cut_turn_latencies()
         logger.warning("Agentic generation timed out: %s", exc)
         _record_endpoint_failure(endpoint_metadata, exc)
         await persist_policy_event(
@@ -4602,6 +4602,9 @@ async def generate_answer_agentic_stream_helper(
         answer = await _rewrite_file_links()
         error_info = build_error_payload(exc)
         timeout_documents, timeout_use_rag = _retrieval_state()
+        if step_frames is not None:
+            # A call in flight is stored as cut, as on the deadline path.
+            step_frames.cancel_pending()
         with contextlib.suppress(Exception):
             await persist_message_state(
                 message_id,
@@ -4609,7 +4612,7 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=timeout_documents,
                 use_rag=timeout_use_rag,
-                latencies=_cut_turn_latencies(),
+                latencies=cut_latencies,
                 trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
@@ -4628,6 +4631,7 @@ async def generate_answer_agentic_stream_helper(
             yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
 
     except Exception as exc:
+        cut_latencies = _cut_turn_latencies()
         logger.error("Agentic streaming error: %s", exc)
         _record_endpoint_failure(endpoint_metadata, exc)
         await persist_policy_event(
@@ -4642,6 +4646,8 @@ async def generate_answer_agentic_stream_helper(
         held_events = _held_token_events()
         answer = _answer_text()
         error_documents, error_use_rag = _retrieval_state()
+        if step_frames is not None:
+            step_frames.cancel_pending()
         with contextlib.suppress(Exception):
             await persist_message_state(
                 message_id,
@@ -4649,7 +4655,7 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=error_documents,
                 use_rag=error_use_rag,
-                latencies=_cut_turn_latencies(),
+                latencies=cut_latencies,
                 trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
