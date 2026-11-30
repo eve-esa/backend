@@ -237,6 +237,7 @@ APP_ENVIRONMENT=dev
 | `SANDBOX_IDLE_TTL_S` | No | Seconds a conversation sandbox stays up after its last turn (default `600`). |
 | `SANDBOX_MAX_LIFETIME_S` | No | AgentCore hard session cap in seconds (default `3600`, maximum `28800`). |
 | `SANDBOX_REAPER_INTERVAL_S` | No | How often a worker looks for idle sandboxes (default `30`). |
+| `SANDBOX_COMMAND_TIMEOUT_S` | No | Longest AgentCore shell command in seconds (default `240`, maximum `270`, invalid, zero or negative uses `240`). |
 | `SANDBOX_AGENTCORE_REGION` | For AgentCore | AWS region of the code interpreter. |
 | `SANDBOX_AGENTCORE_IDENTIFIER` | No | AgentCore interpreter id (default `aws.codeinterpreter.v1`). |
 | `SANDBOX_OPENSANDBOX_DOMAIN` | For OpenSandbox | OpenSandbox domain. |

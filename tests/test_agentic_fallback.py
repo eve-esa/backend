@@ -2355,8 +2355,9 @@ class TestSandbox:
             session = await open_sandbox()
             await close_sandbox(session)
 
-        # The session only sets the retry policy (one attempt, so a timed out
-        # executeCommand is not sent again). Credentials stay on the default chain.
+        # The session only adds the no-resend rule for a timed out command
+        # (tests/test_sandbox_command_timeout.py). Credentials stay on the
+        # default chain.
         boto3_session = created[0].pop("boto3_session")
         assert created == [
             {
@@ -2365,9 +2366,7 @@ class TestSandbox:
                 "session_timeout_seconds": 3600,
             }
         ]
-        assert boto3_session._session.get_default_client_config().retries == {
-            "total_max_attempts": 1
-        }
+        assert boto3_session is not None
         assert sandbox.uploads == [[("/skills/eo/SKILL.md", b"hello skill")]]
         assert sandbox.closed == 1
         assert names == ["_open_sync", "close"]

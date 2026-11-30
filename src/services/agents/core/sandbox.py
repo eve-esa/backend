@@ -48,8 +48,16 @@ _AGENTCORE_READ_TIMEOUT_S = 300
 _COMMAND_TIMEOUT_MARGIN_S = 30
 _COMMAND_TIMEOUT_MAX_S = _AGENTCORE_READ_TIMEOUT_S - _COMMAND_TIMEOUT_MARGIN_S
 _COMMAND_TIMEOUT_DEFAULT_S = 240
-# What AgentCoreSandbox.execute returns when the data plane read times out.
-_READ_TIMEOUT_OUTPUT = "Error executing command: Read timeout on endpoint URL"
+# AgentCoreSandbox.execute turns any exception into this prefix plus its text.
+# A read timeout reads "Read timeout on endpoint URL" (botocore, before the
+# reply) or "...: Read timed out." (urllib3, while the reply stream is read).
+# tests/test_sandbox_command_timeout.py raises both through the real classes.
+_COMMAND_ERROR_PREFIX = "Error executing command: "
+_READ_TIMEOUT_TEXTS = ("Read timeout on endpoint URL", "Read timed out.")
+# Exit codes of a command GNU ``timeout`` stopped: SIGTERM, then SIGKILL.
+_COMMAND_TIMEOUT_EXIT_CODES = (124, 137)
+_INVOKE_EVENT = "bedrock-agentcore.InvokeCodeInterpreter"
+_COMMAND_CALL_KEY = "eve_sandbox_command_call"
 _DEFAULT_OPENSANDBOX_IMAGE = "python:3.12"
 _SKILLS_PREFIX = "/skills/"
 _CONVERSATION_HISTORY = "/conversation_history/"
@@ -399,23 +407,51 @@ def _agentcore_session_ended(exc: BaseException) -> bool:
     )
 
 
+def _tag_command_call(params: dict, context: dict, **_kwargs: Any) -> None:
+    """Mark an ``InvokeCodeInterpreter`` request that runs a shell command."""
+    context[_COMMAND_CALL_KEY] = params.get("name") == "executeCommand"
+
+
+def _no_resend_of_a_timed_out_command(
+    caught_exception: Optional[BaseException] = None,
+    request_dict: Optional[dict] = None,
+    **_kwargs: Any,
+) -> None:
+    """Stop botocore from sending a timed out shell command again.
+
+    Raising the caught error ends the retry loop with it, as when no retry
+    is left. Every other call and error keeps the client's retries.
+    """
+    from botocore.exceptions import ReadTimeoutError
+
+    context = (request_dict or {}).get("context") or {}
+    if context.get(_COMMAND_CALL_KEY) and isinstance(
+        caught_exception, ReadTimeoutError
+    ):
+        raise caught_exception
+
+
 def _agentcore_boto3_session() -> Any:
-    """A boto3 session whose AgentCore clients send each call once.
+    """A boto3 session whose AgentCore clients never resend a timed out command.
 
     ``executeCommand`` is not idempotent, and botocore retries a read timeout
     by sending the command again: three attempts of 300 seconds kept one
-    tool call waiting 900 seconds. The client keeps its own read timeout,
-    since a config passed to ``client()`` wins over the session default only
-    for the keys it sets. ``total_max_attempts`` counts the first call, while
-    ``max_attempts`` counts retries only.
+    tool call waiting 900 seconds. Only that case loses its retries.
+    Start, Get, Stop, ``writeFiles``, ``readFiles`` and a throttled command
+    still retry, since ``InvokeCodeInterpreter`` is throttled per account.
+    The handlers sit on this session, so every client built from it has
+    them, and each sandbox gets its own session.
     """
     import boto3
     import botocore.session
-    from botocore.config import Config
 
-    core = botocore.session.get_session()
-    core.set_default_client_config(Config(retries={"total_max_attempts": 1}))
-    return boto3.Session(botocore_session=core)
+    botocore_session = botocore.session.get_session()
+    events = botocore_session.get_component("event_emitter")
+    events.register_first(f"before-parameter-build.{_INVOKE_EVENT}", _tag_command_call)
+    events.register_first(
+        f"needs-retry.{_INVOKE_EVENT}", _no_resend_of_a_timed_out_command
+    )
+    return boto3.Session(botocore_session=botocore_session)
 
 
 def _agentcore_client(region: str, identifier: str, sandbox_id: str) -> Any:
@@ -818,42 +854,122 @@ def _replace_path_token(command: str, prefix: str, root: str) -> str:
     return pattern.sub(lambda _match: root, command)
 
 
-def _read_timeout_message(limit: int) -> str:
+_DO_NOT_REPEAT = (
+    "Do not run the same command again. Split the work into shorter steps, "
+    "or run it in the background with its output written to a file and "
+    "read that file later."
+)
+
+
+def _timeout_advice(limit: int, cap: int) -> str:
+    if limit >= cap:
+        return (
+            f"The command was stopped at the sandbox limit of {cap} seconds. "
+            f"{_DO_NOT_REPEAT}"
+        )
+    return (
+        f"The command was stopped at its timeout of {limit} seconds "
+        f"(the sandbox limit is {cap} seconds). {_DO_NOT_REPEAT} "
+        f"If it only needs more time, give a longer timeout, up to {cap} seconds."
+    )
+
+
+def _read_timeout_message(cap: int) -> str:
     return (
         f"Error: the sandbox did not answer within {_AGENTCORE_READ_TIMEOUT_S} "
-        f"seconds and the command was abandoned. It may still be running. "
-        f"Commands are stopped after {limit} seconds: run longer work in the "
-        "background and check on it instead of repeating the command."
+        "seconds and the command was abandoned. It may still be running.\n"
+        f"Commands are stopped at the sandbox limit of {cap} seconds. {_DO_NOT_REPEAT}"
     )
+
+
+def _is_read_timeout(output: str) -> bool:
+    if not output.startswith(_COMMAND_ERROR_PREFIX):
+        return False
+    detail = output[len(_COMMAND_ERROR_PREFIX) :]
+    return any(text in detail for text in _READ_TIMEOUT_TEXTS)
+
+
+class _HideCommandFilter(logging.Filter):
+    """Drop the command from the library's own error lines.
+
+    ``AgentCoreSandbox.execute`` logs ``command[:80]`` when a call fails. A
+    command can carry user text, so the argument is replaced, the line kept.
+    """
+
+    _MESSAGES = (
+        "Error executing command: %s",
+        "AgentCore session expired while executing command: %s",
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg in self._MESSAGES:
+            record.args = ("<command hidden>",)
+        return True
+
+
+def _hide_library_command_logs() -> None:
+    library_logger = logging.getLogger("langchain_agentcore_codeinterpreter.sandbox")
+    if not any(isinstance(f, _HideCommandFilter) for f in library_logger.filters):
+        library_logger.addFilter(_HideCommandFilter())
 
 
 def _cap_command_timeout(backend: Any) -> Any:
     """Give every AgentCore ``execute`` a timeout no longer than the cap.
 
-    No timeout, or zero, becomes ``SANDBOX_COMMAND_TIMEOUT_S``. A longer one
-    is cut to it. ``AgentCoreSandbox`` then stops the command inside the
-    sandbox and adds "Command timed out after N seconds." to the output.
-    A data plane read timeout, if one still happens, comes back as a single
-    clear error. Nothing here logs the command.
+    No timeout, zero or a negative one becomes ``SANDBOX_COMMAND_TIMEOUT_S``.
+    A longer one is cut to it and the model is told. ``AgentCoreSandbox``
+    stops the command inside the sandbox and adds "Command timed out after
+    N seconds." on exit 124. Exit 137 (SIGKILL after the grace period) gets
+    the same sentence here. Either way the model then reads one line telling
+    it not to repeat the command. A data plane read timeout comes back as a
+    single clear error with the same advice. Nothing here logs the command.
     """
     original = getattr(backend, "execute", None)
     if original is None:
         return backend
+    _hide_library_command_logs()
 
     def execute(
-        command: str, *args: Any, timeout: Optional[int] = None, **kwargs: Any
+        command: str, *args: Any, timeout: Optional[float] = None, **kwargs: Any
     ):
         cap = sandbox_command_timeout_s()
-        limit = cap if not timeout or timeout <= 0 or timeout > cap else int(timeout)
+        requested = timeout if timeout and timeout > 0 else None
+        limit = cap if requested is None else min(max(1, int(requested)), cap)
+        started = time.monotonic()
         result = original(command, *args, timeout=limit, **kwargs)
+        elapsed = time.monotonic() - started
         output = getattr(result, "output", None)
-        if (
-            getattr(result, "exit_code", None) == 1
-            and isinstance(output, str)
-            and output.startswith(_READ_TIMEOUT_OUTPUT)
+        if not isinstance(output, str):
+            return result
+        exit_code = getattr(result, "exit_code", None)
+        sandbox_id = getattr(backend, "id", "") or ""
+        note = f"Command timed out after {limit} seconds."
+        if exit_code == 1 and _is_read_timeout(output):
+            logger.warning(
+                "sandbox.command_read_timeout sandbox_id=%s limit_s=%s",
+                sandbox_id,
+                limit,
+            )
+            output = _read_timeout_message(cap)
+        elif exit_code in _COMMAND_TIMEOUT_EXIT_CODES and (
+            output.endswith(note) or elapsed >= limit
         ):
-            logger.warning("sandbox.command_read_timeout limit_s=%s", limit)
-            result.output = _read_timeout_message(limit)
+            logger.info(
+                "sandbox.command_timeout sandbox_id=%s limit_s=%s exit_code=%s",
+                sandbox_id,
+                limit,
+                exit_code,
+            )
+            if not output.endswith(note):
+                output = f"{output}\n{note}" if output else note
+            output = f"{output}\n{_timeout_advice(limit, cap)}"
+        if requested is not None and requested > cap:
+            cut = (
+                f"Note: the requested timeout of {int(requested)} seconds was cut "
+                f"to the sandbox limit of {cap} seconds."
+            )
+            output = f"{output}\n{cut}" if output else cut
+        result.output = output
         return result
 
     backend.execute = execute
