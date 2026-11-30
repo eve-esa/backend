@@ -538,3 +538,111 @@ async def test_flag_off_with_nothing_pending_starts_nothing_that_stays(monkeypat
     tasks = document_ingest.start_workers(1)
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)  # returns on its own
     assert all(t.done() for t in tasks)
+
+
+# --- Storage quota (main #415): originals reserved, parser outputs counted, deletes released ---
+
+ORIGINAL = b"%PDF-1.4 a paper"  # what _upload sends
+
+
+async def _used(user) -> int:
+    row = await User.get_collection().find_one({"_id": ObjectId(user.id)})
+    return int(row.get("storage_bytes_used") or 0)
+
+
+async def test_an_upload_counts_its_originals(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        assert (await _upload(async_client, headers, coll)).status_code == 202
+        assert await _used(user) == before + len(ORIGINAL)
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_an_upload_past_the_cap_is_refused_before_anything_is_stored(
+    async_client, world, monkeypatch
+):
+    monkeypatch.setattr("src.config.FEATURE_STORAGE_QUOTA", True)
+    monkeypatch.setattr("src.services.document_ingest.quota_bytes_for", lambda user: 4)
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        resp = await _upload(async_client, headers, coll)
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"]["code"] == "storage_quota_exceeded"
+        assert world.storage.objects == {} and world.sent == []
+        assert await DocumentIngestJob.count_documents({}) == 0
+        assert await Document.count_documents({"collection_id": coll}) == 0
+        assert await _slots(user) == 0
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_with_refusals_off_a_big_upload_is_counted_not_refused(async_client, world, monkeypatch):
+    monkeypatch.setattr("src.config.FEATURE_STORAGE_QUOTA", False)
+    monkeypatch.setattr("src.services.document_ingest.quota_bytes_for", lambda user: 4)
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        assert (await _upload(async_client, headers, coll)).status_code == 202
+        assert await _used(user) == before + len(ORIGINAL)
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_parser_outputs_are_counted_once_when_ready(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        message = await _send(world)
+        await _parser_answers(world, message)
+        await _parser_answers(world, message)  # a second delivery counts nothing more
+        assert await _used(user) == before + len(ORIGINAL) + len(PARSED)
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_deleting_a_ready_document_gives_all_its_bytes_back(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        await _parser_answers(world, await _send(world))
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+
+        assert resp.status_code == 200, resp.text
+        assert world.storage.objects == {}
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_a_failed_job_gives_its_bytes_back(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        await _parser_answers(world, await _send(world), status="failed", error_code="ocr_unreadable")
+        assert world.storage.objects == {}
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_a_document_deleted_while_queued_gives_its_bytes_back(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        await Document.delete_many({"collection_id": coll})
+        await process_job(await claim_next_job())
+        assert world.storage.objects == {}
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)

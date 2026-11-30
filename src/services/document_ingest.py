@@ -42,6 +42,7 @@ from src import config
 from src.core.vector_store_manager import VectorStoreManager
 from src.database.models.collection import Collection
 from src.database.models.document import Document
+from src.database.models.user import User
 from src.database.models.document_ingest_job import (
     JOB_DONE,
     JOB_FAILED,
@@ -61,6 +62,13 @@ from src.services.conversation_documents import delete_conversation_collection_i
 from src.services.docling_chunks import chunks_from_docling, page_count
 from src.services.private_document_limit import release_private_document_slots
 from src.services.storage import storage_service
+from src.services.storage_quota import (
+    count_storage,
+    quota_bytes_for,
+    release_storage,
+    reserve_storage,
+    storage_quota_http,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +120,11 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _folder(file: IngestJobFile) -> str:
+    """The folder of a file's original: its parser outputs sit next to it."""
+    return file.storage_key.rsplit("/", 1)[0] + "/"
+
+
 def document_prefix(user_id: str, document_id: str, conversation_id: Optional[str] = None) -> str:
     """Where a document's original and the parser's files live in object storage."""
     if conversation_id:
@@ -126,12 +139,22 @@ def _storage_key(
     return f"{document_prefix(user_id, document_id, conversation_id)}original{extension}"
 
 
-async def _delete_prefix(prefix: str, document_id: str) -> None:
+async def _delete_prefix(user_id: str, prefix: str, document_id: str) -> None:
+    """Best effort: delete a document's folder and give its bytes back to the storage quota."""
     try:
-        for record in await storage_service.list_keys(prefix, 50):
-            await _delete_object(record["key"])
+        _count, nbytes = await storage_service.delete_prefix(prefix)
     except Exception:
         logger.warning("document_ingest.objects_delete_failed document_id=%s", document_id)
+        return
+    await release_storage(user_id, nbytes)
+
+
+async def _folder_bytes(prefix: str) -> List[dict]:
+    """The objects of one document folder with their sizes (a few files)."""
+    records, _more = await anyio.to_thread.run_sync(
+        partial(storage_service.list_key_records, prefix, 100)
+    )
+    return records
 
 
 async def delete_document_files(
@@ -143,9 +166,9 @@ async def delete_document_files(
     collection), otherwise the private-collection layout.
     """
     if storage_key and "/" in storage_key:
-        await _delete_prefix(storage_key.rsplit("/", 1)[0] + "/", document_id)
+        await _delete_prefix(user_id, storage_key.rsplit("/", 1)[0] + "/", document_id)
     else:
-        await _delete_prefix(document_prefix(user_id, document_id), document_id)
+        await _delete_prefix(user_id, document_prefix(user_id, document_id), document_id)
 
 
 def document_outcomes(job: DocumentIngestJob) -> List[dict]:
@@ -179,7 +202,7 @@ async def delete_document_objects(
     user_id: str, document_id: str, conversation_id: Optional[str] = None
 ) -> None:
     """Best effort: remove a document's original and the parser's files."""
-    await _delete_prefix(document_prefix(user_id, document_id, conversation_id), document_id)
+    await _delete_prefix(user_id, document_prefix(user_id, document_id, conversation_id), document_id)
 
 
 async def enqueue_upload(
@@ -194,15 +217,28 @@ async def enqueue_upload(
     source_urls: Optional[List[str]] = None,
     max_chunks: Optional[int] = None,
 ) -> DocumentIngestJob:
-    """Store the files and write the job. The caller already holds the slots."""
+    """Store the files and write the job. The caller already holds the slots.
+
+    The originals count against the user's storage quota (storage_quota.py): the bytes are
+    reserved before the first write, and an upload past the cap is refused with 403
+    storage_quota_exceeded before anything is stored. A failed upload gives them back.
+    """
     job_files: List[IngestJobFile] = []
     collection = await Collection.find_by_id_on_primary(collection_id)
     conversation_id = collection.conversation_id if collection is not None else None
+    bodies = []
+    for file in files:
+        await file.seek(0)
+        bodies.append(await file.read())
+    total = sum(len(body) for body in bodies)
+    user = await User.find_by_id(user_id)
+    cap = quota_bytes_for(user) if user is not None else None
+    accepted, used = await reserve_storage(user_id, total, cap)
+    if not accepted:
+        raise storage_quota_http(used, cap or 0, total)
     try:
-        for index, (file, document) in enumerate(zip(files, documents)):
+        for index, (file, document, body) in enumerate(zip(files, documents, bodies)):
             key = _storage_key(user_id, document.id, file.filename or document.name, conversation_id)
-            await file.seek(0)
-            body = await file.read()
             await storage_service.put_object(
                 key, body, file.content_type or "application/octet-stream"
             )
@@ -230,6 +266,7 @@ async def enqueue_upload(
     except Exception:
         for stored in job_files:
             await _delete_object(stored.storage_key)
+        await release_storage(user_id, total)
         raise
 
 
@@ -304,16 +341,17 @@ async def _drop_documents(job: DocumentIngestJob, document_ids: List[str]) -> No
         {"_id": {"$in": [ObjectId(document_id) for document_id in document_ids]}}
     )
     await release_private_document_slots(job.user_id, deleted)
-    folders = {f.document_id: f.storage_key.rsplit("/", 1)[0] + "/" for f in job.files}
+    folders = {f.document_id: _folder(f) for f in job.files}
     for document_id in document_ids:
         if document_id in folders:
-            await _delete_prefix(folders[document_id], document_id)
+            await _delete_prefix(job.user_id, folders[document_id], document_id)
 
 
 async def _fail(job: DocumentIngestJob, code: str) -> None:
     await _drop_documents(job, await _existing_document_ids(job))
+    # Folders of files whose rows were already gone; a folder deleted above releases nothing twice.
     for file in job.files:
-        await _delete_object(file.storage_key)
+        await _delete_prefix(job.user_id, _folder(file), file.document_id)
     await _finish(job, JOB_FAILED, error_code=code)
     collection = await Collection.find_by_id_on_primary(job.collection_id)
     if collection is not None and collection.conversation_id:
@@ -375,7 +413,7 @@ async def process_job(job: DocumentIngestJob) -> None:
         # Deleted while the job waited: their stored files go with them.
         for file in job.files:
             if file.document_id not in document_ids:
-                await _delete_object(file.storage_key)
+                await _delete_prefix(job.user_id, _folder(file), file.document_id)
         if not document_ids:
             await _finish(job, JOB_DONE)
             return
@@ -519,12 +557,29 @@ async def _embed_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dic
         {"_id": ObjectId(document_id)},
         {"$set": {"status": DOCUMENT_READY, "chunk_count": len(documents), "pages": pages, "parser": engine}},
     )
-    await _mark(job, document_id, PARSE_DONE, **{f"chunk_counts.{document_id}": len(documents)})
+    if await _mark(job, document_id, PARSE_DONE, **{f"chunk_counts.{document_id}": len(documents)}):
+        await _count_parser_outputs(job.user_id, file)
     logger.info(
         "document_ingest.parsed document_id=%s pages=%s chunks=%s seconds=%s engine=%s flagged=%s",
         document_id, pages, len(documents), result.get("seconds"), engine,
         len(result.get("flagged_pages") or []),
     )
+
+
+async def _count_parser_outputs(user_id: str, file: IngestJobFile) -> None:
+    """Add the parser's files (document.json, .md, pages.json, images/) to the storage quota.
+
+    The parser writes them, not the backend, so nothing reserved them. Counted once, when the
+    result is taken (the ready mark succeeds once per file), and without a cap: they exist
+    already, refusing them frees nothing. Best effort: the reconcile command corrects a miss.
+    """
+    try:
+        records = await _folder_bytes(_folder(file))
+    except Exception:
+        logger.warning("document_ingest.outputs_count_failed document_id=%s", file.document_id)
+        return
+    outputs = sum(int(r.get("size") or 0) for r in records if r.get("key") != file.storage_key)
+    await count_storage(user_id, outputs)
 
 
 async def _close_parsed_job(job_id: str) -> None:

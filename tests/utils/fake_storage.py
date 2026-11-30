@@ -59,9 +59,6 @@ class FakeStorage:
     async def delete_object(self, key):
         self.objects.pop(key, None)
 
-    async def list_keys(self, prefix, max_keys):
-        return [{"key": k} for k in sorted(self.objects) if k.startswith(prefix)][:max_keys]
-
     async def object_size(self, key):
         obj = self.objects.get(key)
         if obj is None:
