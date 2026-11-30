@@ -3681,6 +3681,45 @@ async def generate_answer_agentic_stream_helper(
             "generated_model_name": resolve_generated_model_name(endpoint_metadata),
         }
 
+    # Bound before the try: a turn cut by a Stop, the deadline or an error
+    # still stores how long it ran (``_cut_turn_latencies``).
+    setup_latencies: Dict[str, float] = {}
+    gen_start: Optional[float] = None
+    node_latencies: Dict[str, float] = {}
+    first_token_latency: Optional[float] = None
+    fallback = _FallbackUse()
+
+    def _cut_turn_latencies() -> Optional[Dict[str, Any]]:
+        """``metadata.latencies`` of a turn that did not reach the normal end.
+
+        Wall time from ``total_start`` to now, so a reload shows how long the
+        turn ran, not the span of its trace. None when they cannot be built:
+        the terminal write they go into is best effort and must not fail on it.
+        """
+        try:
+            now = time.perf_counter()
+            return fallback.merge_latencies(
+                _merge_retrieval_latencies(
+                    _build_agentic_latencies(
+                        total_latency=now - total_start,
+                        generation_latency=(
+                            now - gen_start if gen_start is not None else 0.0
+                        ),
+                        node_latencies=node_latencies,
+                        setup_latencies=setup_latencies,
+                        first_token_latency=first_token_latency,
+                        include_first_token=True,
+                    ),
+                    rag_tool_names,
+                )
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not build the latencies of a cut agentic turn: %s",
+                type(exc).__name__,
+            )
+            return None
+
     try:
         if cancelled():
             await persist_message_state(
@@ -3715,8 +3754,6 @@ async def generate_answer_agentic_stream_helper(
                 prior_sources, conversation_id, message_id
             ):
                 citation_rewriter = CitationRewriter(prior_sources, cite=False)
-
-        setup_latencies: Dict[str, float] = {}
 
         agent_graph_type = _resolve_agent_graph_type(request)
         step_start = time.perf_counter()
@@ -3822,11 +3859,8 @@ async def generate_answer_agentic_stream_helper(
         # This clock restarts on each announced tool call, each tool result
         # and each reasoning chunk. Silence is what it measures, not thinking.
         answer_budget_started_at = gen_start
-        first_token_latency: Optional[float] = None
         tokens_yielded = 0
-        fallback = _FallbackUse()
         node_start_time: float = gen_start
-        node_latencies: Dict[str, float] = {}
         # Separate from node_start_time/node_latencies above (kept for
         # metadata.latencies): the timeline computes each trace entry's real
         # started_at_s/latency_s per the agent/tool/final-answer timing rules.
@@ -4168,6 +4202,7 @@ async def generate_answer_agentic_stream_helper(
                                 output=_answer_text(),
                                 documents=cancel_documents,
                                 use_rag=cancel_use_rag,
+                                latencies=_cut_turn_latencies(),
                                 trace=trace_entries or None,
                                 artifact_ids=_collected_artifact_ids(),
                                 **_citation_fields(),
@@ -4536,6 +4571,7 @@ async def generate_answer_agentic_stream_helper(
             output=_answer_text(),
             documents=cancelled_documents,
             use_rag=cancelled_use_rag,
+            latencies=_cut_turn_latencies(),
             trace=trace_entries or None,
             stopped=stop,
             error=None if stop else build_error_payload(exc),
@@ -4573,6 +4609,8 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=timeout_documents,
                 use_rag=timeout_use_rag,
+                latencies=_cut_turn_latencies(),
+                trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
                 **_attribution(),
@@ -4611,6 +4649,8 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=error_documents,
                 use_rag=error_use_rag,
+                latencies=_cut_turn_latencies(),
+                trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
                 **_attribution(),
