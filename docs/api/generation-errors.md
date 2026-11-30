@@ -22,11 +22,26 @@ Both `message` fields are the same string (`str(exc)` truncated to 500 chars).
 It is developer-facing diagnostics: user-visible copy derives from `code`
 only, never from `message` or `type`.
 
+When the failure has a known limit, both channels also carry `limit_s`, the
+limit in seconds: the turn deadline for `turn_deadline`, and `AGENTIC_TIMEOUT`
+when an agentic turn got no answer token in time (`timeout`). Clients may use
+it to name the limit ("30 minutes"); it is absent when unknown.
+
+```json
+{"type": "error", "code": "turn_deadline", "message": "...", "limit_s": 1800}
+```
+
+A failure after text was streamed may arrive on the `final` event (its `error`
+field) instead of an `error` event, and the stored message keeps the partial
+`output` next to `metadata.error`. Clients must show the failure beside the
+partial answer, not only when the output is empty.
+
 ## Codes
 
 | code | Meaning | Suggested copy angle |
 |---|---|---|
 | `timeout` | No first token within that model's budget. If nothing was sent, the next endpoint and then the fallback model were already tried; this code remains when those also produced nothing. Text already streamed is kept, and no second answer is appended. | "warming up, retry in a moment" |
+| `turn_deadline` | The whole turn ran past its deadline (`AGENTIC_TURN_DEADLINE` for agentic turns, `CLASSIC_GENERATION_TIMEOUT` for classic ones) and was cut. Text already streamed is kept as a partial answer; the message is not `stopped`. Not a cold start: the model was answering, the turn just took too long. | "took longer than the limit, partial answer, retry or narrow the question" |
 | `empty_answer` | Generation completed but produced nothing. On agentic turns: no visible text (whitespace, or a `[TOOL_CALLS]` text call that was never run, counts as none) and no artifact. The stream ends with the `error` frame, the row stores `output: ""`, the backend logs one WARNING `generation.empty_answer` with the ids and marks the root span as an error (`eve.error.code`). The sync `/generate-agentic` and an agentic retry answer HTTP 500 with `detail: {"code": "empty_answer", "message"}` after storing the row | "empty answer, retry" |
 | `upstream_error` | Anything else from the model endpoint or pipeline | generic failure, retry |
 

@@ -178,7 +178,8 @@ async def test_the_deadline_stores_the_wall_time_of_the_turn(turn, monkeypatch):
 
     row = await Message.find_by_id_on_primary(message.id)
     assert row.stopped is False
-    assert row.metadata["error"]["code"] == "timeout"
+    assert row.metadata["error"]["code"] == "turn_deadline"
+    assert row.metadata["error"]["limit_s"] == 0.3
     latencies = row.metadata["latencies"]
     assert 0.25 <= latencies["total_latency"] < 1.0
     assert latencies["generation_latency"] <= latencies["total_latency"]
@@ -215,6 +216,7 @@ async def test_the_budget_timeout_stores_latencies_and_the_trace():
     kwargs = _last_persist(persist)
     assert kwargs["error"]["code"] == "timeout"
     assert kwargs["error"]["type"] == "_AgenticBudgetTimeout"
+    assert kwargs["error"]["limit_s"] == AGENTIC_TIMEOUT
     assert kwargs["latencies"]["total_latency"] == _SETUP_S + 6 + past
     assert kwargs["latencies"]["generation_latency"] == 6 + past
     assert kwargs["trace"]

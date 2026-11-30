@@ -486,7 +486,8 @@ async def test_the_deadline_keeps_the_partial_output(turn, kind, monkeypatch):
     row = await Message.find_by_id_on_primary(message.id)
     assert row.stopped is False
     assert row.output == _TOKENS[0]
-    assert row.metadata["error"]["code"] == "timeout"
+    assert row.metadata["error"]["code"] == "turn_deadline"
+    assert row.metadata["error"]["limit_s"] == 0.3
 
 
 @pytest.mark.parametrize("kind", ["agentic", "classic"])

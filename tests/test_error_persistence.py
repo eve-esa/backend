@@ -6,11 +6,14 @@ failed agentic turn must stay on the agentic pipeline even though no trace was
 ever persisted.
 """
 
+import json
+
 import pytest
 
 from src.schemas.generation_request import GenerationRequest
 from src.services.agentic_utils import is_agentic_generation_request
-from src.services.generate_answer import build_error_payload
+from src.services.agents.core.runner import _AgenticBudgetTimeout
+from src.services.generate_answer import _deadline_exceeded, build_error_payload, error_event
 
 
 class _NodeTimeoutError(Exception):
@@ -24,6 +27,29 @@ _NodeTimeoutError.__name__ = "NodeTimeoutError"
 def test_timeout_errors_map_to_the_timeout_code():
     assert build_error_payload(TimeoutError("first token"))["code"] == "timeout"
     assert build_error_payload(_NodeTimeoutError("node"))["code"] == "timeout"
+
+
+@pytest.mark.no_db
+def test_a_plain_timeout_carries_no_limit():
+    assert "limit_s" not in build_error_payload(TimeoutError("first token"))
+
+
+@pytest.mark.no_db
+def test_the_turn_deadline_has_its_own_code_and_limit():
+    payload = build_error_payload(_deadline_exceeded(1800))
+    assert payload["code"] == "turn_deadline"
+    assert payload["type"] == "GenerationDeadlineExceeded"
+    assert payload["limit_s"] == 1800
+    assert json.loads(error_event(payload).removeprefix("data: "))["limit_s"] == 1800
+
+
+@pytest.mark.no_db
+def test_the_llm_budget_timeout_is_a_timeout_with_its_limit():
+    payload = build_error_payload(_AgenticBudgetTimeout("no token", limit_s=120))
+    assert payload["code"] == "timeout"
+    assert payload["limit_s"] == 120
+    event = json.loads(error_event(payload).removeprefix("data: "))
+    assert event == {"type": "error", "code": "timeout", "message": "no token", "limit_s": 120}
 
 
 @pytest.mark.no_db

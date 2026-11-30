@@ -56,6 +56,7 @@ from src.services.generate_answer import (
     build_empty_answer_payload,
     build_endpoint_metadata,
     build_error_payload,
+    error_event,
     deadline_error,
     deadline_overrides,
     endpoint_answered_by,
@@ -1427,7 +1428,14 @@ class _AgenticBudgetTimeout(TimeoutError):
     resets it, so a long think does not time out before the answer. At 480s
     AGENTIC_TURN_DEADLINE cuts the turn. Must not open the LLM circuit:
     non-answer chunks mean the endpoint is up.
+
+    Reported as code "timeout" with ``limit_s`` set, so the client can say how
+    long the model had.
     """
+
+    def __init__(self, message: str, limit_s: Optional[float] = None):
+        super().__init__(message)
+        self.limit_s = limit_s
 
 
 def _record_endpoint_failure(
@@ -3538,7 +3546,7 @@ async def generate_answer_agentic_stream_helper(
         error_info = build_error_payload(RuntimeError("LangGraph not available"))
         with contextlib.suppress(Exception):
             await persist_message_state(message_id, error=error_info)
-        yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+        yield error_event(error_info)
         return
 
     total_start = time.perf_counter()
@@ -4114,7 +4122,8 @@ async def generate_answer_agentic_stream_helper(
                 elapsed = time.perf_counter() - answer_budget_started_at
                 if elapsed > AGENTIC_TIMEOUT:
                     raise _AgenticBudgetTimeout(
-                        "No final-answer token received within AGENTIC_TIMEOUT"
+                        "No final-answer token received within AGENTIC_TIMEOUT",
+                        limit_s=AGENTIC_TIMEOUT,
                     )
                 first_token_latency = time.perf_counter() - total_start
                 add_span_event(
@@ -4543,7 +4552,7 @@ async def generate_answer_agentic_stream_helper(
             # Nothing visible went out, so the error frame, not a final: the
             # client renders it with Retry, as for any failure before text.
             error_info = build_empty_answer_payload()
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
             return
         for event in _final_events(answer, latencies):
             yield event
@@ -4628,7 +4637,7 @@ async def generate_answer_agentic_stream_helper(
             for event in _final_events(answer, {}, error=error_info):
                 yield event
         else:
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     except Exception as exc:
         cut_latencies = _cut_turn_latencies()
@@ -4671,7 +4680,7 @@ async def generate_answer_agentic_stream_helper(
             for event in _final_events(answer, {}, error=error_info):
                 yield event
         else:
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     finally:
         if sandbox_lease is not None:
@@ -4803,7 +4812,7 @@ async def run_agentic_generation_to_bus(
             )
         await bus.publish(
             message_id,
-            f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n",
+            error_event(error_info),
         )
     finally:
         try:

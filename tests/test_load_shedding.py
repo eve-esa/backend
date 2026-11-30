@@ -479,10 +479,12 @@ async def test_a_generation_that_never_ends_is_cut_at_the_deadline(
 
     errors = [e for e in bus.events if '"type": "error"' in e]
     assert len(errors) == 1, bus.events
-    assert '"code": "timeout"' in errors[0]
+    assert '"code": "turn_deadline"' in errors[0]
+    assert '"limit_s": 0.3' in errors[0]
     assert "did not finish within 0.3 seconds" in errors[0]
     [message] = await Message.find_all(filter_dict={"conversation_id": conversation.id})
-    assert message.metadata["error"]["code"] == "timeout"
+    assert message.metadata["error"]["code"] == "turn_deadline"
+    assert message.metadata["error"]["limit_s"] == 0.3
     assert message.metadata["error"]["type"] == "GenerationDeadlineExceeded"
     # Cut by the deadline, not stopped by the user: the frontend offers a retry.
     assert not message.stopped

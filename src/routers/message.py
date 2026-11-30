@@ -35,6 +35,7 @@ from src.services.conversation_documents import collection_for_chat
 from src.services.generate_answer import (
     build_empty_answer_payload,
     build_error_payload,
+    error_event,
     finish_turn_if_cancelled_unstarted,
     generate_answer,
     get_shared_llm_manager,
@@ -1799,7 +1800,7 @@ async def stream_hallucination(
                 await message.save()
             except Exception:
                 pass
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     response = StreamingResponse(
         with_sse_keepalive(_generator()), media_type="text/event-stream"
