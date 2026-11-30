@@ -42,5 +42,26 @@ def test_ocr_error_codes_are_mapped():
 
     assert di._PARSER_ERRORS["ocr_rate_limited"] == di.ERROR_PARSER_UNAVAILABLE
     assert di._PARSER_ERRORS["ocr_unavailable"] == di.ERROR_PARSER_UNAVAILABLE
+    assert di._PARSER_ERRORS["parse_timeout"] == di.ERROR_PARSER_UNAVAILABLE
+    assert di._PARSER_ERRORS["ocr_misconfigured"] == di.ERROR_PARSER_UNAVAILABLE
     for code in ("ocr_unreadable", "encrypted_file", "file_too_large"):
         assert di._PARSER_ERRORS[code] == di.ERROR_UNREADABLE
+
+
+def test_results_are_received_one_at_a_time(monkeypatch):
+    """Each result is embedded before the next is taken, so none outlives its visibility."""
+    calls = []
+
+    class FakeSqs:
+        def get_queue_url(self, QueueName):
+            return {"QueueUrl": "http://sqs.test/" + QueueName}
+
+        def receive_message(self, **kwargs):
+            calls.append(kwargs)
+            return {"Messages": []}
+
+    q._queue_url.cache_clear()
+    monkeypatch.setattr(q, "_client", lambda: FakeSqs())
+    assert q._receive_sync(0) == []
+    assert calls[0]["MaxNumberOfMessages"] == 1
+    q._queue_url.cache_clear()

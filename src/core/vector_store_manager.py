@@ -58,6 +58,7 @@ from src.config import (
     QDRANT_URL,
     Config,
 )
+from src import config as app_config  # ATTACHED-DOCS-RETRIEVAL: the flag below
 from src.constants import (
     ALL_PRIVATE_COLLECTION_NAMES,
     DEEPINFRA_DEFAULT_EMBEDDING_MODEL,
@@ -1475,7 +1476,9 @@ class VectorStoreManager:
                     # UI threshold. On a scanned 1973 NASA paper the chunks holding the
                     # answers scored 0.48-0.59 and were all dropped at 0.6
                     # (conversation 6b090b07c755a9689cd90846). Revert: pass private_filter only.
-                    threshold = None if collection_id in unfiltered else score_threshold
+                    # Only with FEATURE_BACKGROUND_INGEST on: off, retrieval is unchanged.
+                    bypass = app_config.FEATURE_BACKGROUND_INGEST and collection_id in unfiltered
+                    threshold = None if bypass else score_threshold
                     points = await _query(PRIVATE_COLLECTION_NAME, private_filter, threshold)
             except Exception as e:
                 if _is_timeout_error(e):

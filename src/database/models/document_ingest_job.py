@@ -14,6 +14,9 @@ JOB_PARSING = "parsing"
 
 PARSE_QUEUED = "queued"
 PARSE_PROCESSING = "processing"
+# Claimed by one result consumer while its chunks are embedded: a second delivery of the same
+# result skips instead of embedding again.
+PARSE_EMBEDDING = "embedding"
 PARSE_DONE = "done"
 PARSE_FAILED = "failed"
 

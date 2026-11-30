@@ -38,7 +38,12 @@ from src.services.private_document_limit import (
 )
 from src.services.request_rate_limiter import enforce_request_rate
 from src.database.models.document_ingest_job import DocumentIngestJob
-from src.services.document_ingest import DOCUMENT_QUEUED, enqueue_upload
+from src.services.document_ingest import (
+    DOCUMENT_QUEUED,
+    delete_document_files,
+    document_outcomes,
+    enqueue_upload,
+)
 from src.services.conversation_documents import (
     count_attached_documents,
     delete_conversation_collection_if_empty,
@@ -375,8 +380,10 @@ async def get_document_ingest_job(
         requesting_user (User): Authenticated user injected by dependency.
 
     Returns:
-        The status (queued, running, done or failed), the error code when it
-        failed, and the chunk count per document when it is done.
+        The status (queued, running, parsing, done or failed), the error code
+        when it failed, the chunk count per ready document, and ``documents``:
+        per file its ``document_id``, ``status`` (queued, processing, ready or
+        failed) and ``error_code``. A done job can hold failed files.
 
     Raises:
         HTTPException: 404 if the job is not found or belongs to another user.
@@ -389,6 +396,7 @@ async def get_document_ingest_job(
         "status": job.status,
         "error_code": job.error_code,
         "chunk_counts": job.chunk_counts,
+        "documents": document_outcomes(job),
     }
 
 
@@ -839,4 +847,5 @@ async def delete_document(
 
     await document.delete()
     await release_private_document_slots(requesting_user.id, 1)
+    await delete_document_files(requesting_user.id, document_id, document.storage_key)
     return {"message": "Document and embeddings deleted successfully"}

@@ -81,7 +81,9 @@ async def send_jobs(bodies: List[str]) -> None:
 def _receive_sync(wait_seconds: int) -> List[Tuple[str, str]]:
     url = _queue_url(config.PARSE_RESULTS_QUEUE)
     resp = _client().receive_message(
-        QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=wait_seconds
+        # One at a time: each result is embedded before the next is taken, so none waits past its
+        # visibility timeout in this consumer's hands and reappears for a second worker.
+        QueueUrl=url, MaxNumberOfMessages=1, WaitTimeSeconds=wait_seconds
     )
     return [(m["ReceiptHandle"], m["Body"]) for m in resp.get("Messages", [])]
 

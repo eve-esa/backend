@@ -355,3 +355,186 @@ async def test_flag_off_keeps_the_synchronous_route(async_client, world, monkeyp
         assert await DocumentIngestJob.count_documents({}) == 0
     finally:
         await _cleanup(user, coll)
+
+
+# --- review of backend#414 -------------------------------------------------------------------
+
+
+async def _upload_two(async_client, headers, coll):
+    return await async_client.post(
+        f"/collections/{coll}/documents",
+        headers=headers,
+        files=[
+            ("files", ("a.pdf", io.BytesIO(b"%PDF-1.4 a"), "application/pdf")),
+            ("files", ("b.pdf", io.BytesIO(b"%PDF-1.4 b"), "application/pdf")),
+        ],
+        data={"metadata_names": ["a.pdf", "b.pdf"]},
+    )
+
+
+async def _expire_parse_deadline(job_id):
+    await DocumentIngestJob.get_collection().update_one(
+        {"_id": ObjectId(job_id)},
+        {"$set": {"lease_expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}},
+    )
+
+
+async def test_a_parse_timeout_keeps_the_files_already_ready(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        body = (await _upload_two(async_client, headers, coll)).json()
+        await process_job(await claim_next_job())
+        ready, late = world.sent
+        await _parser_answers(world, ready)  # the other never answers
+        await _expire_parse_deadline(body["job_id"])
+        await process_job(await claim_next_job())
+
+        job = await _job(async_client, headers, body["job_id"])
+        assert job["status"] == "done"
+        outcomes = {d["document_id"]: d for d in job["documents"]}
+        assert outcomes[ready["document_id"]] == {
+            "document_id": ready["document_id"], "status": "ready", "error_code": None,
+        }
+        assert outcomes[late["document_id"]]["status"] == "failed"
+        assert outcomes[late["document_id"]]["error_code"] == "document_parser_unavailable"
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        assert row.id == ready["document_id"] and row.status == "ready"
+        assert len(world.points) == row.chunk_count == PARSED_CHUNKS
+        assert {p["document_id"] for p in world.points} == {ready["document_id"]}
+        assert await _slots(user) == 1
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_two_deliveries_of_one_result_embed_once(async_client, world):
+    import asyncio
+
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        message = await _send(world)
+        await asyncio.gather(_parser_answers(world, message), _parser_answers(world, message))
+
+        assert world.adds == 1
+        assert len(world.points) == PARSED_CHUNKS
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_a_ready_document_reports_per_document_outcomes(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        body = (await _upload_two(async_client, headers, coll)).json()
+        await process_job(await claim_next_job())
+        first, second = world.sent
+        await _parser_answers(world, first)
+        await _parser_answers(world, second, status="failed", error_code="ocr_unreadable")
+
+        job = await _job(async_client, headers, body["job_id"])
+        assert job["status"] == "done"
+        assert {d["document_id"]: (d["status"], d["error_code"]) for d in job["documents"]} == {
+            first["document_id"]: ("ready", None),
+            second["document_id"]: ("failed", "document_unreadable"),
+        }
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_deleting_a_private_document_removes_its_files(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        await _parser_answers(world, await _send(world))
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        assert len(world.storage.objects) == 2  # original.pdf, document.json
+
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+
+        assert resp.status_code == 200, resp.text
+        assert world.storage.objects == {}
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_deleting_a_collection_removes_its_documents_files(async_client, world, monkeypatch):
+    monkeypatch.setattr(
+        "src.routers.collection.vector_store.delete_points_for_collection", lambda *a, **k: None
+    )
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload_two(async_client, headers, coll)
+        await process_job(await claim_next_job())
+        for message in world.sent:
+            await _parser_answers(world, message)
+        assert len(world.storage.objects) == 4
+
+        resp = await async_client.delete(f"/collections/{coll}", headers=headers)
+
+        assert resp.status_code == 200, resp.text
+        assert world.storage.objects == {}
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_an_error_in_a_job_does_not_stop_the_claim_loop(monkeypatch, caplog):
+    import asyncio
+
+    caplog.set_level("ERROR", logger=document_ingest.__name__)
+    claimed = iter(["job-1", "job-2"])
+
+    async def claim():
+        try:
+            return type("J", (), {"id": next(claimed)})()
+        except StopIteration:
+            raise asyncio.CancelledError
+
+    calls = []
+
+    async def process(job):
+        calls.append(job.id)
+        if job.id == "job-1":
+            raise RuntimeError("the user's text")
+
+    monkeypatch.setattr(document_ingest, "claim_next_job", claim)
+    monkeypatch.setattr(document_ingest, "process_job", process)
+    with pytest.raises(asyncio.CancelledError):
+        await document_ingest._worker_loop(0)
+
+    assert calls == ["job-1", "job-2"]  # the loop went on after the error
+    assert "RuntimeError" in caplog.text and "the user's text" not in caplog.text
+
+
+async def test_flag_off_drains_the_jobs_already_started(async_client, world, monkeypatch):
+    import asyncio
+
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)  # flag on: a job is queued
+        monkeypatch.setattr("src.config.FEATURE_BACKGROUND_INGEST", False)
+        monkeypatch.setattr("src.config.INGEST_POLL_SECONDS", 0.05)
+
+        async def no_results(wait_seconds=10):
+            await asyncio.sleep(0.05)
+            return []
+
+        monkeypatch.setattr(document_ingest.parser_queue, "receive_results", no_results)
+        tasks = document_ingest.start_workers(1)
+        assert len(tasks) == 1  # the drain, not the regular loops
+        for _ in range(100):
+            if world.sent:
+                break
+            await asyncio.sleep(0.05)
+        await document_ingest.stop_workers(tasks)
+
+        assert len(world.sent) == 1  # the queued job still reached the parser
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_flag_off_with_nothing_pending_starts_nothing_that_stays(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr("src.config.FEATURE_BACKGROUND_INGEST", False)
+    tasks = document_ingest.start_workers(1)
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)  # returns on its own
+    assert all(t.done() for t in tasks)

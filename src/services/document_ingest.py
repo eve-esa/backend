@@ -49,6 +49,7 @@ from src.database.models.document_ingest_job import (
     JOB_QUEUED,
     JOB_RUNNING,
     PARSE_DONE,
+    PARSE_EMBEDDING,
     PARSE_FAILED,
     PARSE_PROCESSING,
     PARSE_QUEUED,
@@ -90,7 +91,12 @@ _PARSER_ERRORS = {
     # The OCR service (Blablador alias-ocr) was rate limited or down: worth trying again later.
     "ocr_rate_limited": ERROR_PARSER_UNAVAILABLE,
     "ocr_unavailable": ERROR_PARSER_UNAVAILABLE,
+    # The parser ran out of Lambda time, or the OCR key / model is wrong: an operator fixes it.
+    "parse_timeout": ERROR_PARSER_UNAVAILABLE,
+    "ocr_misconfigured": ERROR_PARSER_UNAVAILABLE,
 }
+# A file not final yet: with the parser, or being embedded.
+_UNFINISHED = (PARSE_QUEUED, PARSE_PROCESSING, PARSE_EMBEDDING)
 # When every file of a job failed, the job reports the most specific reason.
 _ERROR_PRIORITY = [
     ERROR_TOO_MANY_CHUNKS,
@@ -126,6 +132,47 @@ async def _delete_prefix(prefix: str, document_id: str) -> None:
             await _delete_object(record["key"])
     except Exception:
         logger.warning("document_ingest.objects_delete_failed document_id=%s", document_id)
+
+
+async def delete_document_files(
+    user_id: str, document_id: str, storage_key: Optional[str] = None
+) -> None:
+    """Best effort: remove a deleted document's original and parser files.
+
+    The folder of its stored original when the row has one (conversation or private
+    collection), otherwise the private-collection layout.
+    """
+    if storage_key and "/" in storage_key:
+        await _delete_prefix(storage_key.rsplit("/", 1)[0] + "/", document_id)
+    else:
+        await _delete_prefix(document_prefix(user_id, document_id), document_id)
+
+
+def document_outcomes(job: DocumentIngestJob) -> List[dict]:
+    """Per file of *job*: ``document_id``, ``status`` (queued, processing, ready or failed) and
+    ``error_code`` (one of ours, or None). A ``done`` job can hold failed files."""
+    outcomes = []
+    for file in job.files:
+        document_id = file.document_id
+        error = None
+        if job.parse_state:
+            state = job.parse_state.get(document_id, PARSE_QUEUED)
+            status = {PARSE_DONE: "ready", PARSE_EMBEDDING: "processing"}.get(state, state)
+            if job.status in (JOB_DONE, JOB_FAILED) and status not in ("ready", "failed"):
+                status = "failed"  # closed before this file was final
+            if status == "failed":
+                error = job.parse_errors.get(document_id) or (
+                    job.error_code if job.status == JOB_FAILED else None
+                )
+        elif document_id in job.chunk_counts:
+            status = "ready"
+        elif job.status in (JOB_DONE, JOB_FAILED):
+            status = "failed"
+            error = job.error_code
+        else:
+            status = "processing" if job.status == JOB_RUNNING else "queued"
+        outcomes.append({"document_id": document_id, "status": status, "error_code": error})
+    return outcomes
 
 
 async def delete_document_objects(
@@ -273,13 +320,22 @@ async def _fail(job: DocumentIngestJob, code: str) -> None:
         await delete_conversation_collection_if_empty(collection)
 
 
+async def _parse_timed_out(job: DocumentIngestJob, existing: List[str]) -> None:
+    """Claimed again after PARSE_TIMEOUT_SECONDS: the files with no final result fail as
+    document_parser_unavailable. Files already ready keep their points and rows."""
+    unfinished = [d for d in existing if job.parse_state.get(d) in _UNFINISHED]
+    logger.warning("document_ingest.parser_timeout job_id=%s files=%s", job.id, len(unfinished))
+    if unfinished:
+        updates = {f"parse_state.{d}": PARSE_FAILED for d in unfinished}
+        updates.update({f"parse_errors.{d}": ERROR_PARSER_UNAVAILABLE for d in unfinished})
+        await DocumentIngestJob.get_collection().update_one({"_id": ObjectId(job.id)}, {"$set": updates})
+        job.parse_state.update({d: PARSE_FAILED for d in unfinished})
+        job.parse_errors.update({d: ERROR_PARSER_UNAVAILABLE for d in unfinished})
+    await _settle(job, existing)
+
+
 async def _ingest_via_queue(job: DocumentIngestJob, document_ids: List[str]) -> None:
     """Hand the files to document-parser. The job then waits in parsing for the results."""
-    if job.parse_state:
-        # Claimed again: it was sent before and no final result came back in time.
-        logger.warning("document_ingest.parser_timeout job_id=%s", job.id)
-        await _fail(job, ERROR_PARSER_UNAVAILABLE)
-        return
     files = [file for file in job.files if file.document_id in document_ids]
     # Sent before the job is marked: a failed send is retried like any other attempt.
     await parser_queue.send_jobs(
@@ -322,6 +378,11 @@ async def process_job(job: DocumentIngestJob) -> None:
                 await _delete_object(file.storage_key)
         if not document_ids:
             await _finish(job, JOB_DONE)
+            return
+        if job.parse_state:
+            # Sent to the parser before and no final result came back in time. Before the
+            # points cleanup below: ready files keep theirs.
+            await _parse_timed_out(job, document_ids)
             return
         # A previous attempt may have written some batches.
         if job.attempts > 1:
@@ -409,6 +470,19 @@ async def _mark(job: DocumentIngestJob, document_id: str, state: str, **fields) 
     return result.modified_count == 1
 
 
+async def _claim(job: DocumentIngestJob, document_id: str, state: str, **fields) -> bool:
+    """Move a file to *state* only if no one else holds it (final, or being embedded)."""
+    result = await DocumentIngestJob.get_collection().update_one(
+        {
+            "_id": ObjectId(job.id),
+            "status": JOB_PARSING,
+            f"parse_state.{document_id}": {"$nin": [PARSE_DONE, PARSE_FAILED, PARSE_EMBEDDING]},
+        },
+        {"$set": {f"parse_state.{document_id}": state, **fields}},
+    )
+    return result.modified_count == 1
+
+
 async def _embed_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dict) -> None:
     document_id = file.document_id
     outputs = result.get("outputs") or {}
@@ -461,7 +535,7 @@ async def _close_parsed_job(job_id: str) -> None:
     job = DocumentIngestJob.from_dict(row)
     existing = await _existing_document_ids(job)
     states = job.parse_state
-    if any(states.get(d) in (PARSE_QUEUED, PARSE_PROCESSING) for d in existing):
+    if any(states.get(d) in _UNFINISHED for d in existing):
         return
     # One closer only: the first consumer to take the job out of parsing.
     taken = await DocumentIngestJob.get_collection().update_one(
@@ -470,6 +544,13 @@ async def _close_parsed_job(job_id: str) -> None:
     )
     if taken.modified_count != 1:
         return
+    await _settle(job, existing)
+
+
+async def _settle(job: DocumentIngestJob, existing: List[str]) -> None:
+    """Close a job whose files are all final: done with the ready ones, the others dropped;
+    failed with the most specific reason when none is ready."""
+    states = job.parse_state
     done = [d for d in existing if states.get(d) == PARSE_DONE]
     if not done:
         errors = set(job.parse_errors.values())
@@ -499,16 +580,31 @@ async def handle_parse_result(result: dict) -> None:
             {"$set": {f"parse_state.{document_id}": PARSE_PROCESSING}},
         )
         return
-    if job.parse_state.get(document_id) in (PARSE_DONE, PARSE_FAILED):
+    if job.parse_state.get(document_id) in (PARSE_DONE, PARSE_FAILED, PARSE_EMBEDDING):
         return
     if status == "failed":
         code = _PARSER_ERRORS.get(result.get("error_code") or "", ERROR_INTERNAL)
         logger.warning(
             "document_ingest.parser_failed document_id=%s code=%s", document_id, result.get("error_code")
         )
-        await _mark(job, document_id, PARSE_FAILED, **{f"parse_errors.{document_id}": code})
+        if not await _claim(job, document_id, PARSE_FAILED, **{f"parse_errors.{document_id}": code}):
+            return
     else:
-        await _embed_parsed(job, file, result)
+        # One embedder per document: a second delivery of this result, here or on another
+        # worker, cannot claim it and skips.
+        previous = job.parse_state.get(document_id)
+        if not await _claim(job, document_id, PARSE_EMBEDDING):
+            return
+        try:
+            await _embed_parsed(job, file, result)
+        except BaseException:
+            # Give the file back so the redelivered result can try again. A process killed
+            # mid-embedding leaves it claimed: the job's parse timeout fails it.
+            await DocumentIngestJob.get_collection().update_one(
+                {"_id": ObjectId(job.id), f"parse_state.{document_id}": PARSE_EMBEDDING},
+                {"$set": {f"parse_state.{document_id}": previous or PARSE_PROCESSING}},
+            )
+            raise
     await _close_parsed_job(job.id)
 
 
@@ -556,14 +652,55 @@ async def _worker_loop(poll_s: float) -> None:
             # Jitter: workers across tasks should not poll Mongo in step.
             await asyncio.sleep(poll_s * random.uniform(0.5, 1.5))
             continue
-        await process_job(job)
+        try:
+            await process_job(job)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The class only: the message can quote the user's text. The job keeps its lease
+            # and is claimed again when it expires.
+            logger.error("document_ingest.worker_error job_id=%s error=%s", job.id, type(exc).__name__)
+
+
+_OPEN_JOBS = {"status": {"$in": [JOB_QUEUED, JOB_RUNNING, JOB_PARSING]}}
+
+
+async def _drain(poll_s: float) -> None:
+    """Flag off: finish the jobs already started (they hold slots and rows), then stop.
+
+    New uploads take the synchronous route, so no new job appears.
+    """
+    try:
+        if not await DocumentIngestJob.get_primary_collection().count_documents(_OPEN_JOBS, limit=1):
+            return
+    except Exception as exc:
+        logger.warning("document_ingest.drain_check_failed error=%s", type(exc).__name__)
+        return
+    logger.info("document_ingest.draining")
+    loops = [asyncio.create_task(_worker_loop(poll_s)), asyncio.create_task(_result_loop())]
+    try:
+        while True:
+            await asyncio.sleep(max(poll_s, 1.0) * 5)
+            try:
+                if not await DocumentIngestJob.get_primary_collection().count_documents(_OPEN_JOBS, limit=1):
+                    break
+            except Exception as exc:
+                logger.warning("document_ingest.drain_check_failed error=%s", type(exc).__name__)
+        logger.info("document_ingest.drained")
+    finally:
+        for loop in loops:
+            loop.cancel()
+        await asyncio.gather(*loops, return_exceptions=True)
 
 
 def start_workers(concurrency: Optional[int] = None) -> List[asyncio.Task]:
-    """Start the claim loops of this process; none when the feature is off."""
+    """Start the claim loops of this process. With the feature off, only a drain of the jobs
+    already started."""
     count = config.INGEST_WORKER_CONCURRENCY if concurrency is None else concurrency
-    if not config.FEATURE_BACKGROUND_INGEST or count <= 0:
+    if count <= 0:
         return []
+    if not config.FEATURE_BACKGROUND_INGEST:
+        return [asyncio.create_task(_drain(config.INGEST_POLL_SECONDS))]
     tasks = [
         asyncio.create_task(_worker_loop(config.INGEST_POLL_SECONDS))
         for _ in range(count)

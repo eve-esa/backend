@@ -89,7 +89,10 @@ def _manager(calls: list) -> VectorStoreManager:
     return manager
 
 
-async def test_attached_documents_are_searched_without_the_threshold():
+@pytest.mark.parametrize("flag_on", [True, False])
+async def test_attached_documents_are_searched_without_the_threshold(monkeypatch, flag_on):
+    # Only with FEATURE_BACKGROUND_INGEST on: off, retrieval is what it was before this PR.
+    monkeypatch.setattr("src.config.FEATURE_BACKGROUND_INGEST", flag_on)
     calls: list = []
     manager = _manager(calls)
     attached, other = "6b090b07c755a9689cd90846", "6b090b07c755a9689cd90999"
@@ -107,5 +110,5 @@ async def test_attached_documents_are_searched_without_the_threshold():
         json.dumps(c["query_filter"].model_dump(), default=str).count(attached) > 0: c["score_threshold"]
         for c in calls
     }
-    assert by_collection[True] is None  # the conversation's own documents
+    assert by_collection[True] == (None if flag_on else 0.6)  # the conversation's own documents
     assert by_collection[False] == 0.6  # every other collection keeps the UI threshold

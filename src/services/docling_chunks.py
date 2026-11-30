@@ -5,8 +5,9 @@ across DoclingDocument 1.x: ``body`` and ``groups`` hold the reading order as ``
 ``texts``, ``tables`` and ``pictures``; every item carries ``prov`` with its page number.
 
 Chunks follow the document: text is grouped under its heading up to ``max_chars`` and never
-crosses a heading; a table is one chunk of its own, as Markdown with its caption, so its labels
-stay next to its numbers; a figure contributes its caption. Page headers and footers
+crosses a heading; a table is a chunk of its own, as Markdown with its caption, so its labels
+stay next to its numbers (above ``max_chars`` it is split by rows, caption and header
+repeated); a figure contributes its caption. Page headers and footers
 (``content_layer: furniture``) are left out.
 """
 
@@ -104,6 +105,28 @@ def table_markdown(item: dict) -> str:
     return "\n".join(lines)
 
 
+def _table_parts(caption: str, md: str, max_chars: int) -> List[str]:
+    """A table as one chunk, or, above *max_chars*, as parts of whole rows that each repeat the
+    caption and the header row, so every part still says what its numbers are."""
+    text = "\n".join(part for part in (caption, md) if part)
+    if not md or len(text) <= max_chars:
+        return [text] if text else []
+    lines = md.split("\n")
+    head = "\n".join(part for part in (caption, lines[0], lines[1]) if part)  # caption, header, |---|
+    parts: List[str] = []
+    rows: List[str] = []
+    size = len(head)
+    for row in lines[2:]:
+        if rows and size + 1 + len(row) > max_chars:
+            parts.append(head + "\n" + "\n".join(rows))
+            rows, size = [], len(head)
+        rows.append(row)  # a single row longer than max_chars stays whole: a row is never cut
+        size += 1 + len(row)
+    if rows:
+        parts.append(head + "\n" + "\n".join(rows))
+    return parts
+
+
 def chunks_from_docling(doc: dict, max_chars: int = 1500) -> List[Chunk]:
     max_chars = max(200, int(max_chars))
     chunks: List[Chunk] = []
@@ -127,8 +150,7 @@ def chunks_from_docling(doc: dict, max_chars: int = 1500) -> List[Chunk]:
             flush()
             md = table_markdown(item)
             caption = _caption(doc, item)
-            text = "\n".join(part for part in (caption, md) if part)
-            if text:
+            for text in _table_parts(caption, md, max_chars):
                 chunks.append(Chunk(text=text, section=section, pages=_pages(item), element_type="table"))
             continue
         if ref.startswith("#/pictures/"):
