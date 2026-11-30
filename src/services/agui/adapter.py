@@ -42,6 +42,11 @@ from ag_ui.core import (
     ActivitySnapshotEvent,
     BaseEvent,
     CustomEvent,
+    ReasoningEndEvent,
+    ReasoningMessageContentEvent,
+    ReasoningMessageEndEvent,
+    ReasoningMessageStartEvent,
+    ReasoningStartEvent,
     RunErrorEvent,
     RunFinishedCancelledOutcome,
     RunFinishedEvent,
@@ -82,8 +87,14 @@ CUSTOM_NOTICE = "eve.notice"
 META_CITATIONS = "eve.citations"
 META_SOURCES_RETRIEVED = "eve.sourcesRetrieved"
 NOTICE_INPUT_PART_SKIPPED = "input_part_skipped"
+# Same code and copy as ``storage_quota.STORAGE_QUOTA_MESSAGE``. Kept here so
+# this module stays free of the database.
+NOTICE_STORAGE_QUOTA_EXCEEDED = "storage_quota_exceeded"
 _NOTICE_MESSAGES = {
     NOTICE_INPUT_PART_SKIPPED: "Some attachments could not be used and were left out.",
+    NOTICE_STORAGE_QUOTA_EXCEEDED: (
+        "Storage is full. Delete files or conversations to free space."
+    ),
 }
 
 # RUN_ERROR copy per code (contract 1.7). The message is fixed user copy, never
@@ -551,6 +562,9 @@ class AguiAdapter:
         self._started = False
         self._terminated = False
         self._thinking_open = False
+        self._reasoning_open = False
+        self._reasoning_message_id = ""
+        self._reasoning_count = 0
         self._text_open = False
         self._text_streamed = False
         # Text with more than whitespace went out: the answer rule of
@@ -650,18 +664,49 @@ class AguiAdapter:
     def _on_status(self, frame: LegacyFrame) -> List[AguiEvent]:
         return self._open_thinking()
 
+    def _on_reasoning(self, frame: LegacyFrame) -> List[AguiEvent]:
+        """One fragment of model reasoning, as an AG-UI reasoning message.
+
+        The message stays open across fragments of one think and closes on
+        the first answer token or tool call (``_close_reasoning``).
+        """
+        content = frame.get("content")
+        if not isinstance(content, str) or not content:
+            return []
+        events: List[AguiEvent] = []
+        if not self._reasoning_open:
+            self._reasoning_count += 1
+            self._reasoning_message_id = (
+                f"{self.context.message_id}:reasoning:{self._reasoning_count}"
+            )
+            self._reasoning_open = True
+            events.append(ReasoningStartEvent(message_id=self._reasoning_message_id))
+            events.append(
+                ReasoningMessageStartEvent(
+                    message_id=self._reasoning_message_id, role="reasoning"
+                )
+            )
+        events.append(
+            ReasoningMessageContentEvent(
+                message_id=self._reasoning_message_id, delta=content
+            )
+        )
+        return events
+
     def _on_token(self, frame: LegacyFrame) -> List[AguiEvent]:
         content = frame.get("content")
         if not isinstance(content, str) or not content:
             return []
-        events = self._close_thinking()
+        events = self._close_reasoning()
+        events.extend(self._close_thinking())
         citations = frame.get("citations")
         metadata = {META_CITATIONS: citations} if isinstance(citations, list) else None
         events.extend(self._text_delta(content, metadata))
         return events
 
     def _on_tool_call(self, frame: LegacyFrame) -> List[AguiEvent]:
-        events = self._close_thinking()
+        events = self._close_reasoning()
+        events.extend(self._close_thinking())
         events.extend(self._close_text())
         name = _str_or_none(frame.get("tool")) or "tool"
         raw_id = _frame_call_id(frame)
@@ -821,7 +866,8 @@ class AguiAdapter:
         )
         usage = _usage(frame.get("usage"))
 
-        events = self._close_thinking()
+        events = self._close_reasoning()
+        events.extend(self._close_thinking())
         if not self._text_streamed and answer:
             # A text-format turn flushed at the end, or a final with no token
             # frame before it: the answer still travels as standard text.
@@ -881,8 +927,22 @@ class AguiAdapter:
     def _on_error(self, frame: LegacyFrame) -> List[AguiEvent]:
         return self._run_error(normalize_error_code(frame.get("code")))
 
+    def _on_notice(self, frame: LegacyFrame) -> List[AguiEvent]:
+        """``CUSTOM eve.notice``. An unknown code is dropped, not invented."""
+        code = str(frame.get("code") or "")
+        message = _NOTICE_MESSAGES.get(code)
+        if message is None:
+            return []
+        value: Dict[str, Any] = {"code": code, "message": message}
+        if frame.get("used_bytes") is not None:
+            value["usedBytes"] = frame.get("used_bytes")
+        if frame.get("max_bytes") is not None:
+            value["maxBytes"] = frame.get("max_bytes")
+        return self._out([CustomEvent(name=CUSTOM_NOTICE, value=value)])
+
     _HANDLERS = {
         "status": _on_status,
+        "reasoning": _on_reasoning,
         "token": _on_token,
         "tool_call": _on_tool_call,
         "tool_result": _on_tool_result,
@@ -891,6 +951,7 @@ class AguiAdapter:
         "final": _on_final,
         "stopped": _on_stopped,
         "error": _on_error,
+        "notice": _on_notice,
     }
 
     # ── building blocks ─────────────────────────────────────────────────────
@@ -943,6 +1004,7 @@ class AguiAdapter:
                 )
             self._pending_results.clear()
         events.extend(self._close_text(None, text_meta))
+        events.extend(self._close_reasoning())
         events.extend(self._close_thinking())
         events.extend(self._close_summary())
         return events
@@ -958,6 +1020,17 @@ class AguiAdapter:
             return []
         self._thinking_open = False
         return [StepFinishedEvent(step_name=STEP_THINKING)]
+
+    def _close_reasoning(self) -> List[AguiEvent]:
+        """End the open reasoning message. Empty when none is open."""
+        if not self._reasoning_open:
+            return []
+        self._reasoning_open = False
+        message_id = self._reasoning_message_id
+        return [
+            ReasoningMessageEndEvent(message_id=message_id),
+            ReasoningEndEvent(message_id=message_id),
+        ]
 
     def _text_delta(
         self, delta: str, metadata: Optional[Dict[str, Any]] = None
