@@ -629,7 +629,7 @@ def test_provider_attach_maps_gone_and_keeps_other_errors(monkeypatch):
     mode: dict = {"status": "TERMINATED", "error": None}
 
     class CodeInterpreter:
-        def __init__(self, region, integration_source=None):
+        def __init__(self, region, session=None, integration_source=None):
             self.identifier = None
             self.session_id = None
 

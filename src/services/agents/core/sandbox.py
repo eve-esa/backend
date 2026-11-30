@@ -41,6 +41,15 @@ _PROVIDER_ENV = "SANDBOX_PROVIDER"
 _AGENTCORE_TTL_MAX = 28800
 _REUSE_MARGIN_S = 60
 _DEFAULT_AGENTCORE_ID = "aws.codeinterpreter.v1"
+# bedrock_agentcore builds its data plane client with Config(read_timeout=300).
+# A command must end, and its reply arrive, before that. The margin covers the
+# 5 seconds GNU ``timeout`` waits before SIGKILL plus the reply itself.
+_AGENTCORE_READ_TIMEOUT_S = 300
+_COMMAND_TIMEOUT_MARGIN_S = 30
+_COMMAND_TIMEOUT_MAX_S = _AGENTCORE_READ_TIMEOUT_S - _COMMAND_TIMEOUT_MARGIN_S
+_COMMAND_TIMEOUT_DEFAULT_S = 240
+# What AgentCoreSandbox.execute returns when the data plane read times out.
+_READ_TIMEOUT_OUTPUT = "Error executing command: Read timeout on endpoint URL"
 _DEFAULT_OPENSANDBOX_IMAGE = "python:3.12"
 _SKILLS_PREFIX = "/skills/"
 _CONVERSATION_HISTORY = "/conversation_history/"
@@ -352,6 +361,20 @@ def sandbox_reuse_limit_s() -> int:
     return AGENTIC_TURN_DEADLINE + _REUSE_MARGIN_S
 
 
+def sandbox_command_timeout_s() -> int:
+    """Longest an AgentCore shell command may run, in seconds.
+
+    Applied when the model gives no timeout, and the ceiling for one it gives.
+    Clamped below the data plane read timeout, so the command is stopped and
+    its output returned before the client gives up on the reply.
+    """
+    return _setting(
+        "SANDBOX_COMMAND_TIMEOUT_S",
+        _COMMAND_TIMEOUT_DEFAULT_S,
+        upper=_COMMAND_TIMEOUT_MAX_S,
+    )
+
+
 def _require(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
@@ -376,12 +399,33 @@ def _agentcore_session_ended(exc: BaseException) -> bool:
     )
 
 
+def _agentcore_boto3_session() -> Any:
+    """A boto3 session whose AgentCore clients send each call once.
+
+    ``executeCommand`` is not idempotent, and botocore retries a read timeout
+    by sending the command again: three attempts of 300 seconds kept one
+    tool call waiting 900 seconds. The client keeps its own read timeout,
+    since a config passed to ``client()`` wins over the session default only
+    for the keys it sets. ``total_max_attempts`` counts the first call, while
+    ``max_attempts`` counts retries only.
+    """
+    import boto3
+    import botocore.session
+    from botocore.config import Config
+
+    core = botocore.session.get_session()
+    core.set_default_client_config(Config(retries={"total_max_attempts": 1}))
+    return boto3.Session(botocore_session=core)
+
+
 def _agentcore_client(region: str, identifier: str, sandbox_id: str) -> Any:
     from bedrock_agentcore.tools.code_interpreter_client import CodeInterpreter
     from langchain_agentcore_codeinterpreter.sandbox import INTEGRATION_SOURCE
 
     interpreter = CodeInterpreter(
-        region=region, integration_source=INTEGRATION_SOURCE
+        region=region,
+        session=_agentcore_boto3_session(),
+        integration_source=INTEGRATION_SOURCE,
     )
     interpreter.identifier = identifier
     interpreter.session_id = sandbox_id
@@ -407,7 +451,9 @@ def _agentcore_handle(
     destroy: Callable[[], None],
 ) -> SandboxSession:
     return SandboxSession(
-        prepare_workspace_layout(_bind_skills_shell(sandbox)),
+        prepare_workspace_layout(
+            _bind_skills_shell(_cap_command_timeout(sandbox))
+        ),
         provider="agentcore",
         sandbox_id=sandbox_id,
         destroy=destroy,
@@ -432,6 +478,7 @@ def _start_agentcore() -> SandboxSession:
 
     sandbox = AgentCoreSandbox.create(
         region=region,
+        boto3_session=_agentcore_boto3_session(),
         identifier=identifier,
         session_timeout_seconds=lifetime,
     )
@@ -769,6 +816,48 @@ def _replace_path_token(command: str, prefix: str, root: str) -> str:
         rf"(?<![\w./\-]){re.escape(prefix)}(?=/|(?![\w./\-]))"
     )
     return pattern.sub(lambda _match: root, command)
+
+
+def _read_timeout_message(limit: int) -> str:
+    return (
+        f"Error: the sandbox did not answer within {_AGENTCORE_READ_TIMEOUT_S} "
+        f"seconds and the command was abandoned. It may still be running. "
+        f"Commands are stopped after {limit} seconds: run longer work in the "
+        "background and check on it instead of repeating the command."
+    )
+
+
+def _cap_command_timeout(backend: Any) -> Any:
+    """Give every AgentCore ``execute`` a timeout no longer than the cap.
+
+    No timeout, or zero, becomes ``SANDBOX_COMMAND_TIMEOUT_S``. A longer one
+    is cut to it. ``AgentCoreSandbox`` then stops the command inside the
+    sandbox and adds "Command timed out after N seconds." to the output.
+    A data plane read timeout, if one still happens, comes back as a single
+    clear error. Nothing here logs the command.
+    """
+    original = getattr(backend, "execute", None)
+    if original is None:
+        return backend
+
+    def execute(
+        command: str, *args: Any, timeout: Optional[int] = None, **kwargs: Any
+    ):
+        cap = sandbox_command_timeout_s()
+        limit = cap if not timeout or timeout <= 0 or timeout > cap else int(timeout)
+        result = original(command, *args, timeout=limit, **kwargs)
+        output = getattr(result, "output", None)
+        if (
+            getattr(result, "exit_code", None) == 1
+            and isinstance(output, str)
+            and output.startswith(_READ_TIMEOUT_OUTPUT)
+        ):
+            logger.warning("sandbox.command_read_timeout limit_s=%s", limit)
+            result.output = _read_timeout_message(limit)
+        return result
+
+    backend.execute = execute
+    return backend
 
 
 def _bind_skills_shell(backend: Any) -> Any:
