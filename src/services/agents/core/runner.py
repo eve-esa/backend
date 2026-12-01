@@ -18,7 +18,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import BackgroundTasks
 
@@ -56,6 +56,7 @@ from src.services.generate_answer import (
     build_empty_answer_payload,
     build_endpoint_metadata,
     build_error_payload,
+    error_event,
     deadline_error,
     deadline_overrides,
     endpoint_answered_by,
@@ -130,6 +131,7 @@ from src.services.token_rate_limiter import (
     count_tokens_for_texts,
 )
 from src.utils.error_logger import persist_policy_event
+from src.utils.redaction import redact_secrets
 from src.utils.helpers import (
     extract_documents_from_retrieval_payload,
     get_mongodb_uri,
@@ -817,6 +819,145 @@ def _update_messages(update: Dict[str, Any]) -> List[Any]:
     return msgs
 
 
+_PROVIDER_REASON_MAX = 300
+# A provider's own message is shown only when it is this short: longer bodies
+# are HTML pages, stack traces or validation dumps that echo the request.
+_PROVIDER_MESSAGE_MAX = 200
+# Key-shaped tokens a provider may quote back ("Incorrect API key provided:
+# sk-..."). The exact key is masked first (``_provider_error_reason``); these
+# catch the rest: prefixed keys (sk-, sk-ant-, sk-proj-, gsk_, xai-, hf_, pk-,
+# key-), Google AIza keys, partial echoes (****abcd) and long opaque runs
+# (Mistral and Together keys have no prefix).
+_KEY_LIKE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk|gsk|pk|xai|hf|key)[-_][A-Za-z0-9_\-*.]{6,}"
+    r"|(?<![A-Za-z0-9])AIza[A-Za-z0-9_\-]{20,}"
+    r"|\*{3,}[A-Za-z0-9_\-]{2,}"
+    r"|(?<![A-Za-z0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_MASKED = "***"
+# What the user reads when the provider's message is missing or unusable.
+_STATUS_REASONS = {
+    400: "the provider refused the request",
+    401: "the API key was refused",
+    402: "the provider account has no credit left",
+    403: "the API key is not allowed to use this model",
+    404: "the model was not found",
+    408: "the model did not respond in time",
+    413: "the request was too large for this model",
+    422: "the provider refused the request",
+    429: "the provider's rate limit or quota was reached",
+}
+
+
+def _status_reason(status: Optional[int]) -> str:
+    if status is None:
+        return "the model call failed"
+    if status >= 500:
+        return "the provider had an internal error"
+    return _STATUS_REASONS.get(status, "the provider refused the request")
+
+
+def _provider_message(body: Any) -> Optional[str]:
+    """The provider's own message in an error body, when it is a short sentence.
+
+    Accepts ``{"message"}``, ``{"error": {"message"}}``, ``{"error": "..."}``,
+    ``{"detail": "..."}`` and a plain string. Anything else (HTML, a list of
+    validation errors, a long dump) gives None.
+    """
+    candidate: Any = body
+    if isinstance(body, dict):
+        nested = body.get("error")
+        if isinstance(nested, dict):
+            candidate = nested.get("message")
+        elif isinstance(nested, str):
+            candidate = nested
+        elif isinstance(body.get("message"), str):
+            candidate = body["message"]
+        else:
+            candidate = body.get("detail")
+    if not isinstance(candidate, str):
+        return None
+    text = " ".join(candidate.split())
+    if not text or len(text) > _PROVIDER_MESSAGE_MAX or "<" in text or "{" in text:
+        return None
+    return text
+
+
+def _mask_secrets(text: str, secrets: Sequence[str]) -> str:
+    for secret in secrets:
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, _MASKED)
+    text = redact_secrets(text)
+    return _KEY_LIKE.sub(_MASKED, text)
+
+
+def _provider_error_reason(error: BaseException, secrets: Sequence[str] = ()) -> str:
+    """Short, user-safe reason for a failed model call.
+
+    The provider's own message when it is a short sentence, a fixed phrase for
+    the HTTP status otherwise; never the raw exception text, which repeats the
+    whole body (HTML pages, the request echoed in a 422). ``secrets`` (the
+    key the call used) are masked first, then ``redact_secrets`` and the
+    key-shaped tokens; the length is capped.
+    """
+    if type(error).__name__ == "NodeTimeoutError" or isinstance(error, TimeoutError):
+        return "the model did not respond in time"
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = None
+    message = _provider_message(getattr(error, "body", None))
+    if message is not None:
+        message = _mask_secrets(message, secrets)
+    if not message or message == _MASKED:
+        message = _status_reason(status)
+    if status is not None:
+        message = f"{status}: {message}"
+    if len(message) > _PROVIDER_REASON_MAX:
+        message = message[: _PROVIDER_REASON_MAX - 1].rstrip() + "…"
+    return message
+
+
+def _client_secrets(llm: Any) -> tuple:
+    """The API key a client sends, so a provider echoing it can be masked."""
+    key = getattr(llm, "openai_api_key", None)
+    value = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+    return (value,) if isinstance(value, str) and value else ()
+
+
+def _recording_on_policy(
+    graph_name: Optional[str],
+    fallback: "_FallbackUse",
+    *,
+    secrets: Sequence[str] = (),
+    prompts: Optional[Dict[str, Any]] = None,
+):
+    """The graph's policy writer, plus: remember why the custom model failed.
+
+    Wired for a user's custom model only: a platform model's provider text
+    (Blablador 429 bodies, RunPod pages) is not for users. The reason also
+    goes into ``prompts`` at once, so a turn cut or failing after the switch
+    stores it too, not only one that answers.
+    """
+    persist = _graph_on_policy(graph_name)
+
+    async def on_policy(*, policy: str, error: Optional[BaseException] = None, **kwargs: Any) -> None:
+        # The policy row first: the back office counts it, and a failure
+        # building the reason must not lose it.
+        await persist(policy=policy, error=error, **kwargs)
+        if policy != "fallback":
+            return
+        try:
+            fallback.note_failure(error, secrets)
+        except Exception:
+            logger.warning("fallback reason not recorded", exc_info=True)
+            return
+        if prompts is not None and fallback.reason:
+            prompts["fallback_reason"] = fallback.reason
+
+    return on_policy
+
+
 @dataclass
 class _FallbackUse:
     """In-graph fallback seen during one agent run.
@@ -833,6 +974,15 @@ class _FallbackUse:
 
     used: bool = False
     seconds: float = 0.0
+    # Why the primary model failed, in the provider's words: the first error
+    # the graph's fallback policy reported (``note_failure``).
+    reason: Optional[str] = None
+
+    def note_failure(
+        self, error: Optional[BaseException], secrets: Sequence[str] = ()
+    ) -> None:
+        if error is not None and self.reason is None:
+            self.reason = _provider_error_reason(error, secrets)
 
     def observe(self, update: Dict[str, Any]) -> None:
         if "agent_fallback" in update:
@@ -1427,7 +1577,14 @@ class _AgenticBudgetTimeout(TimeoutError):
     resets it, so a long think does not time out before the answer. At 480s
     AGENTIC_TURN_DEADLINE cuts the turn. Must not open the LLM circuit:
     non-answer chunks mean the endpoint is up.
+
+    Reported as code "timeout" with ``limit_s`` set, so the client can say how
+    long the model had.
     """
+
+    def __init__(self, message: str, limit_s: Optional[float] = None):
+        super().__init__(message)
+        self.limit_s = limit_s
 
 
 def _record_endpoint_failure(
@@ -1458,6 +1615,22 @@ def _is_node_timeout_error(exc: BaseException) -> bool:
         return False
 
 
+def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
+    """``build_error_payload`` plus the limit of a LangGraph node timeout.
+
+    The model node runs under ``llm_run_timeout`` (AGENTIC_TIMEOUT).
+    ``NodeTimeoutError`` keeps that limit as ``timeout``, not ``limit_s``, so
+    without this a stuck node reads as a generic timeout while the budget
+    cut, the same 2 minutes, names its limit.
+    """
+    payload = build_error_payload(exc)
+    if "limit_s" not in payload and _is_node_timeout_error(exc):
+        limit_s = getattr(exc, "timeout", None)
+        if isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool) and limit_s > 0:
+            payload["limit_s"] = limit_s
+    return payload
+
+
 def _node_from_exception(exc: BaseException) -> Optional[str]:
     node = getattr(exc, "node", None)
     return node if isinstance(node, str) and node else None
@@ -1484,7 +1657,15 @@ def _record_in_graph_fallback(
     and a prompt-level 400 (the strict-template class) reproducing on every
     send would otherwise park a healthy endpoint indefinitely. Transport-level
     failures still open the circuit through the classified paths.
+
+    A user's custom model has no endpoint payload. The fallback still answered,
+    so one is built for it: without it ``generated_model_name`` stays empty and
+    the footer names the custom model that failed.
     """
+    if not endpoint:
+        return build_endpoint_metadata(
+            requested=None, chain=[], answered=LLMType.Fallback.value
+        )
     return endpoint_answered_by(endpoint, LLMType.Fallback.value)
 
 
@@ -3218,6 +3399,18 @@ async def generate_answer_agentic(
             skills_root=skills_root,
             user_id=user_id,
             conversation_id=conversation_id,
+            # Same as the streamed turn: a custom model's failure reason lands
+            # in llm_metadata, which the stored prompts spread.
+            on_policy=(
+                _recording_on_policy(
+                    getattr(agent, "name", None),
+                    _FallbackUse(),
+                    secrets=_client_secrets(llm),
+                    prompts=llm_metadata,
+                )
+                if llm_metadata.get("custom_model_id")
+                else None
+            ),
         )
         setup_latencies["setup_graph_compile_s"] = time.perf_counter() - step_start
 
@@ -3538,7 +3731,7 @@ async def generate_answer_agentic_stream_helper(
         error_info = build_error_payload(RuntimeError("LangGraph not available"))
         with contextlib.suppress(Exception):
             await persist_message_state(message_id, error=error_info)
-        yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+        yield error_event(error_info)
         return
 
     total_start = time.perf_counter()
@@ -3663,9 +3856,11 @@ async def generate_answer_agentic_stream_helper(
             final.update(_citation_fields())
             if error is not None:
                 # A failure after streamed text: the legacy client ignores
-                # it, the AG-UI adapter maps it to RUN_ERROR. The code
-                # only: ``message`` is raw exception text.
+                # it, the AG-UI adapter maps it to RUN_ERROR. The code and
+                # its limit only: ``message`` is raw exception text.
                 final["error"] = {"code": error["code"]}
+                if "limit_s" in error:
+                    final["error"]["limit_s"] = error["limit_s"]
             if artifact_ctx.storage_quota_exceeded and STORAGE_QUOTA_CODE not in storage_notices:
                 storage_notices.append(STORAGE_QUOTA_CODE)
             if storage_notices:
@@ -3680,6 +3875,54 @@ async def generate_answer_agentic_stream_helper(
             "prompts": llm_prompts or None,
             "generated_model_name": resolve_generated_model_name(endpoint_metadata),
         }
+
+    # Bound before the try: a turn cut by the deadline, the first-answer budget
+    # or an error still stores how long it ran (``_cut_turn_latencies``). A
+    # user Stop stores none: the UI ignores them and the back office figures
+    # keep to turns that ran to an end the user did not choose.
+    setup_latencies: Dict[str, float] = {}
+    gen_start: Optional[float] = None
+    node_latencies: Dict[str, float] = {}
+    first_token_latency: Optional[float] = None
+    fallback = _FallbackUse()
+
+    def _turn_latencies(
+        total_latency: float, generation_latency: float
+    ) -> Dict[str, Any]:
+        """``metadata.latencies`` of the turn, for the normal end and a cut alike."""
+        return fallback.merge_latencies(
+            _merge_retrieval_latencies(
+                _build_agentic_latencies(
+                    total_latency=total_latency,
+                    generation_latency=generation_latency,
+                    node_latencies=node_latencies,
+                    setup_latencies=setup_latencies,
+                    first_token_latency=first_token_latency,
+                    include_first_token=True,
+                ),
+                rag_tool_names,
+            )
+        )
+
+    def _cut_turn_latencies() -> Optional[Dict[str, Any]]:
+        """``metadata.latencies`` of a turn that did not reach the normal end.
+
+        Wall time from ``total_start`` to now, so a reload shows how long the
+        turn ran, not the span of its trace. None when they cannot be built:
+        the terminal write they go into is best effort and must not fail on it.
+        """
+        try:
+            now = time.perf_counter()
+            return _turn_latencies(
+                now - total_start,
+                now - gen_start if gen_start is not None else 0.0,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not build the latencies of a cut agentic turn: %s",
+                type(exc).__name__,
+            )
+            return None
 
     try:
         if cancelled():
@@ -3715,8 +3958,6 @@ async def generate_answer_agentic_stream_helper(
                 prior_sources, conversation_id, message_id
             ):
                 citation_rewriter = CitationRewriter(prior_sources, cite=False)
-
-        setup_latencies: Dict[str, float] = {}
 
         agent_graph_type = _resolve_agent_graph_type(request)
         step_start = time.perf_counter()
@@ -3803,6 +4044,16 @@ async def generate_answer_agentic_stream_helper(
             skills_root=skills_root,
             user_id=user_id,
             conversation_id=conversation_id,
+            on_policy=(
+                _recording_on_policy(
+                    getattr(agent, "name", None),
+                    fallback,
+                    secrets=_client_secrets(llm),
+                    prompts=llm_prompts,
+                )
+                if llm_prompts.get("custom_model_id")
+                else None
+            ),
         )
         setup_latencies["setup_graph_compile_s"] = time.perf_counter() - step_start
 
@@ -3822,11 +4073,8 @@ async def generate_answer_agentic_stream_helper(
         # This clock restarts on each announced tool call, each tool result
         # and each reasoning chunk. Silence is what it measures, not thinking.
         answer_budget_started_at = gen_start
-        first_token_latency: Optional[float] = None
         tokens_yielded = 0
-        fallback = _FallbackUse()
         node_start_time: float = gen_start
-        node_latencies: Dict[str, float] = {}
         # Separate from node_start_time/node_latencies above (kept for
         # metadata.latencies): the timeline computes each trace entry's real
         # started_at_s/latency_s per the agent/tool/final-answer timing rules.
@@ -4071,7 +4319,8 @@ async def generate_answer_agentic_stream_helper(
                 elapsed = time.perf_counter() - answer_budget_started_at
                 if elapsed > AGENTIC_TIMEOUT:
                     raise _AgenticBudgetTimeout(
-                        "No final-answer token received within AGENTIC_TIMEOUT"
+                        "No final-answer token received within AGENTIC_TIMEOUT",
+                        limit_s=AGENTIC_TIMEOUT,
                     )
                 first_token_latency = time.perf_counter() - total_start
                 add_span_event(
@@ -4192,7 +4441,18 @@ async def generate_answer_agentic_stream_helper(
                                 and not fallback_before
                                 and output_format == "json"
                             ):
-                                yield f"data: {json.dumps({'type': 'model_fallback', 'from': (endpoint_metadata or {}).get('answered'), 'to': LLMType.Fallback.value, 'reason': 'agent_error'})}\n\n"
+                                frame = {
+                                    "type": "model_fallback",
+                                    # A custom model has no endpoint payload:
+                                    # name it by the label the user gave it.
+                                    "from": (endpoint_metadata or {}).get("answered")
+                                    or llm_prompts.get("custom_model_display_name"),
+                                    "to": LLMType.Fallback.value,
+                                    "reason": "agent_error",
+                                }
+                                if fallback.reason:
+                                    frame["detail"] = fallback.reason
+                                yield f"data: {json.dumps(frame)}\n\n"
                             # An agent step is traced from its node update, not from
                             # the streamed chunks: the first chunk carrying a tool
                             # call has no arguments yet when the provider streams
@@ -4419,19 +4679,7 @@ async def generate_answer_agentic_stream_helper(
             answer = ""
         total_latency = time.perf_counter() - total_start
 
-        latencies = fallback.merge_latencies(
-            _merge_retrieval_latencies(
-                _build_agentic_latencies(
-                    total_latency=total_latency,
-                    generation_latency=gen_latency,
-                    node_latencies=node_latencies,
-                    setup_latencies=setup_latencies,
-                    first_token_latency=first_token_latency,
-                    include_first_token=True,
-                ),
-                rag_tool_names,
-            )
-        )
+        latencies = _turn_latencies(total_latency, gen_latency)
 
         if answer:
             answer_node = current_node or "agent"
@@ -4512,7 +4760,7 @@ async def generate_answer_agentic_stream_helper(
             # Nothing visible went out, so the error frame, not a final: the
             # client renders it with Retry, as for any failure before text.
             error_info = build_empty_answer_payload()
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
             return
         for event in _final_events(answer, latencies):
             yield event
@@ -4526,6 +4774,7 @@ async def generate_answer_agentic_stream_helper(
         if final_emitted or (isinstance(exc, GeneratorExit) and not stop):
             raise
         logger.info("Agentic generation cancelled")
+        cut_latencies = None if stop else _cut_turn_latencies()
         if step_frames is not None:
             # Same worker Stop: the route cancelled this task mid-call.
             step_frames.cancel_pending()
@@ -4536,10 +4785,18 @@ async def generate_answer_agentic_stream_helper(
             output=_answer_text(),
             documents=cancelled_documents,
             use_rag=cancelled_use_rag,
+            latencies=cut_latencies,
             trace=trace_entries or None,
             stopped=stop,
             error=None if stop else build_error_payload(exc),
             artifact_ids=_collected_artifact_ids(),
+            # A custom model that failed before the cut: keep why, the
+            # switch row reads it after a reload.
+            **(
+                {"prompts": llm_prompts}
+                if llm_prompts.get("fallback_reason")
+                else {}
+            ),
             **_citation_fields(),
         )
         # No frame can follow here: text the filter still holds was never
@@ -4552,6 +4809,9 @@ async def generate_answer_agentic_stream_helper(
         return
 
     except TimeoutError as exc:
+        # Taken first: the policy write and the link rewrite below are not
+        # part of the turn.
+        cut_latencies = _cut_turn_latencies()
         logger.warning("Agentic generation timed out: %s", exc)
         _record_endpoint_failure(endpoint_metadata, exc)
         await persist_policy_event(
@@ -4564,8 +4824,11 @@ async def generate_answer_agentic_stream_helper(
         )
         held_events = _held_token_events()
         answer = await _rewrite_file_links()
-        error_info = build_error_payload(exc)
+        error_info = _turn_error_payload(exc)
         timeout_documents, timeout_use_rag = _retrieval_state()
+        if step_frames is not None:
+            # A call in flight is stored as cut, as on the deadline path.
+            step_frames.cancel_pending()
         with contextlib.suppress(Exception):
             await persist_message_state(
                 message_id,
@@ -4573,6 +4836,8 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=timeout_documents,
                 use_rag=timeout_use_rag,
+                latencies=cut_latencies,
+                trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
                 **_attribution(),
@@ -4587,9 +4852,10 @@ async def generate_answer_agentic_stream_helper(
             for event in _final_events(answer, {}, error=error_info):
                 yield event
         else:
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     except Exception as exc:
+        cut_latencies = _cut_turn_latencies()
         logger.error("Agentic streaming error: %s", exc)
         _record_endpoint_failure(endpoint_metadata, exc)
         await persist_policy_event(
@@ -4600,10 +4866,12 @@ async def generate_answer_agentic_stream_helper(
             error=exc,
             graph=agent_graph_type,
         )
-        error_info = build_error_payload(exc)
+        error_info = _turn_error_payload(exc)
         held_events = _held_token_events()
         answer = _answer_text()
         error_documents, error_use_rag = _retrieval_state()
+        if step_frames is not None:
+            step_frames.cancel_pending()
         with contextlib.suppress(Exception):
             await persist_message_state(
                 message_id,
@@ -4611,6 +4879,8 @@ async def generate_answer_agentic_stream_helper(
                 output=answer,
                 documents=error_documents,
                 use_rag=error_use_rag,
+                latencies=cut_latencies,
+                trace=trace_entries or None,
                 error=error_info,
                 artifact_ids=_collected_artifact_ids(),
                 **_attribution(),
@@ -4625,7 +4895,7 @@ async def generate_answer_agentic_stream_helper(
             for event in _final_events(answer, {}, error=error_info):
                 yield event
         else:
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     finally:
         if sandbox_lease is not None:
@@ -4757,7 +5027,7 @@ async def run_agentic_generation_to_bus(
             )
         await bus.publish(
             message_id,
-            f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n",
+            error_event(error_info),
         )
     finally:
         try:

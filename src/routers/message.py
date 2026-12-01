@@ -35,6 +35,7 @@ from src.services.conversation_documents import collection_for_chat
 from src.services.generate_answer import (
     build_empty_answer_payload,
     build_error_payload,
+    error_event,
     finish_turn_if_cancelled_unstarted,
     generate_answer,
     get_shared_llm_manager,
@@ -872,6 +873,12 @@ async def retry(
                 existing_metadata["generated_model_name"] = (
                     resolve_generated_model_name(endpoint)
                 )
+            elif isinstance(prompts, dict) and prompts.get("custom_model_id"):
+                # The custom model answered this time: it has no endpoint
+                # payload, so the first attempt's fallback attribution goes,
+                # or the footer names the fallback model for this answer.
+                existing_metadata.pop("endpoint", None)
+                existing_metadata.pop("generated_model_name", None)
             if empty_answer:
                 # An empty regeneration is not a success: without a marker the
                 # frontend would render a blank bubble with no explanation.
@@ -1799,7 +1806,7 @@ async def stream_hallucination(
                 await message.save()
             except Exception:
                 pass
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     response = StreamingResponse(
         with_sse_keepalive(_generator()), media_type="text/event-stream"

@@ -2355,6 +2355,10 @@ class TestSandbox:
             session = await open_sandbox()
             await close_sandbox(session)
 
+        # The session only adds the no-resend rule for a timed out command
+        # (tests/test_sandbox_command_timeout.py). Credentials stay on the
+        # default chain.
+        boto3_session = created[0].pop("boto3_session")
         assert created == [
             {
                 "region": "eu-west-1",
@@ -2362,7 +2366,7 @@ class TestSandbox:
                 "session_timeout_seconds": 3600,
             }
         ]
-        assert "boto3_session" not in created[0]
+        assert boto3_session is not None
         assert sandbox.uploads == [[("/skills/eo/SKILL.md", b"hello skill")]]
         assert sandbox.closed == 1
         assert names == ["_open_sync", "close"]
