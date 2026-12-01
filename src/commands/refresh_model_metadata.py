@@ -64,8 +64,14 @@ def _flag(value: Any) -> Optional[bool]:
 
 
 def is_chat_model(model: dict) -> bool:
-    """Text in, text out, a context window, and no non-chat type."""
+    """Text in, text out, a context window, no non-chat type, and an id a chat
+    turn can call (``NON_CHAT_ID_PARTS`` in custom_model_allowlist)."""
+    # Late: the allowlist module pulls in the catalog and its settings.
+    from src.services.custom_model_allowlist import is_chat_model_id
+
     if model.get("type") in NON_CHAT_TYPES:
+        return False
+    if not is_chat_model_id(str(model.get("id") or "")):
         return False
     modalities = model.get("modalities") or {}
     inputs = modalities.get("input") or []

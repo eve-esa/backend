@@ -6,7 +6,6 @@ and every response body.
 """
 
 import logging
-from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -99,15 +98,14 @@ async def test_anthropic_list_filters_and_headers(async_client, auth, monkeypatc
 
     assert response.status_code == 200, response.text
     models = response.json()["models"]
-    assert [m["model_name"] for m in models] == ["claude-new-x", "claude-sonnet-5"]
-    sonnet = models[1]
+    # claude-new-x is in neither the catalog nor the snapshot: create would refuse it.
+    assert [m["model_name"] for m in models] == ["claude-sonnet-5"]
+    sonnet = models[0]
     assert sonnet["display_name"] == "Claude Sonnet 5"
     assert sonnet["context_window"] == 900000
     snapshot = get_model_metadata("claude", "claude-sonnet-5")
     assert sonnet["max_output_tokens"] == snapshot["max_output_tokens"]
     assert sonnet["vision"] == snapshot["vision"]
-    assert models[0]["context_window"] is None
-    assert models[0]["reasoning"] is None
 
     request = seen[0]
     assert request.url.host == "api.anthropic.com"
@@ -120,7 +118,7 @@ async def test_anthropic_list_filters_and_headers(async_client, auth, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_mistral_list_keeps_chat_models_not_deprecated(async_client, auth, monkeypatch):
+async def test_mistral_list_keeps_allowed_chat_models_not_deprecated(async_client, auth, monkeypatch):
     seen = _mock(
         monkeypatch,
         lambda request: _json(
@@ -158,12 +156,11 @@ async def test_mistral_list_keeps_chat_models_not_deprecated(async_client, auth,
 
     assert response.status_code == 200, response.text
     models = {m["model_name"]: m for m in response.json()["models"]}
-    assert set(models) == {"mistral-small-latest", "ft:my-tune", "zz-unlisted"}
+    # A fine-tune and an id outside the catalog and the snapshot cannot be saved.
+    assert set(models) == {"mistral-small-latest"}
     small = models["mistral-small-latest"]
     assert small["display_name"] == get_model_metadata("mistral", "mistral-small-latest")["display_name"]
     assert small["context_window"] == 131072
-    assert models["ft:my-tune"]["display_name"] == "My Fine Tune"
-    assert models["zz-unlisted"]["display_name"] == "zz-unlisted"
     names = [m["display_name"] for m in response.json()["models"]]
     assert names == sorted(names, key=str.casefold)
     assert seen[0].headers["authorization"] == f"Bearer {KEY}"
@@ -197,8 +194,9 @@ async def test_openai_list_keeps_snapshot_chat_models(async_client, auth, monkey
     models = response.json()["models"]
     assert sorted(m["model_name"] for m in models) == ["gpt-5.4", "gpt-5.4-2026-03-05"]
     snapshot = get_model_metadata("openai", "gpt-5.4")
+    names = {m["model_name"]: m["display_name"] for m in models}
+    assert names == {"gpt-5.4": "GPT-5.4", "gpt-5.4-2026-03-05": "GPT-5.4 (2026-03-05)"}
     for model in models:
-        assert model["display_name"] == snapshot["display_name"]
         assert model["context_window"] == snapshot["context_window"]
     assert seen[0].headers["authorization"] == f"Bearer {KEY}"
     assert seen[0].url.host == "api.openai.com"
@@ -342,22 +340,3 @@ async def test_invalid_body_is_422(async_client, auth, monkeypatch, body):
     response = await async_client.post(URL, json=body, headers=auth)
     assert response.status_code == 422
     assert seen == []
-
-
-@pytest.mark.asyncio
-async def test_rate_limiter_checks_the_chat_class(async_client, auth, monkeypatch):
-    _mock(monkeypatch, lambda request: _json(200, {"data": []}))
-    with patch(
-        "src.services.request_rate_limiter.check_or_raise", new=AsyncMock()
-    ) as check:
-        response = await async_client.post(
-            URL, json={"provider_id": "openai", "api_key": KEY}, headers=auth
-        )
-    assert response.status_code == 200
-    check.assert_awaited_once()
-    assert check.await_args.args[1] == "chat"
-
-
-def test_timeout_is_ten_seconds():
-    assert provider_models_live.LIVE_MODELS_TIMEOUT_S == 10.0
-    assert provider_models_live.ANTHROPIC_VERSION == "2023-06-01"

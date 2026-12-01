@@ -8,6 +8,8 @@ an error body can echo the key back.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -15,6 +17,7 @@ from urllib.parse import urlparse
 import httpx
 
 from src.schemas.custom_model import AvailableModel
+from src.services.custom_model_allowlist import NameBook
 from src.services.provider_catalog import (
     METADATA_FIELDS,
     CatalogProvider,
@@ -23,11 +26,14 @@ from src.services.provider_catalog import (
 
 logger = logging.getLogger(__name__)
 
+# One deadline for the whole call (connect, headers, body): httpx's own timeout
+# is per phase, so a host that drips the body would outlive it.
 LIVE_MODELS_TIMEOUT_S = 10.0
+# The three providers answer well under 100 KB. More is not a model list.
+LIVE_MODELS_MAX_BYTES = 2 * 1024 * 1024
 ANTHROPIC_HOST = "api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
 MISTRAL_HOST = "api.mistral.ai"
-_RETIRED_LIFECYCLES = {"deprecated", "retired"}
 
 # Tests swap in an httpx.MockTransport. None is the default network transport.
 _TRANSPORT: Optional[httpx.AsyncBaseTransport] = None
@@ -53,38 +59,58 @@ def _host(base_url: str) -> str:
     return (urlparse(base_url).hostname or "").lower()
 
 
-def _request_parts(provider: CatalogProvider, api_key: str) -> tuple[dict, dict]:
-    if _host(provider.base_url) == ANTHROPIC_HOST:
+def _kind(provider: CatalogProvider) -> str:
+    host = _host(provider.base_url)
+    if host == ANTHROPIC_HOST:
+        return "anthropic"
+    if host == MISTRAL_HOST:
+        return "mistral"
+    return "openai"
+
+
+def _request_parts(kind: str, api_key: str) -> tuple[dict, dict]:
+    if kind == "anthropic":
         headers = {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION}
         return headers, {"limit": "1000"}
     return {"Authorization": f"Bearer {api_key}"}, {}
 
 
-async def _fetch_entries(provider: CatalogProvider, api_key: str) -> list[dict]:
-    headers, params = _request_parts(provider, api_key)
+async def _get_body(url: str, headers: dict, params: dict) -> bytes:
+    async with httpx.AsyncClient(
+        timeout=LIVE_MODELS_TIMEOUT_S,
+        follow_redirects=False,
+        transport=_TRANSPORT,
+    ) as client:
+        async with client.stream("GET", url, headers=headers, params=params) as response:
+            status = response.status_code
+            if status in (401, 403):
+                raise ProviderModelsError(
+                    "provider_rejected_key",
+                    f"The provider did not accept this API key (HTTP {status}).",
+                )
+            if status != 200:
+                raise _unavailable(f"HTTP {status}")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > LIVE_MODELS_MAX_BYTES:
+                    raise _unavailable("HTTP 200, body too large")
+            return bytes(body)
+
+
+async def _fetch_entries(provider: CatalogProvider, kind: str, api_key: str) -> list[dict]:
+    headers, params = _request_parts(kind, api_key)
     url = f"{provider.base_url.rstrip('/')}/models"
     try:
-        async with httpx.AsyncClient(
-            timeout=LIVE_MODELS_TIMEOUT_S,
-            follow_redirects=False,
-            transport=_TRANSPORT,
-        ) as client:
-            response = await client.get(url, headers=headers, params=params)
-    except httpx.TimeoutException:
+        raw = await asyncio.wait_for(
+            _get_body(url, headers, params), timeout=LIVE_MODELS_TIMEOUT_S
+        )
+    except (asyncio.TimeoutError, httpx.TimeoutException):
         raise _unavailable("timeout") from None
     except httpx.HTTPError:
         raise _unavailable("connection error") from None
-
-    status = response.status_code
-    if status in (401, 403):
-        raise ProviderModelsError(
-            "provider_rejected_key",
-            f"The provider did not accept this API key (HTTP {status}).",
-        )
-    if status != 200:
-        raise _unavailable(f"HTTP {status}")
     try:
-        body = response.json()
+        body = json.loads(raw)
     except ValueError:
         raise _unavailable("HTTP 200, body is not JSON") from None
     if not isinstance(body, dict) or "error" in body or body.get("type") == "error":
@@ -102,17 +128,20 @@ def _lifecycle_state(entry: dict) -> str:
     return lifecycle.lower() if isinstance(lifecycle, str) else ""
 
 
-def _keep(kind: str, entry: dict, provider: CatalogProvider, catalog_names: set[str]) -> bool:
-    model_id = entry["id"]
+def _provider_side_ok(kind: str, entry: dict) -> bool:
+    """What the provider itself says about the entry, before the allowlist."""
     if kind == "anthropic":
-        return _lifecycle_state(entry) not in _RETIRED_LIFECYCLES
+        # Anthropic marks state in `lifecycle`. An entry without one is kept:
+        # the list endpoint omits the field on some API versions.
+        return _lifecycle_state(entry) in ("", "active")
     if kind == "mistral":
         capabilities = entry.get("capabilities")
-        chat = isinstance(capabilities, dict) and capabilities.get("completion_chat") is True
-        return chat and not entry.get("deprecation")
-    # OpenAI and any other provider answer every model kind (embeddings, audio,
-    # images). The snapshot holds chat models only, so it is the filter.
-    return model_id in catalog_names or get_model_metadata(provider.id, model_id) is not None
+        if not isinstance(capabilities, dict):
+            return False
+        chat = capabilities.get("completion_chat") is True
+        transcription = capabilities.get("audio_transcription") is True
+        return chat and not transcription and not entry.get("deprecation")
+    return True
 
 
 def _positive_int(value: Any) -> Optional[int]:
@@ -121,41 +150,71 @@ def _positive_int(value: Any) -> Optional[int]:
     return value
 
 
-def _provider_name(kind: str, entry: dict) -> Optional[str]:
-    field = {"anthropic": "display_name", "mistral": "name"}.get(kind)
-    name = entry.get(field) if field else None
-    if not isinstance(name, str) or not name.strip() or name.strip() == entry["id"]:
+_NAME_FIELD = {"anthropic": "display_name", "mistral": "name"}
+_WINDOW_FIELD = {"anthropic": "max_input_tokens", "mistral": "max_context_length"}
+
+
+def _alias_groups(kind: str, entries: list[dict]) -> list[tuple[set[str], list[dict]]]:
+    """Entries that name one model, merged: Mistral lists an alias
+    (`mistral-small-latest`) next to its target, linked by `name` and `aliases`."""
+    parent: dict[str, str] = {}
+
+    def find(item: str) -> str:
+        parent.setdefault(item, item)
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    def link(a: str, b: str) -> None:
+        parent[find(a)] = find(b)
+
+    for entry in entries:
+        find(entry["id"])
+        if kind != "mistral":
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip() and not any(c.isspace() for c in name):
+            link(entry["id"], name.strip())
+        for alias in entry.get("aliases") or []:
+            if isinstance(alias, str) and alias.strip():
+                link(entry["id"], alias.strip())
+
+    groups: dict[str, tuple[set[str], list[dict]]] = {}
+    for item in list(parent):
+        groups.setdefault(find(item), (set(), []))[0].add(item)
+    for entry in entries:
+        groups[find(entry["id"])][1].append(entry)
+    return list(groups.values())
+
+
+def _pick(ids: set[str], entries: list[dict], allowed: set[str]) -> Optional[str]:
+    """The id a group is saved under: a `*-latest` alias first, then a listed id."""
+    candidates = sorted(ids & allowed)
+    if not candidates:
         return None
-    return name.strip()
-
-
-def _provider_window(kind: str, entry: dict) -> Optional[int]:
-    field = {"anthropic": "max_input_tokens", "mistral": "max_context_length"}.get(kind)
-    return _positive_int(entry.get(field)) if field else None
-
-
-def _kind(provider: CatalogProvider) -> str:
-    host = _host(provider.base_url)
-    if host == ANTHROPIC_HOST:
-        return "anthropic"
-    if host == MISTRAL_HOST:
-        return "mistral"
-    return "openai"
+    listed = {entry["id"] for entry in entries}
+    candidates.sort(key=lambda name: (not name.endswith("-latest"), name not in listed, name))
+    return candidates[0]
 
 
 async def list_available_models(
     provider: CatalogProvider, api_key: str
 ) -> list[AvailableModel]:
-    """Chat models the key can use on this provider, sorted by display name.
+    """Chat models the key can use on this provider and that create accepts,
+    sorted by display name.
 
     Raises :class:`ProviderModelsError` with ``provider_rejected_key`` or
     ``provider_unavailable``.
     """
     kind = _kind(provider)
     try:
-        entries = await _fetch_entries(provider, api_key)
+        entries = await _fetch_entries(provider, kind, api_key)
     except ProviderModelsError as exc:
-        logger.warning(
+        # A typo in a key is the user's, not a fault: INFO. WARNING for a provider that fails.
+        level = logging.INFO if exc.code == "provider_rejected_key" else logging.WARNING
+        logger.log(
+            level,
             "custom_models.available.failed provider=%s code=%s reason=%s",
             provider.id,
             exc.code,
@@ -163,26 +222,40 @@ async def list_available_models(
         )
         raise
 
-    catalog_by_name = {model.model_name: model for model in provider.models}
+    book = NameBook(provider)
+    kept = [entry for entry in entries if _provider_side_ok(kind, entry)]
     models: dict[str, AvailableModel] = {}
-    for entry in entries:
-        model_name = entry["id"]
-        if model_name in models or not _keep(kind, entry, provider, set(catalog_by_name)):
+    for ids, group in _alias_groups(kind, kept):
+        model_name = _pick(ids, group, book.allowed)
+        if model_name is None or model_name in models:
             continue
+        own = next((e for e in group if e["id"] == model_name), group[0])
+        live_name = own.get(_NAME_FIELD[kind]) if kind in _NAME_FIELD else None
         snapshot = get_model_metadata(provider.id, model_name) or {}
-        catalog_model = catalog_by_name.get(model_name)
-        display_name = (
-            _provider_name(kind, entry)
-            or snapshot.get("display_name")
-            or (catalog_model.display_name if catalog_model else None)
-            or model_name
-        )
         fields = {field: snapshot.get(field) for field in METADATA_FIELDS}
-        fields["context_window"] = _provider_window(kind, entry) or fields["context_window"]
+        window_field = _WINDOW_FIELD.get(kind)
+        fields["context_window"] = (
+            _positive_int(own.get(window_field)) if window_field else None
+        ) or fields["context_window"]
         models[model_name] = AvailableModel(
-            model_name=model_name, display_name=display_name, **fields
+            model_name=model_name,
+            display_name=book.name_for(model_name, live_name),
+            **fields,
         )
+    _dedupe_names(models.values())
     return sorted(
         models.values(),
         key=lambda model: (model.display_name.casefold(), model.model_name),
     )
+
+
+def _dedupe_names(models) -> None:
+    """A name two entries still share (a provider name equal to a snapshot name)
+    gets the model id, so every entry of the list reads differently."""
+    models = list(models)
+    counts: dict[str, int] = {}
+    for model in models:
+        counts[model.display_name] = counts.get(model.display_name, 0) + 1
+    shared = [model for model in models if counts[model.display_name] > 1]
+    for model in shared:
+        model.display_name = f"{model.display_name} ({model.model_name})"

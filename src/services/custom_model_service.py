@@ -14,13 +14,15 @@ from src.config import CUSTOM_MODEL_MAX_PER_USER
 from src.database.models.message import Message
 from src.database.models.user_custom_model import UserCustomModel
 from src.schemas.custom_model import CustomModelPublic
-from src.services.custom_model_secrets import get_custom_model_api_key
-from src.services.provider_catalog import (
-    CatalogModel,
-    CatalogProvider,
-    get_catalog_provider,
-    get_model_metadata,
+from src.services.custom_model_allowlist import (
+    date_part,
+    derive_display_name,
+    enabled_catalog_model,
+    is_allowed,
+    is_disabled,
 )
+from src.services.custom_model_secrets import get_custom_model_api_key
+from src.services.provider_catalog import CatalogProvider, get_catalog_provider
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +80,13 @@ class ModelChoice(BaseModel):
         }
 
 
-def _unknown_model(provider_id: str, reference: str) -> HTTPException:
+def _unknown_model() -> HTTPException:
+    # A fixed text: the reference is the user's input.
     return HTTPException(
         status_code=422,
         detail={
             "code": "unknown_model",
-            "message": f"Model {reference!r} is not offered by provider {provider_id!r}",
+            "message": "This model is not offered by this provider",
         },
     )
 
@@ -95,10 +98,36 @@ async def _require_provider(provider_id: str) -> CatalogProvider:
     return provider
 
 
-def _catalog_model_by_id(
-    provider: CatalogProvider, catalog_model_id: Optional[str]
-) -> Optional[CatalogModel]:
-    return next((m for m in provider.models if m.id == catalog_model_id), None)
+async def unique_display_name(
+    user_id: str, name: str, model_name: str, exclude_id: Optional[str] = None
+) -> str:
+    """``name``, or a variant no other active row of the user holds.
+
+    The previous release keeps a unique (user, display_name) index, so names
+    stay unique per user and a rollback can rebuild it. A taken name gets the
+    date of the id, then the id, then a counter.
+    """
+    candidates = [name]
+    date = date_part(model_name)
+    if date and f"({date})" not in name:
+        candidates.append(f"{name} ({date})")
+    if model_name not in name:
+        candidates.append(f"{name} ({model_name})")
+    candidates += [f"{name} ({model_name}, {n})" for n in range(2, 10)]
+    query: dict[str, Any] = {
+        "user_id": user_id,
+        "deleted_at": None,
+        "display_name": {"$in": candidates},
+    }
+    if exclude_id:
+        query["_id"] = {"$ne": ObjectId(exclude_id)}
+    taken = {
+        doc.get("display_name")
+        async for doc in UserCustomModel.get_primary_collection().find(
+            query, {"display_name": 1}
+        )
+    }
+    return next((c for c in candidates if c not in taken), candidates[-1])
 
 
 async def resolve_model_choice(
@@ -109,34 +138,26 @@ async def resolve_model_choice(
 ) -> ModelChoice:
     """Resolve what the user picked and name it.
 
-    A ``model_name`` is accepted when the catalog or the models.dev snapshot
-    lists it for this provider. No provider call here: the live list already
-    showed the user what the key can reach. The name is the snapshot's, then
-    the catalog's, then the model name.
+    Accepted: an enabled catalog model, or an exact id the snapshot lists, if it
+    is a chat model and no disabled catalog entry names it (the allowlist the
+    live list uses too). No provider call here. The name comes from
+    ``derive_display_name``, the one the live list shows.
     """
     provider = await _require_provider(provider_id)
     if catalog_model_id is not None:
-        catalog_model = _catalog_model_by_id(provider, catalog_model_id)
+        catalog_model = enabled_catalog_model(provider, catalog_model_id)
         if catalog_model is None:
-            raise _unknown_model(provider_id, catalog_model_id)
+            raise _unknown_model()
     else:
-        catalog_model = next(
-            (m for m in provider.models if model_name in (m.model_name, m.id)), None
-        )
+        catalog_model = enabled_catalog_model(provider, model_name, by_name=True)
     resolved_name = catalog_model.model_name if catalog_model else str(model_name)
-    snapshot = get_model_metadata(provider.id, resolved_name)
-    if catalog_model is None and snapshot is None:
-        raise _unknown_model(provider_id, resolved_name)
-    display_name = (
-        (snapshot or {}).get("display_name")
-        or (catalog_model.display_name if catalog_model else None)
-        or resolved_name
-    )
+    if not is_allowed(provider, resolved_name):
+        raise _unknown_model()
     return ModelChoice(
         provider=provider,
         catalog_model_id=catalog_model.id if catalog_model else resolved_name,
         model_name=resolved_name,
-        display_name=display_name,
+        display_name=derive_display_name(provider, resolved_name),
     )
 
 
@@ -205,9 +226,11 @@ async def replace_custom_model(model: UserCustomModel) -> UserCustomModel:
 async def custom_model_endpoint(model: UserCustomModel) -> tuple[str, str]:
     """Base URL and provider model id a turn calls for this row.
 
-    The base URL always comes from the catalog provider. The model id follows
-    the catalog model when the row points at one, else it is the row's own, for
-    a model the user picked from the provider's live list.
+    The base URL always comes from the catalog provider. A row on an enabled
+    catalog model calls that model. A row on a catalog model the back office
+    disabled answers the 422 it always did. A row outside the catalog (a model
+    picked from the live list, or a catalog model since removed) calls its own
+    model id while the allowlist still accepts it.
     """
     invalid = HTTPException(
         status_code=422,
@@ -218,8 +241,17 @@ async def custom_model_endpoint(model: UserCustomModel) -> tuple[str, str]:
     provider = await get_catalog_provider(model.provider_id)
     if provider is None:
         raise invalid
-    catalog_model = _catalog_model_by_id(provider, model.catalog_model_id)
-    return provider.base_url, catalog_model.model_name if catalog_model else model.model_name
+    catalog_model = enabled_catalog_model(provider, model.catalog_model_id)
+    if catalog_model is not None:
+        return provider.base_url, catalog_model.model_name
+    if is_disabled(provider, model.catalog_model_id) or not is_allowed(
+        provider, model.model_name
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown model {model.catalog_model_id!r} for provider {model.provider_id!r}",
+        )
+    return provider.base_url, model.model_name
 
 
 def ensure_custom_model_has_credentials(model: UserCustomModel) -> None:
@@ -277,13 +309,10 @@ async def to_custom_model_public(model: UserCustomModel) -> CustomModelPublic:
     provider = await get_catalog_provider(model.provider_id) if model.provider_id else None
     if provider is not None:
         provider_display_name = provider.display_name
-        catalog_model = _catalog_model_by_id(provider, model.catalog_model_id)
+        catalog_model = enabled_catalog_model(provider, model.catalog_model_id)
         if catalog_model is not None:
-            model_display_name = catalog_model.display_name
             model_name = catalog_model.model_name
-        else:
-            snapshot = get_model_metadata(provider.id, model.model_name) or {}
-            model_display_name = snapshot.get("display_name") or model.model_name
+        model_display_name = derive_display_name(provider, model_name)
 
     return CustomModelPublic(
         id=model.id,

@@ -46,13 +46,34 @@ LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX = "user_custom_models_user_display_name"
 async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -> None:
     """One active row per user, provider and model, instead of per display name.
 
-    The backend now derives the display name, and two model ids can share one
-    (a dated and an undated snapshot), so the old index goes first. Rows written
-    under the old rule can already hold the same model twice: then the build
-    fails, startup goes on with a WARNING and no unique index, and the create
-    and update routes still refuse a duplicate with their own read check. The
-    next startup after the duplicates are removed builds it.
+    The new index is built first and the old one dropped only after it exists,
+    so a failed build leaves the database as the previous release had it. Names
+    stay unique per user (``unique_display_name``), so keeping the old index is
+    safe and a rollback can rebuild it. A build that fails for any database
+    reason (rows written under the old rule holding the same model twice, a
+    DocumentDB code) logs one WARNING and startup goes on: the create and
+    update routes refuse duplicates with their own read check, and the next
+    startup retries.
     """
+    try:
+        await _create_index(
+            collection,
+            [("user_id", 1), ("provider_id", 1), ("model_name", 1)],
+            name=CUSTOM_MODEL_UNIQUE_INDEX,
+            unique=True,
+            partialFilterExpression={"deleted_at": None},
+        )
+    except OperationFailure as exc:
+        reason = "duplicate_rows" if exc.code in _DUPLICATE_KEY_CODES else "build_failed"
+        # No key values in the line: they carry user ids.
+        logger.warning(
+            "custom_models.unique_index_skipped index=%s reason=%s code=%s "
+            "action=the old index stays, the next startup retries",
+            CUSTOM_MODEL_UNIQUE_INDEX,
+            reason,
+            exc.code,
+        )
+        return
     try:
         await collection.drop_index(LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
         logger.info("Dropped index %s", LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
@@ -64,23 +85,6 @@ async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -
                 LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX,
                 exc.code,
             )
-    try:
-        await _create_index(
-            collection,
-            [("user_id", 1), ("provider_id", 1), ("model_name", 1)],
-            name=CUSTOM_MODEL_UNIQUE_INDEX,
-            unique=True,
-            partialFilterExpression={"deleted_at": None},
-        )
-    except OperationFailure as exc:
-        if exc.code not in _DUPLICATE_KEY_CODES:
-            raise
-        # No key values in the line: they carry user ids.
-        logger.warning(
-            "custom_models.unique_index_skipped index=%s reason=duplicate_rows "
-            "action=remove the duplicate active rows, the next startup builds it",
-            CUSTOM_MODEL_UNIQUE_INDEX,
-        )
 
 
 async def ensure_indexes() -> None:

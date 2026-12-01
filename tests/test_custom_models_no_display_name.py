@@ -96,7 +96,8 @@ async def test_create_with_catalog_model_id_derives_the_name(async_client, owner
     )
     assert response.status_code == 201, response.text
     body = response.json()
-    assert body["display_name"] == get_model_metadata("openai", "gpt-5.4-2026-03-05")["display_name"]
+    # The snapshot names the dated id like the undated gpt-5.4, so it carries its date.
+    assert body["display_name"] == "GPT-5.4 (2026-03-05)"
     assert body["catalog_model_id"] == "gpt-5.4-2026-03-05"
     assert body["model_name"] == "gpt-5.4-2026-03-05"
 
@@ -315,7 +316,7 @@ async def test_existing_rows_keep_their_stored_display_name(owner):
     )
     public = await to_custom_model_public(model)
     assert public.display_name == "My OpenAI"
-    assert public.model_display_name == "GPT-5.4"
+    assert public.model_display_name == "GPT-5.4 (2026-03-05)"
 
 
 @pytest.mark.asyncio

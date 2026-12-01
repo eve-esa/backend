@@ -17,7 +17,8 @@ from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
 
 # No display_name: the backend names the model (models.dev snapshot, then catalog).
-DERIVED_NAME = "GPT-5.4"
+# The snapshot also lists the undated gpt-5.4, so the dated id carries its date.
+DERIVED_NAME = "GPT-5.4 (2026-03-05)"
 CREATE_PAYLOAD = {
     "provider_id": "openai",
     "catalog_model_id": "gpt-5.4-2026-03-05",

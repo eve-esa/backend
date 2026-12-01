@@ -32,6 +32,7 @@ from src.services.custom_model_service import (
     replace_custom_model,
     resolve_model_choice,
     to_custom_model_public,
+    unique_display_name,
 )
 from src.services.provider_catalog import (
     get_catalog_provider,
@@ -64,7 +65,9 @@ async def list_models(
 @router.post(
     "/users/custom-models/available",
     response_model=AvailableModelsResponse,
-    dependencies=[Depends(enforce_request_rate("chat"))],
+    # Always enforced, like toolkit credential saves: each call tests a key
+    # against a third party from EVE's address.
+    dependencies=[Depends(enforce_request_rate("credentials"))],
 )
 async def list_available_custom_models(
     request: AvailableModelsRequest,
@@ -99,6 +102,9 @@ async def create_custom_model(
         model_name=request.model_name,
     )
     await ensure_not_duplicate(requesting_user.id, choice.provider.id, choice.model_name)
+    choice.display_name = await unique_display_name(
+        requesting_user.id, choice.display_name, choice.model_name
+    )
     model = await insert_custom_model(
         UserCustomModel(user_id=requesting_user.id, **choice.row_fields())
     )
@@ -146,6 +152,9 @@ async def update_custom_model(
         )
         await ensure_not_duplicate(
             requesting_user.id, model.provider_id, choice.model_name, exclude_id=model.id
+        )
+        choice.display_name = await unique_display_name(
+            requesting_user.id, choice.display_name, choice.model_name, exclude_id=model.id
         )
         apply_model_choice(model, choice)
     if request.api_key is not None:
