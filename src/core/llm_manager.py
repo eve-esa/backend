@@ -708,12 +708,17 @@ class LLMManager:
     def build_custom_client(
         self, *, base_url: str, model_name: str, api_key: str
     ) -> ChatOpenAI:
-        """Build a one-off ChatOpenAI client for a user-owned custom model."""
+        """Build a one-off ChatOpenAI client for a user-owned custom model.
+
+        No ``temperature``: each provider keeps its own default. Anthropic's
+        OpenAI-compatible API rejects any value below 1 on Claude 4.7 and later
+        (https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk),
+        and OpenAI's reasoning models reject non-default values too.
+        """
         return ReasoningChatOpenAI(
             api_key=api_key,
             base_url=base_url.rstrip("/"),
             model=model_name,
-            temperature=0.3,
             timeout=MODEL_TIMEOUT,
             max_retries=0,
         )

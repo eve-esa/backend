@@ -817,6 +817,49 @@ def _update_messages(update: Dict[str, Any]) -> List[Any]:
     return msgs
 
 
+_PROVIDER_REASON_MAX = 300
+# A provider error can quote the key it was given ("Incorrect API key provided:
+# sk-..."); the user sees this text, so a key-shaped token is masked.
+_KEY_LIKE = re.compile(r"\b(sk|pk|key)[-_][A-Za-z0-9_\-\*\.]{6,}", re.IGNORECASE)
+
+
+def _provider_error_reason(error: BaseException) -> str:
+    """Short, user-safe reason for a failed model call.
+
+    The provider's own message when the error carries one (the OpenAI client's
+    ``body["message"]``), the exception text otherwise, prefixed with the HTTP
+    status when there is one. Key-shaped tokens masked, length capped.
+    """
+    if type(error).__name__ == "NodeTimeoutError" or isinstance(error, TimeoutError):
+        return "the model did not respond in time"
+    body = getattr(error, "body", None)
+    message = None
+    if isinstance(body, dict):
+        nested = body.get("error") if isinstance(body.get("error"), dict) else body
+        message = nested.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = str(error) or type(error).__name__
+    message = _KEY_LIKE.sub(lambda m: f"{m.group(1)}-***", message.strip())
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        message = f"{status}: {message}"
+    if len(message) > _PROVIDER_REASON_MAX:
+        message = message[: _PROVIDER_REASON_MAX - 1].rstrip() + "…"
+    return message
+
+
+def _recording_on_policy(graph_name: Optional[str], fallback: "_FallbackUse"):
+    """The graph's policy writer, plus: remember why the primary model failed."""
+    persist = _graph_on_policy(graph_name)
+
+    async def on_policy(*, policy: str, error: Optional[BaseException] = None, **kwargs: Any) -> None:
+        if policy == "fallback":
+            fallback.note_failure(error)
+        await persist(policy=policy, error=error, **kwargs)
+
+    return on_policy
+
+
 @dataclass
 class _FallbackUse:
     """In-graph fallback seen during one agent run.
@@ -833,6 +876,13 @@ class _FallbackUse:
 
     used: bool = False
     seconds: float = 0.0
+    # Why the primary model failed, in the provider's words: the first error
+    # the graph's fallback policy reported (``note_failure``).
+    reason: Optional[str] = None
+
+    def note_failure(self, error: Optional[BaseException]) -> None:
+        if error is not None and self.reason is None:
+            self.reason = _provider_error_reason(error)
 
     def observe(self, update: Dict[str, Any]) -> None:
         if "agent_fallback" in update:
@@ -1484,7 +1534,15 @@ def _record_in_graph_fallback(
     and a prompt-level 400 (the strict-template class) reproducing on every
     send would otherwise park a healthy endpoint indefinitely. Transport-level
     failures still open the circuit through the classified paths.
+
+    A user's custom model has no endpoint payload. The fallback still answered,
+    so one is built for it: without it ``generated_model_name`` stays empty and
+    the footer names the custom model that failed.
     """
+    if not endpoint:
+        return build_endpoint_metadata(
+            requested=None, chain=[], answered=LLMType.Fallback.value
+        )
     return endpoint_answered_by(endpoint, LLMType.Fallback.value)
 
 
@@ -3849,6 +3907,7 @@ async def generate_answer_agentic_stream_helper(
             skills_root=skills_root,
             user_id=user_id,
             conversation_id=conversation_id,
+            on_policy=_recording_on_policy(getattr(agent, "name", None), fallback),
         )
         setup_latencies["setup_graph_compile_s"] = time.perf_counter() - step_start
 
@@ -4235,7 +4294,15 @@ async def generate_answer_agentic_stream_helper(
                                 and not fallback_before
                                 and output_format == "json"
                             ):
-                                yield f"data: {json.dumps({'type': 'model_fallback', 'from': (endpoint_metadata or {}).get('answered'), 'to': LLMType.Fallback.value, 'reason': 'agent_error'})}\n\n"
+                                frame = {
+                                    "type": "model_fallback",
+                                    "from": (endpoint_metadata or {}).get("answered"),
+                                    "to": LLMType.Fallback.value,
+                                    "reason": "agent_error",
+                                }
+                                if fallback.reason:
+                                    frame["detail"] = fallback.reason
+                                yield f"data: {json.dumps(frame)}\n\n"
                             # An agent step is traced from its node update, not from
                             # the streamed chunks: the first chunk carrying a tool
                             # call has no arguments yet when the provider streams
@@ -4505,6 +4572,9 @@ async def generate_answer_agentic_stream_helper(
             # The footer prefers agentic_llm_resolved when a fallback ran; it
             # must name the model that answered, not the one that died.
             llm_prompts["agentic_llm_resolved"] = LLMType.Fallback.value
+            if fallback.reason:
+                # Why the chosen model failed, shown beside the switch.
+                llm_prompts["fallback_reason"] = fallback.reason
         documents, use_rag = _retrieval_state()
         await persist_message_state(
             message_id,
