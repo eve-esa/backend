@@ -7,6 +7,7 @@ import contextvars
 import logging
 from enum import Enum
 from typing import Any, AsyncGenerator, Dict, Iterator, Mapping, Optional
+from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
@@ -456,6 +457,24 @@ class BreakerAwareChatOpenAI(ReasoningChatOpenAI):
                 yield chunk
 
 
+CUSTOM_MODEL_TEMPERATURE = 0.3
+# Providers whose catalog models refuse a non-default temperature, so the
+# request leaves it out and the provider keeps its own default:
+# - Anthropic's OpenAI-compatible API answers 400 for any value below 1 on
+#   Claude 4.7 and later
+#   (https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk).
+# - OpenAI's GPT-5 models are reasoning models, which accept only the default.
+_NO_TEMPERATURE_HOSTS = frozenset({"api.anthropic.com", "api.openai.com"})
+
+
+def custom_model_temperature(base_url: str) -> Optional[float]:
+    """The ``temperature`` a custom model is called with; None leaves it out."""
+    host = (urlsplit(base_url.strip()).hostname or "").lower()
+    if host in _NO_TEMPERATURE_HOSTS:
+        return None
+    return CUSTOM_MODEL_TEMPERATURE
+
+
 class LLMManager:
     """Manages interactions with different language models."""
 
@@ -710,15 +729,14 @@ class LLMManager:
     ) -> ChatOpenAI:
         """Build a one-off ChatOpenAI client for a user-owned custom model.
 
-        No ``temperature``: each provider keeps its own default. Anthropic's
-        OpenAI-compatible API rejects any value below 1 on Claude 4.7 and later
-        (https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk),
-        and OpenAI's reasoning models reject non-default values too.
+        ``temperature`` is ``CUSTOM_MODEL_TEMPERATURE``, except for the
+        providers that refuse it (``custom_model_temperature``).
         """
         return ReasoningChatOpenAI(
             api_key=api_key,
             base_url=base_url.rstrip("/"),
             model=model_name,
+            temperature=custom_model_temperature(base_url),
             timeout=MODEL_TIMEOUT,
             max_retries=0,
         )

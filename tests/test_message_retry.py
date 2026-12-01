@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.config import EVE_JSC_MODEL_NAME, MAIN_MODEL_NAME
+from src.config import EVE_JSC_MODEL_NAME, FALLBACK_MODEL_NAME, MAIN_MODEL_NAME
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
 from src.schemas.generation_request import GenerationRequest
@@ -245,6 +245,63 @@ async def test_retry_non_agentic_still_unpacks_six_values(
 
         assert response.status_code == 200, response.text
         assert response.json()["answer"] == "classic answer"
+    finally:
+        await cleanup_models(
+            [doc for doc in (user, conversation, message) if doc is not None]
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_custom_model_retry_drops_the_fallback_attribution(
+    async_client, monkeypatch
+):
+    """The first attempt fell back to the platform model; the retry is
+    answered by the custom model itself, which has no endpoint payload. The
+    old fallback attribution must go, or the footer names the fallback model
+    for the custom model's answer."""
+    user, token = await create_test_user_and_token()
+    conversation = message = None
+    try:
+        conversation, message = await _make_conversation_and_message(
+            user,
+            agentic=True,
+            metadata={
+                "generated_model_name": FALLBACK_MODEL_NAME,
+                "endpoint": build_endpoint_metadata(
+                    requested=None, chain=[], answered="fallback"
+                ),
+                "prompts": {
+                    "custom_model_id": "cm1",
+                    "used_fallback_llm": True,
+                    "fallback_reason": "400: `temperature` is deprecated for this model.",
+                },
+            },
+        )
+        prompts = {
+            "custom_model_id": "cm1",
+            "custom_model_display_name": "My Claude",
+            "custom_model_name": "claude-opus-4-8",
+            "used_fallback_llm": False,
+        }
+        agentic_result = (
+            AGENTIC_SEVEN_TUPLE[:4] + (prompts,) + AGENTIC_SEVEN_TUPLE[5:]
+        )
+        monkeypatch.setattr(
+            "src.routers.message.generate_answer_agentic",
+            AsyncMock(return_value=agentic_result),
+        )
+
+        response = await async_client.post(
+            f"/conversations/{conversation.id}/messages/{message.id}/retry",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        saved = await Message.find_by_id(message.id)
+        assert "endpoint" not in saved.metadata
+        assert "generated_model_name" not in saved.metadata
+        assert "fallback_reason" not in saved.metadata["prompts"]
+        assert saved.metadata["prompts"]["custom_model_name"] == "claude-opus-4-8"
     finally:
         await cleanup_models(
             [doc for doc in (user, conversation, message) if doc is not None]

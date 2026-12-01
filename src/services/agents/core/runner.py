@@ -18,7 +18,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
 
 from fastapi import BackgroundTasks
 
@@ -130,6 +130,7 @@ from src.services.token_rate_limiter import (
     count_tokens_for_texts,
 )
 from src.utils.error_logger import persist_policy_event
+from src.utils.redaction import redact_secrets
 from src.utils.helpers import (
     extract_documents_from_retrieval_payload,
     get_mongodb_uri,
@@ -818,44 +819,140 @@ def _update_messages(update: Dict[str, Any]) -> List[Any]:
 
 
 _PROVIDER_REASON_MAX = 300
-# A provider error can quote the key it was given ("Incorrect API key provided:
-# sk-..."); the user sees this text, so a key-shaped token is masked.
-_KEY_LIKE = re.compile(r"\b(sk|pk|key)[-_][A-Za-z0-9_\-\*\.]{6,}", re.IGNORECASE)
+# A provider's own message is shown only when it is this short: longer bodies
+# are HTML pages, stack traces or validation dumps that echo the request.
+_PROVIDER_MESSAGE_MAX = 200
+# Key-shaped tokens a provider may quote back ("Incorrect API key provided:
+# sk-..."). The exact key is masked first (``_provider_error_reason``); these
+# catch the rest: prefixed keys (sk-, sk-ant-, sk-proj-, gsk_, xai-, hf_, pk-,
+# key-), Google AIza keys, partial echoes (****abcd) and long opaque runs
+# (Mistral and Together keys have no prefix).
+_KEY_LIKE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sk|gsk|pk|xai|hf|key)[-_][A-Za-z0-9_\-*.]{6,}"
+    r"|(?<![A-Za-z0-9])AIza[A-Za-z0-9_\-]{20,}"
+    r"|\*{3,}[A-Za-z0-9_\-]{2,}"
+    r"|(?<![A-Za-z0-9])[A-Za-z0-9]{32,}(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_MASKED = "***"
+# What the user reads when the provider's message is missing or unusable.
+_STATUS_REASONS = {
+    400: "the provider refused the request",
+    401: "the API key was refused",
+    402: "the provider account has no credit left",
+    403: "the API key is not allowed to use this model",
+    404: "the model was not found",
+    408: "the model did not respond in time",
+    413: "the request was too large for this model",
+    422: "the provider refused the request",
+    429: "the provider's rate limit or quota was reached",
+}
 
 
-def _provider_error_reason(error: BaseException) -> str:
+def _status_reason(status: Optional[int]) -> str:
+    if status is None:
+        return "the model call failed"
+    if status >= 500:
+        return "the provider had an internal error"
+    return _STATUS_REASONS.get(status, "the provider refused the request")
+
+
+def _provider_message(body: Any) -> Optional[str]:
+    """The provider's own message in an error body, when it is a short sentence.
+
+    Accepts ``{"message"}``, ``{"error": {"message"}}``, ``{"error": "..."}``,
+    ``{"detail": "..."}`` and a plain string. Anything else (HTML, a list of
+    validation errors, a long dump) gives None.
+    """
+    candidate: Any = body
+    if isinstance(body, dict):
+        nested = body.get("error")
+        if isinstance(nested, dict):
+            candidate = nested.get("message")
+        elif isinstance(nested, str):
+            candidate = nested
+        elif isinstance(body.get("message"), str):
+            candidate = body["message"]
+        else:
+            candidate = body.get("detail")
+    if not isinstance(candidate, str):
+        return None
+    text = " ".join(candidate.split())
+    if not text or len(text) > _PROVIDER_MESSAGE_MAX or "<" in text or "{" in text:
+        return None
+    return text
+
+
+def _mask_secrets(text: str, secrets: Sequence[str]) -> str:
+    for secret in secrets:
+        if secret and len(secret) >= 8:
+            text = text.replace(secret, _MASKED)
+    text = redact_secrets(text)
+    return _KEY_LIKE.sub(_MASKED, text)
+
+
+def _provider_error_reason(error: BaseException, secrets: Sequence[str] = ()) -> str:
     """Short, user-safe reason for a failed model call.
 
-    The provider's own message when the error carries one (the OpenAI client's
-    ``body["message"]``), the exception text otherwise, prefixed with the HTTP
-    status when there is one. Key-shaped tokens masked, length capped.
+    The provider's own message when it is a short sentence, a fixed phrase for
+    the HTTP status otherwise; never the raw exception text, which repeats the
+    whole body (HTML pages, the request echoed in a 422). ``secrets`` (the
+    key the call used) are masked first, then ``redact_secrets`` and the
+    key-shaped tokens; the length is capped.
     """
     if type(error).__name__ == "NodeTimeoutError" or isinstance(error, TimeoutError):
         return "the model did not respond in time"
-    body = getattr(error, "body", None)
-    message = None
-    if isinstance(body, dict):
-        nested = body.get("error") if isinstance(body.get("error"), dict) else body
-        message = nested.get("message")
-    if not isinstance(message, str) or not message.strip():
-        message = str(error) or type(error).__name__
-    message = _KEY_LIKE.sub(lambda m: f"{m.group(1)}-***", message.strip())
     status = getattr(error, "status_code", None)
-    if isinstance(status, int):
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = None
+    message = _provider_message(getattr(error, "body", None))
+    if message is not None:
+        message = _mask_secrets(message, secrets)
+    if not message or message == _MASKED:
+        message = _status_reason(status)
+    if status is not None:
         message = f"{status}: {message}"
     if len(message) > _PROVIDER_REASON_MAX:
         message = message[: _PROVIDER_REASON_MAX - 1].rstrip() + "…"
     return message
 
 
-def _recording_on_policy(graph_name: Optional[str], fallback: "_FallbackUse"):
-    """The graph's policy writer, plus: remember why the primary model failed."""
+def _client_secrets(llm: Any) -> tuple:
+    """The API key a client sends, so a provider echoing it can be masked."""
+    key = getattr(llm, "openai_api_key", None)
+    value = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+    return (value,) if isinstance(value, str) and value else ()
+
+
+def _recording_on_policy(
+    graph_name: Optional[str],
+    fallback: "_FallbackUse",
+    *,
+    secrets: Sequence[str] = (),
+    prompts: Optional[Dict[str, Any]] = None,
+):
+    """The graph's policy writer, plus: remember why the custom model failed.
+
+    Wired for a user's custom model only: a platform model's provider text
+    (Blablador 429 bodies, RunPod pages) is not for users. The reason also
+    goes into ``prompts`` at once, so a turn cut or failing after the switch
+    stores it too, not only one that answers.
+    """
     persist = _graph_on_policy(graph_name)
 
     async def on_policy(*, policy: str, error: Optional[BaseException] = None, **kwargs: Any) -> None:
-        if policy == "fallback":
-            fallback.note_failure(error)
+        # The policy row first: the back office counts it, and a failure
+        # building the reason must not lose it.
         await persist(policy=policy, error=error, **kwargs)
+        if policy != "fallback":
+            return
+        try:
+            fallback.note_failure(error, secrets)
+        except Exception:
+            logger.warning("fallback reason not recorded", exc_info=True)
+            return
+        if prompts is not None and fallback.reason:
+            prompts["fallback_reason"] = fallback.reason
 
     return on_policy
 
@@ -880,9 +977,11 @@ class _FallbackUse:
     # the graph's fallback policy reported (``note_failure``).
     reason: Optional[str] = None
 
-    def note_failure(self, error: Optional[BaseException]) -> None:
+    def note_failure(
+        self, error: Optional[BaseException], secrets: Sequence[str] = ()
+    ) -> None:
         if error is not None and self.reason is None:
-            self.reason = _provider_error_reason(error)
+            self.reason = _provider_error_reason(error, secrets)
 
     def observe(self, update: Dict[str, Any]) -> None:
         if "agent_fallback" in update:
@@ -3276,6 +3375,18 @@ async def generate_answer_agentic(
             skills_root=skills_root,
             user_id=user_id,
             conversation_id=conversation_id,
+            # Same as the streamed turn: a custom model's failure reason lands
+            # in llm_metadata, which the stored prompts spread.
+            on_policy=(
+                _recording_on_policy(
+                    getattr(agent, "name", None),
+                    _FallbackUse(),
+                    secrets=_client_secrets(llm),
+                    prompts=llm_metadata,
+                )
+                if llm_metadata.get("custom_model_id")
+                else None
+            ),
         )
         setup_latencies["setup_graph_compile_s"] = time.perf_counter() - step_start
 
@@ -3907,7 +4018,16 @@ async def generate_answer_agentic_stream_helper(
             skills_root=skills_root,
             user_id=user_id,
             conversation_id=conversation_id,
-            on_policy=_recording_on_policy(getattr(agent, "name", None), fallback),
+            on_policy=(
+                _recording_on_policy(
+                    getattr(agent, "name", None),
+                    fallback,
+                    secrets=_client_secrets(llm),
+                    prompts=llm_prompts,
+                )
+                if llm_prompts.get("custom_model_id")
+                else None
+            ),
         )
         setup_latencies["setup_graph_compile_s"] = time.perf_counter() - step_start
 
@@ -4296,7 +4416,10 @@ async def generate_answer_agentic_stream_helper(
                             ):
                                 frame = {
                                     "type": "model_fallback",
-                                    "from": (endpoint_metadata or {}).get("answered"),
+                                    # A custom model has no endpoint payload:
+                                    # name it by the label the user gave it.
+                                    "from": (endpoint_metadata or {}).get("answered")
+                                    or llm_prompts.get("custom_model_display_name"),
                                     "to": LLMType.Fallback.value,
                                     "reason": "agent_error",
                                 }
@@ -4572,9 +4695,6 @@ async def generate_answer_agentic_stream_helper(
             # The footer prefers agentic_llm_resolved when a fallback ran; it
             # must name the model that answered, not the one that died.
             llm_prompts["agentic_llm_resolved"] = LLMType.Fallback.value
-            if fallback.reason:
-                # Why the chosen model failed, shown beside the switch.
-                llm_prompts["fallback_reason"] = fallback.reason
         documents, use_rag = _retrieval_state()
         await persist_message_state(
             message_id,
@@ -4643,6 +4763,13 @@ async def generate_answer_agentic_stream_helper(
             stopped=stop,
             error=None if stop else build_error_payload(exc),
             artifact_ids=_collected_artifact_ids(),
+            # A custom model that failed before the cut: keep why, the
+            # switch row reads it after a reload.
+            **(
+                {"prompts": llm_prompts}
+                if llm_prompts.get("fallback_reason")
+                else {}
+            ),
             **_citation_fields(),
         )
         # No frame can follow here: text the filter still holds was never
