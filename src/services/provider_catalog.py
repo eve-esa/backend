@@ -8,8 +8,10 @@ without redeploying; changes are picked up after the in-memory cache TTL.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 from typing import List
 from urllib.parse import urlparse
@@ -18,6 +20,7 @@ import yaml
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from src import config
 from src.config import EVE_JSC_BASE_URL, FEATURE_JSC_MODEL, IS_PROD
 from src.database.models.catalog_platform_model import CatalogPlatformModelDoc
 from src.database.models.catalog_provider import (
@@ -39,6 +42,21 @@ PROVIDER_CATALOG_CACHE_TTL_SECONDS = float(
 
 JSC_PLATFORM_MODEL_ID = "eve-instruct-jsc"
 JSC_LLM_TYPE = "eve_jsc"
+
+# Snapshot fields copied onto a public catalog model. The display name stays the
+# catalog's own.
+METADATA_FIELDS = (
+    "context_window",
+    "max_output_tokens",
+    "input_cost_per_mtok",
+    "output_cost_per_mtok",
+    "reasoning",
+    "tool_call",
+    "vision",
+)
+# A dated snapshot id (gpt-5.5-2026-04-23, claude-haiku-4-5-20251001) falls back
+# to its undated model when models.dev lists only that one.
+_DATE_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
 
 
 class CatalogModel(BaseModel):
@@ -74,6 +92,8 @@ class LoadedCatalog(BaseModel):
 _cache: LoadedCatalog | None = None
 _cache_expires_at: float = 0.0
 _cache_lock = asyncio.Lock()
+
+_metadata: dict | None = None
 
 
 def _validate_provider_base_url(base_url: str, *, provider_id: str) -> str:
@@ -179,6 +199,56 @@ def clear_provider_catalog_cache_for_tests() -> None:
     global _cache_lock
     invalidate_catalog_cache()
     _cache_lock = asyncio.Lock()
+    clear_model_metadata_cache_for_tests()
+
+
+def clear_model_metadata_cache_for_tests() -> None:
+    global _metadata
+    _metadata = None
+
+
+def _load_model_metadata() -> dict:
+    """Providers of the models.dev snapshot, read once per process.
+
+    A missing or broken file logs one WARNING and leaves every lookup empty: the
+    metadata is optional and nothing on the answer path depends on it.
+    """
+    global _metadata
+    if _metadata is not None:
+        return _metadata
+    path = config.PROVIDER_MODEL_METADATA_PATH
+    try:
+        with open(path, encoding="utf-8") as file:
+            providers = json.load(file)["providers"]
+        if not isinstance(providers, dict):
+            raise TypeError("providers is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning(
+            "provider model metadata unreadable path=%s error=%s",
+            path,
+            type(exc).__name__,
+        )
+        providers = {}
+    _metadata = providers
+    return providers
+
+
+def get_model_metadata(provider_id: str, model_name: str) -> dict | None:
+    """models.dev facts of one model of a catalog provider, or None."""
+    models = _load_model_metadata().get(provider_id)
+    if not isinstance(models, dict):
+        return None
+    entry = models.get(model_name)
+    if entry is None:
+        undated = _DATE_SUFFIX.sub("", model_name)
+        if undated != model_name:
+            entry = models.get(undated)
+    return dict(entry) if isinstance(entry, dict) else None
+
+
+def _public_metadata(provider_id: str, model_name: str) -> dict:
+    entry = get_model_metadata(provider_id, model_name) or {}
+    return {field: entry.get(field) for field in METADATA_FIELDS}
 
 
 async def _fetch_catalog_from_mongo() -> LoadedCatalog:
@@ -339,6 +409,7 @@ async def list_provider_catalog() -> List[ProviderCatalogPublic]:
                     id=model.id,
                     display_name=model.display_name,
                     model_name=model.model_name,
+                    **_public_metadata(provider.id, model.model_name),
                 )
                 for model in provider.models
             ],

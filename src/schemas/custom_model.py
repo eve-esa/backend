@@ -15,6 +15,14 @@ class ProviderCatalogModelPublic(BaseModel):
     id: str
     display_name: str
     model_name: str
+    # models.dev facts from the snapshot, None when it does not list the model.
+    context_window: Optional[int] = None
+    max_output_tokens: Optional[int] = None
+    input_cost_per_mtok: Optional[float] = None
+    output_cost_per_mtok: Optional[float] = None
+    reasoning: Optional[bool] = None
+    tool_call: Optional[bool] = None
+    vision: Optional[bool] = None
 
 
 class ProviderCatalogPublic(BaseModel):
