@@ -321,10 +321,11 @@ class RetrievalContextInterceptor:
     through, so ``is_retrieval_error_payload`` and the error logging
     interceptor keep seeing what they saw before.
 
-    Registered in ``tool_loader.py`` between the error logger and
-    ``ArtifactInterceptor``: the artifact stubs are markdown, never a
-    retrieval payload, and the error logger sees the reduced result, which is
-    still an error payload whenever the server sent one.
+    Registered in ``tool_loader.py`` as the innermost interceptor, inside the
+    error logger, while ``ArtifactInterceptor`` wraps the repeat guard: the
+    artifact stubs are markdown, never a retrieval payload, and the error
+    logger sees the reduced result, which is still an error payload whenever
+    the server sent one.
     """
 
     async def __call__(self, request: Any, handler: Any) -> Any:
