@@ -2291,12 +2291,6 @@ async def _classic_stream_events(
             error_type=type(e).__name__,
         )
         error_info = build_error_payload(e)
-        err_payload = {
-            "type": "error",
-            "code": error_info["code"],
-            "message": error_info["message"],
-            **({"limit_s": error_info["limit_s"]} if "limit_s" in error_info else {}),
-        }
         # The mid-stream commit-to-partial raise lands here: the walk state is
         # in scope, and the partial is exactly the message the endpoint
         # attribution exists to explain.
@@ -2336,7 +2330,7 @@ async def _classic_stream_events(
             error=error_info,
         )
 
-        yield f"data: {json.dumps(err_payload)}\n\n"
+        yield error_event(error_info)
 
 
 async def generate_answer_stream_generator(

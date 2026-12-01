@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import json
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -488,6 +489,35 @@ async def test_the_deadline_keeps_the_partial_output(turn, kind, monkeypatch):
     assert row.output == _TOKENS[0]
     assert row.metadata["error"]["code"] == "turn_deadline"
     assert row.metadata["error"]["limit_s"] == 0.3
+
+
+class _RecordingBus(StreamBus):
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+
+    async def publish(self, key, data):
+        if data.startswith("data: {"):
+            self.frames.append(json.loads(data[len("data: ") :]))
+        await super().publish(key, data)
+
+
+@pytest.mark.parametrize("kind", ["agentic", "classic"])
+async def test_the_deadline_frame_after_text_names_its_limit(turn, kind, monkeypatch):
+    """What the client gets live matches the stored row, so the notice does
+    not change on reload."""
+    user, conversation, message = turn
+    bus = _RecordingBus()
+    p1, p2 = _patch_bus(bus)
+    with p1, p2, _answer_pipeline(kind, monkeypatch, hang=True):
+        cm, task = _start(kind, user, conversation, message, None, deadline=0.3)
+        await asyncio.wait_for(task, timeout=5)
+
+    assert any(f.get("type") == "token" for f in bus.frames)
+    last = bus.frames[-1]
+    assert last["type"] == "error"
+    assert last["code"] == "turn_deadline"
+    assert last["limit_s"] == 0.3
 
 
 @pytest.mark.parametrize("kind", ["agentic", "classic"])

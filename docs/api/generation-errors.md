@@ -24,17 +24,18 @@ only, never from `message` or `type`.
 
 When the failure has a known limit, both channels also carry `limit_s`, the
 limit in seconds: the turn deadline for `turn_deadline`, and `AGENTIC_TIMEOUT`
-when an agentic turn got no answer token in time (`timeout`). Clients may use
-it to name the limit ("30 minutes"); it is absent when unknown.
+when an agentic turn got no answer token in time or one model call ran past it
+(`timeout`). Clients may use it to name the limit ("30 minutes"); it is absent
+when unknown.
 
 ```json
 {"type": "error", "code": "turn_deadline", "message": "...", "limit_s": 1800}
 ```
 
 A failure after text was streamed may arrive on the `final` event (its `error`
-field) instead of an `error` event, and the stored message keeps the partial
-`output` next to `metadata.error`. Clients must show the failure beside the
-partial answer, not only when the output is empty.
+field, `code` and `limit_s` only) instead of an `error` event, and the stored
+message keeps the partial `output` next to `metadata.error`. Clients must show
+the failure beside the partial answer, not only when the output is empty.
 
 ## Codes
 

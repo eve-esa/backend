@@ -1466,6 +1466,22 @@ def _is_node_timeout_error(exc: BaseException) -> bool:
         return False
 
 
+def _turn_error_payload(exc: BaseException) -> Dict[str, Any]:
+    """``build_error_payload`` plus the limit of a LangGraph node timeout.
+
+    The model node runs under ``llm_run_timeout`` (AGENTIC_TIMEOUT).
+    ``NodeTimeoutError`` keeps that limit as ``timeout``, not ``limit_s``, so
+    without this a stuck node reads as a generic timeout while the budget
+    cut, the same 2 minutes, names its limit.
+    """
+    payload = build_error_payload(exc)
+    if "limit_s" not in payload and _is_node_timeout_error(exc):
+        limit_s = getattr(exc, "timeout", None)
+        if isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool) and limit_s > 0:
+            payload["limit_s"] = limit_s
+    return payload
+
+
 def _node_from_exception(exc: BaseException) -> Optional[str]:
     node = getattr(exc, "node", None)
     return node if isinstance(node, str) and node else None
@@ -3671,9 +3687,11 @@ async def generate_answer_agentic_stream_helper(
             final.update(_citation_fields())
             if error is not None:
                 # A failure after streamed text: the legacy client ignores
-                # it, the AG-UI adapter maps it to RUN_ERROR. The code
-                # only: ``message`` is raw exception text.
+                # it, the AG-UI adapter maps it to RUN_ERROR. The code and
+                # its limit only: ``message`` is raw exception text.
                 final["error"] = {"code": error["code"]}
+                if "limit_s" in error:
+                    final["error"]["limit_s"] = error["limit_s"]
             if artifact_ctx.storage_quota_exceeded and STORAGE_QUOTA_CODE not in storage_notices:
                 storage_notices.append(STORAGE_QUOTA_CODE)
             if storage_notices:
@@ -4609,7 +4627,7 @@ async def generate_answer_agentic_stream_helper(
         )
         held_events = _held_token_events()
         answer = await _rewrite_file_links()
-        error_info = build_error_payload(exc)
+        error_info = _turn_error_payload(exc)
         timeout_documents, timeout_use_rag = _retrieval_state()
         if step_frames is not None:
             # A call in flight is stored as cut, as on the deadline path.
@@ -4651,7 +4669,7 @@ async def generate_answer_agentic_stream_helper(
             error=exc,
             graph=agent_graph_type,
         )
-        error_info = build_error_payload(exc)
+        error_info = _turn_error_payload(exc)
         held_events = _held_token_events()
         answer = _answer_text()
         error_documents, error_use_rag = _retrieval_state()

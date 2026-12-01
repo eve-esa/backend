@@ -16,11 +16,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import NodeTimeoutError
 
 from src.config import AGENTIC_TIMEOUT
 from src.database.models.message import Message
 from src.schemas.generation_request import GenerationRequest
-from src.services.agents.core.runner import generate_answer_agentic_stream_helper
+from src.services.agents.core.runner import (
+    _AgenticBudgetTimeout,
+    generate_answer_agentic_stream_helper,
+)
 from src.services.stream_bus import StreamBus
 from tests.test_agentic_fallback import _ManualClock, _patched_runner
 from tests.test_stop_before_first_token import (  # noqa: F401 (turn is a fixture)
@@ -220,6 +224,73 @@ async def test_the_budget_timeout_stores_latencies_and_the_trace():
     assert kwargs["latencies"]["total_latency"] == _SETUP_S + 6 + past
     assert kwargs["latencies"]["generation_latency"] == 6 + past
     assert kwargs["trace"]
+
+
+async def test_the_budget_timeout_frame_names_its_limit():
+    clock = _ManualClock()
+    graph = _Graph(clock, [(AGENTIC_TIMEOUT + 1, _answer())])
+
+    events = await _run(graph, clock, AsyncMock())
+
+    assert events[-1] == {
+        "type": "error",
+        "code": "timeout",
+        "message": "No final-answer token received within AGENTIC_TIMEOUT",
+        "limit_s": AGENTIC_TIMEOUT,
+    }
+
+
+def _node_timeout():
+    return NodeTimeoutError(
+        "agent", AGENTIC_TIMEOUT + 0.5, kind="run", run_timeout=AGENTIC_TIMEOUT
+    )
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _AgenticBudgetTimeout("no token", limit_s=AGENTIC_TIMEOUT),
+        _node_timeout(),
+    ],
+    ids=["budget", "node"],
+)
+async def test_a_timeout_after_text_names_its_limit_on_the_final_frame(exc):
+    """The text the user saw stays, and ``final.error`` carries the limit the
+    stored row has, so the live notice and the reloaded one read the same."""
+    clock = _ManualClock()
+    graph = _Graph(clock, [(1, _answer())], raise_exc=exc)
+    persist = AsyncMock()
+
+    events = await _run(graph, clock, persist)
+
+    final = events[-1]
+    assert final["type"] == "final"
+    assert final["answer"] == "done"
+    assert final["error"] == {"code": "timeout", "limit_s": AGENTIC_TIMEOUT}
+    assert _last_persist(persist)["error"]["limit_s"] == AGENTIC_TIMEOUT
+
+
+async def test_a_stuck_node_before_any_text_names_its_limit():
+    clock = _ManualClock()
+    graph = _Graph(clock, [(4, _tool_call())], raise_exc=_node_timeout())
+    persist = AsyncMock()
+
+    events = await _run(graph, clock, persist)
+
+    assert events[-1]["type"] == "error"
+    assert events[-1]["code"] == "timeout"
+    assert events[-1]["limit_s"] == AGENTIC_TIMEOUT
+    assert _last_persist(persist)["error"]["limit_s"] == AGENTIC_TIMEOUT
+
+
+async def test_an_error_after_text_has_no_limit_on_the_final_frame():
+    clock = _ManualClock()
+    graph = _Graph(clock, [(1, _answer())], raise_exc=RuntimeError("boom"))
+
+    events = await _run(graph, clock, AsyncMock())
+
+    assert events[-1]["type"] == "final"
+    assert events[-1]["error"] == {"code": "upstream_error"}
 
 
 # ─── 3. Error mid-turn ────────────────────────────────────────────────────────
