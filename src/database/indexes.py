@@ -37,6 +37,52 @@ async def _create_index(collection: AsyncIOMotorCollection, keys, **kwargs) -> N
             await asyncio.sleep(_BACKOFF_SECONDS * (2**attempt))
 
 
+_INDEX_NOT_FOUND = 27
+_DUPLICATE_KEY_CODES = (11000, 11001)
+CUSTOM_MODEL_UNIQUE_INDEX = "user_custom_models_user_provider_model"
+LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX = "user_custom_models_user_display_name"
+
+
+async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -> None:
+    """One active row per user, provider and model, instead of per display name.
+
+    The backend now derives the display name, and two model ids can share one
+    (a dated and an undated snapshot), so the old index goes first. Rows written
+    under the old rule can already hold the same model twice: then the build
+    fails, startup goes on with a WARNING and no unique index, and the create
+    and update routes still refuse a duplicate with their own read check. The
+    next startup after the duplicates are removed builds it.
+    """
+    try:
+        await collection.drop_index(LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
+        logger.info("Dropped index %s", LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
+    except OperationFailure as exc:
+        # Absent: a fresh database, or another worker dropped it first.
+        if exc.code != _INDEX_NOT_FOUND and "not found" not in str(exc).lower():
+            logger.warning(
+                "custom_models.legacy_index_drop_failed index=%s code=%s",
+                LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX,
+                exc.code,
+            )
+    try:
+        await _create_index(
+            collection,
+            [("user_id", 1), ("provider_id", 1), ("model_name", 1)],
+            name=CUSTOM_MODEL_UNIQUE_INDEX,
+            unique=True,
+            partialFilterExpression={"deleted_at": None},
+        )
+    except OperationFailure as exc:
+        if exc.code not in _DUPLICATE_KEY_CODES:
+            raise
+        # No key values in the line: they carry user ids.
+        logger.warning(
+            "custom_models.unique_index_skipped index=%s reason=duplicate_rows "
+            "action=remove the duplicate active rows, the next startup builds it",
+            CUSTOM_MODEL_UNIQUE_INDEX,
+        )
+
+
 async def ensure_indexes() -> None:
     """Create MongoDB indexes required by MCP proxy, usage tracking, API keys, artifacts, and messages."""
     mcp_servers = get_collection("mcp_servers")
@@ -162,13 +208,7 @@ async def ensure_indexes() -> None:
         name="bug_reports_by_user_time",
     )
 
-    await _create_index(
-        user_custom_models,
-        [("user_id", 1), ("display_name", 1)],
-        name="user_custom_models_user_display_name",
-        unique=True,
-        partialFilterExpression={"deleted_at": None},
-    )
+    await ensure_custom_model_unique_index(user_custom_models)
     await _create_index(
         user_custom_models,
         [("user_id", 1), ("created_at", -1)],

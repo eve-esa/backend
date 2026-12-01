@@ -418,6 +418,12 @@ async def list_provider_catalog() -> List[ProviderCatalogPublic]:
     ]
 
 
+async def get_catalog_provider(provider_id: str) -> CatalogProvider | None:
+    """The enabled catalog provider with this id, or None."""
+    catalog = await _load_catalog()
+    return next((p for p in catalog.providers if p.id == provider_id), None)
+
+
 async def resolve_catalog_entry(
     provider_id: str, catalog_model_id: str
 ) -> CatalogModelEntry:

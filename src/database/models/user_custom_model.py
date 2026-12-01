@@ -14,16 +14,20 @@ class UserCustomModel(MongoModel):
     row. ``secret_arn`` is legacy: rows created before envelope encryption keep
     their API key in AWS Secrets Manager until
     ``python -m src.commands.migrate_custom_model_secrets`` re-encrypts them and
-    clears the field. ``base_url`` and ``model_name`` are resolved from the
-    provider catalog at runtime.
+    clears the field. ``base_url`` comes from the provider catalog at runtime.
+    ``model_name`` is the provider's model id: a turn uses the catalog model's
+    when ``catalog_model_id`` names one, else this one (a model picked from the
+    provider's live list, whose ``catalog_model_id`` equals ``model_name``).
+    ``display_name`` is set by the backend at create time. One active row per
+    user, provider and model name (index ``user_custom_models_user_provider_model``).
     """
 
     user_id: str = Field(..., description="Owner user ID")
-    display_name: str = Field(..., description="User-facing label")
+    display_name: str = Field(..., description="User-facing label, derived from the model")
     provider_id: str = Field(..., description="Catalog provider identifier")
     catalog_model_id: str = Field(..., description="Catalog model identifier")
     model_name: str = Field(
-        ..., description="Provider API model identifier (denormalized from catalog)"
+        ..., description="Provider API model identifier"
     )
     base_url: Optional[str] = Field(
         default=None,

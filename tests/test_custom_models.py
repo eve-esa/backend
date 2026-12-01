@@ -16,8 +16,9 @@ from src.services.provider_catalog import clear_provider_catalog_cache_for_tests
 from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
 
+# No display_name: the backend names the model (models.dev snapshot, then catalog).
+DERIVED_NAME = "GPT-5.4"
 CREATE_PAYLOAD = {
-    "display_name": "My OpenAI",
     "provider_id": "openai",
     "catalog_model_id": "gpt-5.4-2026-03-05",
     "api_key": "sk-test-key",
@@ -63,7 +64,7 @@ async def test_list_models_includes_platform_providers_and_custom(async_client):
         assert any(m["id"] == "mistral-small-latest" for m in payload["platform"])
         assert any(p["id"] == "openai" for p in payload["providers"])
         assert len(payload["custom"]) == 1
-        assert payload["custom"][0]["display_name"] == "My OpenAI"
+        assert payload["custom"][0]["display_name"] == DERIVED_NAME
     finally:
         await UserCustomModel.delete_many({"user_id": user.id})
         await cleanup_models([user])
@@ -102,7 +103,7 @@ async def test_list_models_skips_legacy_custom_models(async_client):
         assert list_resp.status_code == 200
         payload = list_resp.json()
         assert len(payload["custom"]) == 1
-        assert payload["custom"][0]["display_name"] == "My OpenAI"
+        assert payload["custom"][0]["display_name"] == DERIVED_NAME
     finally:
         await UserCustomModel.delete_many({"user_id": user.id})
         await cleanup_models([user])
@@ -162,7 +163,8 @@ async def test_update_and_delete_custom_model(async_client):
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert patch_resp.status_code == 200
-            assert patch_resp.json()["display_name"] == "Renamed"
+            # display_name is no longer editable: sent, ignored.
+            assert patch_resp.json()["display_name"] == DERIVED_NAME
             update_secret.assert_awaited_once()
 
             delete_resp = await async_client.delete(
