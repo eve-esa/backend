@@ -56,6 +56,7 @@ INTERRUPT_REASONS = frozenset({"tool_approval"})
 
 RUN_ERROR_MESSAGES = {
     "timeout": "The model did not answer in time. Retry in a moment.",
+    "turn_deadline": "The answer took longer than the time allowed for one turn and was stopped. Retry, or ask a narrower question.",
     "empty_answer": "The model returned an empty answer. Retry.",
     "upstream_error": "Something went wrong while answering. Retry.",
     "stream_incomplete": "The answer stream was interrupted. Reload the conversation.",

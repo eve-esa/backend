@@ -48,6 +48,10 @@ TRACE = "4481c48c462beed158f2fe9a26f5b456"
 
 TERMINAL_TYPES = {"RUN_FINISHED", "RUN_ERROR"}
 COPY_TIMEOUT = "The model did not answer in time. Retry in a moment."
+COPY_TURN_DEADLINE = (
+    "The answer took longer than the time allowed for one turn and was stopped. "
+    "Retry, or ask a narrower question."
+)
 COPY_EMPTY = "The model returned an empty answer. Retry."
 COPY_UPSTREAM = "Something went wrong while answering. Retry."
 COPY_INCOMPLETE = "The answer stream was interrupted. Reload the conversation."
@@ -524,13 +528,13 @@ def test_budget_429_is_an_http_error_before_the_stream(retry_after, header):
         pytest.param([f_status(), f_token("Partial answer")], True, id="after-text"),
     ],
 )
-def test_generation_deadline_is_run_error_timeout(frames, keeps_text):
-    # The outer safety net (runner.py:2863-2874) publishes `error` with the code
-    # of GenerationDeadlineExceeded (generate_answer.py:2326-2333): "timeout".
+def test_generation_deadline_is_run_error_turn_deadline(frames, keeps_text):
+    # The outer safety net (run_agentic_generation_to_bus) publishes `error`
+    # with the code of GenerationDeadlineExceeded: "turn_deadline".
     raw = "Generation did not finish within 240 seconds"
-    events = _run([*frames, f_error("timeout", raw)])
+    events = _run([*frames, f_error("turn_deadline", raw)])
 
-    _assert_run_error(events, "timeout", COPY_TIMEOUT)
+    _assert_run_error(events, "turn_deadline", COPY_TURN_DEADLINE)
     assert raw not in json.dumps(events)
     assert not _of(events, "TOOL_CALL_RESULT")  # ghost results only on success
     if keeps_text:

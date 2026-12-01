@@ -6,7 +6,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from bson import ObjectId
 from fastapi import BackgroundTasks, HTTPException
@@ -186,15 +186,39 @@ def build_error_payload(exc: BaseException) -> Dict[str, Any]:
     means a serverless cold start (retry succeeds once the endpoint is warm),
     "empty_answer" a generation that finished with nothing, anything else a
     generic upstream failure. ``message`` is developer-facing diagnostics; user
-    copy derives from ``code`` only. Contract: docs/api/generation-errors.md.
+    copy derives from ``code`` only. "turn_deadline" is the whole turn cut at its
+    deadline, which says nothing about the model being cold. ``limit_s``, when
+    the exception knows its limit, lets the client name it ("30 minutes").
+    Contract: docs/api/generation-errors.md.
     """
     mro_names = {c.__name__ for c in type(exc).__mro__}
-    code = (
-        "timeout"
-        if isinstance(exc, TimeoutError) or (mro_names & _TIMEOUT_ERROR_NAMES)
-        else "upstream_error"
-    )
-    return {"code": code, "type": type(exc).__name__, "message": str(exc)[:500]}
+    if isinstance(exc, GenerationDeadlineExceeded):
+        code = "turn_deadline"
+    elif isinstance(exc, TimeoutError) or (mro_names & _TIMEOUT_ERROR_NAMES):
+        code = "timeout"
+    else:
+        code = "upstream_error"
+    payload: Dict[str, Any] = {
+        "code": code,
+        "type": type(exc).__name__,
+        "message": str(exc)[:500],
+    }
+    limit_s = getattr(exc, "limit_s", None)
+    if isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool) and limit_s > 0:
+        payload["limit_s"] = limit_s
+    return payload
+
+
+def error_event(error_info: Mapping[str, Any]) -> str:
+    """The SSE ``error`` frame for *error_info*: code, message and, when known, limit_s."""
+    event: Dict[str, Any] = {
+        "type": "error",
+        "code": error_info["code"],
+        "message": error_info["message"],
+    }
+    if "limit_s" in error_info:
+        event["limit_s"] = error_info["limit_s"]
+    return f"data: {json.dumps(event)}\n\n"
 
 
 class EmptyAnswer(Exception):
@@ -2267,11 +2291,6 @@ async def _classic_stream_events(
             error_type=type(e).__name__,
         )
         error_info = build_error_payload(e)
-        err_payload = {
-            "type": "error",
-            "code": error_info["code"],
-            "message": error_info["message"],
-        }
         # The mid-stream commit-to-partial raise lands here: the walk state is
         # in scope, and the partial is exactly the message the endpoint
         # attribution exists to explain.
@@ -2311,7 +2330,7 @@ async def _classic_stream_events(
             error=error_info,
         )
 
-        yield f"data: {json.dumps(err_payload)}\n\n"
+        yield error_event(error_info)
 
 
 async def generate_answer_stream_generator(
@@ -2363,12 +2382,16 @@ async def generate_answer_json_stream_generator(
 
 
 class GenerationDeadlineExceeded(TimeoutError):
-    """A streamed generation outlived its overall deadline."""
+    """A streamed generation outlived its overall deadline (code "turn_deadline")."""
+
+    def __init__(self, message: str, limit_s: Optional[float] = None):
+        super().__init__(message)
+        self.limit_s = limit_s
 
 
 def _deadline_exceeded(seconds: Optional[float]) -> GenerationDeadlineExceeded:
     return GenerationDeadlineExceeded(
-        f"Generation did not finish within {seconds or 0:g} seconds"
+        f"Generation did not finish within {seconds or 0:g} seconds", limit_s=seconds
     )
 
 
@@ -2591,7 +2614,7 @@ async def run_generation_to_bus(
             )
         await bus.publish(
             message_id,
-            f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n",
+            error_event(error_info),
         )
     finally:
         if user_id:
