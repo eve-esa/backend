@@ -2,7 +2,10 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -10,7 +13,10 @@ from src.config import APP_VERSION, CORS_ALLOWED_ORIGINS, configure_logging
 from src import observability
 from src.database.indexes import ensure_indexes
 from src.database.mongo import async_mongo_manager
-from src.services.provider_catalog import ensure_provider_catalog_seeded
+from src.services.provider_catalog import (
+    ensure_provider_catalog_seeded,
+    load_model_metadata,
+)
 from src.routers import (
     OpenAIProxyDispatcher,
     agui_router,
@@ -103,6 +109,23 @@ def register_routers(app: FastAPI):
     app.include_router(migration_router, tags=["Migration"])
 
 
+# The fields FastAPI's 422 keeps. ``input`` is the rejected value (a whole body
+# for a model validator, an API key or a password included) and ``ctx`` can
+# carry it too, and a 422 body reaches browser telemetry and /log-error.
+VALIDATION_ERROR_FIELDS = ("loc", "msg", "type")
+
+
+async def validation_error_without_input(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """FastAPI's 422 shape, without the request values."""
+    errors = [
+        {field: error[field] for field in VALIDATION_ERROR_FIELDS if field in error}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+
 def create_app(debug=False, **kwargs):
     """Create and configure the FastAPI app instance."""
 
@@ -113,6 +136,7 @@ def create_app(debug=False, **kwargs):
         await async_mongo_manager.connect()
         await ensure_indexes()
         await ensure_provider_catalog_seeded()
+        load_model_metadata()
         logging.info("Database connection established")
         observability.start_runtime_metrics()
         log_rate_limit_config()
@@ -191,6 +215,7 @@ def create_app(debug=False, **kwargs):
     }
 
     app = FastAPI(debug=debug, lifespan=lifespan, **kwargs)
+    app.add_exception_handler(RequestValidationError, validation_error_without_input)
 
     app.add_middleware(
         CORSMiddleware,

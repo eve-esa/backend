@@ -67,6 +67,13 @@ SUMMARY_TRIGGER_FRACTION = float(os.getenv("SUMMARY_TRIGGER_FRACTION", "0.85"))
 SUMMARY_KEEP_FRACTION = float(os.getenv("SUMMARY_KEEP_FRACTION", "0.10"))
 SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "2000"))
 TRUNCATE_ARGS_MAX_CHARS = int(os.getenv("TRUNCATE_ARGS_MAX_CHARS", "2000"))
+
+# Model facts from models.dev (context window, prices, capabilities), refreshed
+# by hand with src/commands/refresh_model_metadata.py.
+PROVIDER_MODEL_METADATA_PATH = getenv_or(
+    "PROVIDER_MODEL_METADATA_PATH", "provider_model_metadata.json"
+)
+
 # Standing rules. Prepended to the deep system prompt, which compaction does
 # not rewrite. Empty means there is nothing to pin.
 PINNED_CONTEXT = os.getenv("PINNED_CONTEXT", "")

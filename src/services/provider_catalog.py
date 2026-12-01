@@ -8,21 +8,22 @@ without redeploying; changes are picked up after the in-memory cache TTL.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import time
 from typing import List
 from urllib.parse import urlparse
 
 import yaml
-from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from src import config
 from src.config import EVE_JSC_BASE_URL, FEATURE_JSC_MODEL, IS_PROD
 from src.database.models.catalog_platform_model import CatalogPlatformModelDoc
 from src.database.models.catalog_provider import (
     CatalogProviderDoc,
-    CatalogProviderModelEntry,
 )
 from src.schemas.custom_model import (
     PlatformModel,
@@ -40,6 +41,21 @@ PROVIDER_CATALOG_CACHE_TTL_SECONDS = float(
 JSC_PLATFORM_MODEL_ID = "eve-instruct-jsc"
 JSC_LLM_TYPE = "eve_jsc"
 
+# Snapshot fields copied onto a public catalog model. The display name stays the
+# catalog's own.
+METADATA_FIELDS = (
+    "context_window",
+    "max_output_tokens",
+    "input_cost_per_mtok",
+    "output_cost_per_mtok",
+    "reasoning",
+    "tool_call",
+    "vision",
+)
+# A dated snapshot id (gpt-5.5-2026-04-23, claude-haiku-4-5-20251001) falls back
+# to its undated model when models.dev lists only that one.
+_DATE_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
 
 class CatalogModel(BaseModel):
     id: str
@@ -52,11 +68,9 @@ class CatalogProvider(BaseModel):
     display_name: str
     base_url: str
     models: List[CatalogModel] = Field(default_factory=list)
-
-
-class CatalogModelEntry(BaseModel):
-    provider: CatalogProvider
-    model: CatalogModel
+    # Entries the back office switched off. Kept so a disabled model stays
+    # refused at create and on a turn, even when the snapshot lists it.
+    disabled_models: List[CatalogModel] = Field(default_factory=list)
 
 
 class CatalogPlatformModel(BaseModel):
@@ -75,8 +89,10 @@ _cache: LoadedCatalog | None = None
 _cache_expires_at: float = 0.0
 _cache_lock = asyncio.Lock()
 
+_metadata: dict | None = None
 
-def _validate_provider_base_url(base_url: str, *, provider_id: str) -> str:
+
+def validate_provider_base_url(base_url: str, *, provider_id: str) -> str:
     normalized = base_url.strip().rstrip("/")
     parsed = urlparse(normalized)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -96,14 +112,17 @@ def _read_yaml_seed() -> dict:
 
 
 async def ensure_provider_catalog_seeded() -> None:
-    """Seed Mongo catalog collections from YAML when empty (first deploy/dev)."""
-    platform_count = await CatalogPlatformModelDoc.count_documents({})
-    provider_count = await CatalogProviderDoc.count_documents({})
-    if platform_count > 0 and provider_count > 0:
-        return
+    """Seed the platform models when empty and apply the provider YAML.
 
-    raw = _read_yaml_seed()
+    Platform models are written only into an empty collection. Providers go
+    through the same non-destructive apply as ``sync_provider_catalog --apply``
+    on every startup, so a new label, base URL, sort order, context window or
+    model in ``provider_models.yaml`` reaches every env without a manual step.
+    It never deletes and never changes an ``enabled`` flag.
+    """
+    platform_count = await CatalogPlatformModelDoc.count_documents({})
     if platform_count == 0:
+        raw = _read_yaml_seed()
         for index, item in enumerate(raw.get("platform", [])):
             doc = CatalogPlatformModelDoc(
                 catalog_id=item["id"],
@@ -125,40 +144,18 @@ async def ensure_provider_catalog_seeded() -> None:
             len(raw.get("platform", [])),
         )
 
-    if provider_count == 0:
-        for index, item in enumerate(raw.get("providers", [])):
-            provider_id = item["id"]
-            base_url = _validate_provider_base_url(
-                item["base_url"], provider_id=provider_id
-            )
-            models = [
-                CatalogProviderModelEntry(
-                    catalog_model_id=model["id"],
-                    display_name=model["display_name"],
-                    model_name=model["model_name"],
-                    context_window=model.get("context_window"),
-                    enabled=True,
-                )
-                for model in item.get("models", [])
-            ]
-            doc = CatalogProviderDoc(
-                catalog_id=provider_id,
-                display_name=item["display_name"],
-                base_url=base_url,
-                models=models,
-                enabled=True,
-                sort_order=index,
-            )
-            try:
-                await doc.save()
-            except ValueError:
-                logger.info(
-                    "Provider %r already seeded by another worker, skipping",
-                    provider_id,
-                )
-        logger.info(
-            "Seeded %d provider(s) into catalog_providers",
-            len(raw.get("providers", [])),
+    # Late: the sync module imports this one.
+    from src.services.provider_catalog_sync import apply_provider_catalog
+
+    try:
+        await apply_provider_catalog(path=PROVIDER_MODELS_PATH, apply=True)
+    except Exception as exc:
+        # The catalog already in Mongo keeps serving. The class only: a driver
+        # message can carry the host.
+        logger.warning(
+            "provider_catalog.sync_failed path=%s error=%s",
+            PROVIDER_MODELS_PATH,
+            type(exc).__name__,
         )
 
     invalidate_catalog_cache()
@@ -179,6 +176,68 @@ def clear_provider_catalog_cache_for_tests() -> None:
     global _cache_lock
     invalidate_catalog_cache()
     _cache_lock = asyncio.Lock()
+    clear_model_metadata_cache_for_tests()
+
+
+def clear_model_metadata_cache_for_tests() -> None:
+    global _metadata
+    _metadata = None
+
+
+def load_model_metadata() -> dict:
+    """Providers of the models.dev snapshot, read once per process.
+
+    The app calls it in the lifespan, so no request pays the file read.
+
+    A missing or broken file logs one WARNING and leaves every lookup empty: the
+    metadata is optional and nothing on the answer path depends on it.
+    """
+    global _metadata
+    if _metadata is not None:
+        return _metadata
+    path = config.PROVIDER_MODEL_METADATA_PATH
+    try:
+        with open(path, encoding="utf-8") as file:
+            providers = json.load(file)["providers"]
+        if not isinstance(providers, dict):
+            raise TypeError("providers is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        logger.warning(
+            "provider model metadata unreadable path=%s error=%s",
+            path,
+            type(exc).__name__,
+        )
+        providers = {}
+    _metadata = providers
+    return providers
+
+
+def snapshot_model_names(provider_id: str) -> tuple[str, ...]:
+    """The exact model ids the snapshot lists for a catalog provider."""
+    models = load_model_metadata().get(provider_id)
+    return tuple(models) if isinstance(models, dict) else ()
+
+
+def get_model_metadata(provider_id: str, model_name: str) -> dict | None:
+    """models.dev facts of one model of a catalog provider, or None.
+
+    A dated id falls back to its undated entry, for metadata only: what a user
+    may add is decided on exact ids (``snapshot_model_names``).
+    """
+    models = load_model_metadata().get(provider_id)
+    if not isinstance(models, dict):
+        return None
+    entry = models.get(model_name)
+    if entry is None:
+        undated = _DATE_SUFFIX.sub("", model_name)
+        if undated != model_name:
+            entry = models.get(undated)
+    return dict(entry) if isinstance(entry, dict) else None
+
+
+def _public_metadata(provider_id: str, model_name: str) -> dict:
+    entry = get_model_metadata(provider_id, model_name) or {}
+    return {field: entry.get(field) for field in METADATA_FIELDS}
 
 
 async def _fetch_catalog_from_mongo() -> LoadedCatalog:
@@ -203,20 +262,25 @@ async def _fetch_catalog_from_mongo() -> LoadedCatalog:
 
     providers: list[CatalogProvider] = []
     for doc in provider_docs:
-        enabled_models = [model for model in doc.models if model.enabled]
+
+        def entries(enabled: bool) -> list[CatalogModel]:
+            return [
+                CatalogModel(
+                    id=model.catalog_model_id,
+                    display_name=model.display_name,
+                    model_name=model.model_name,
+                )
+                for model in doc.models
+                if bool(model.enabled) is enabled
+            ]
+
         providers.append(
             CatalogProvider(
                 id=doc.catalog_id,
                 display_name=doc.display_name,
                 base_url=doc.base_url,
-                models=[
-                    CatalogModel(
-                        id=model.catalog_model_id,
-                        display_name=model.display_name,
-                        model_name=model.model_name,
-                    )
-                    for model in enabled_models
-                ],
+                models=entries(True),
+                disabled_models=entries(False),
             )
         )
 
@@ -339,6 +403,7 @@ async def list_provider_catalog() -> List[ProviderCatalogPublic]:
                     id=model.id,
                     display_name=model.display_name,
                     model_name=model.model_name,
+                    **_public_metadata(provider.id, model.model_name),
                 )
                 for model in provider.models
             ],
@@ -347,18 +412,7 @@ async def list_provider_catalog() -> List[ProviderCatalogPublic]:
     ]
 
 
-async def resolve_catalog_entry(
-    provider_id: str, catalog_model_id: str
-) -> CatalogModelEntry:
+async def get_catalog_provider(provider_id: str) -> CatalogProvider | None:
+    """The enabled catalog provider with this id, or None."""
     catalog = await _load_catalog()
-    for provider in catalog.providers:
-        if provider.id != provider_id:
-            continue
-        for model in provider.models:
-            if model.id == catalog_model_id:
-                return CatalogModelEntry(provider=provider, model=model)
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unknown model {catalog_model_id!r} for provider {provider_id!r}",
-        )
-    raise HTTPException(status_code=422, detail=f"Unknown provider {provider_id!r}")
+    return next((p for p in catalog.providers if p.id == provider_id), None)

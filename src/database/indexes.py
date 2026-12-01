@@ -37,6 +37,56 @@ async def _create_index(collection: AsyncIOMotorCollection, keys, **kwargs) -> N
             await asyncio.sleep(_BACKOFF_SECONDS * (2**attempt))
 
 
+_INDEX_NOT_FOUND = 27
+_DUPLICATE_KEY_CODES = (11000, 11001)
+CUSTOM_MODEL_UNIQUE_INDEX = "user_custom_models_user_provider_model"
+LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX = "user_custom_models_user_display_name"
+
+
+async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -> None:
+    """One active row per user, provider and model, instead of per display name.
+
+    The new index is built first and the old one dropped only after it exists,
+    so a failed build leaves the database as the previous release had it. Names
+    stay unique per user (``unique_display_name``), so keeping the old index is
+    safe and a rollback can rebuild it. A build that fails for any database
+    reason (rows written under the old rule holding the same model twice, a
+    DocumentDB code) logs one WARNING and startup goes on: the create and
+    update routes refuse duplicates with their own read check, and the next
+    startup retries.
+    """
+    try:
+        await _create_index(
+            collection,
+            [("user_id", 1), ("provider_id", 1), ("model_name", 1)],
+            name=CUSTOM_MODEL_UNIQUE_INDEX,
+            unique=True,
+            partialFilterExpression={"deleted_at": None},
+        )
+    except OperationFailure as exc:
+        reason = "duplicate_rows" if exc.code in _DUPLICATE_KEY_CODES else "build_failed"
+        # No key values in the line: they carry user ids.
+        logger.warning(
+            "custom_models.unique_index_skipped index=%s reason=%s code=%s "
+            "action=the old index stays, the next startup retries",
+            CUSTOM_MODEL_UNIQUE_INDEX,
+            reason,
+            exc.code,
+        )
+        return
+    try:
+        await collection.drop_index(LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
+        logger.info("Dropped index %s", LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX)
+    except OperationFailure as exc:
+        # Absent: a fresh database, or another worker dropped it first.
+        if exc.code != _INDEX_NOT_FOUND and "not found" not in str(exc).lower():
+            logger.warning(
+                "custom_models.legacy_index_drop_failed index=%s code=%s",
+                LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX,
+                exc.code,
+            )
+
+
 async def ensure_indexes() -> None:
     """Create MongoDB indexes required by MCP proxy, usage tracking, API keys, artifacts, and messages."""
     mcp_servers = get_collection("mcp_servers")
@@ -162,13 +212,7 @@ async def ensure_indexes() -> None:
         name="bug_reports_by_user_time",
     )
 
-    await _create_index(
-        user_custom_models,
-        [("user_id", 1), ("display_name", 1)],
-        name="user_custom_models_user_display_name",
-        unique=True,
-        partialFilterExpression={"deleted_at": None},
-    )
+    await ensure_custom_model_unique_index(user_custom_models)
     await _create_index(
         user_custom_models,
         [("user_id", 1), ("created_at", -1)],
