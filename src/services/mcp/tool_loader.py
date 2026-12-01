@@ -204,20 +204,24 @@ async def _discover_mcp_tools_uncached(
         connections,
         tool_name_prefix=True,
         # First entry is the outermost wrapper. RetrievalContextInterceptor
-        # reads the retrieval_context contextvar at call time, like
-        # ArtifactInterceptor, since this client may be cached and reused.
-        # ArtifactInterceptor stays last (innermost): it only rewrites
-        # non-text blocks, and the stubs it emits are markdown, not a
-        # retrieval payload, so the two never touch the same block.
+        # reads the retrieval_context contextvar at call time, since this
+        # client may be cached and reused.
         tool_interceptors=[
             TracingInterceptor(),
+            # Outside the repeat guard, so the guard hashes the raw server
+            # result: the stub it writes names a new artifact on every call,
+            # and identical calls that return a file would never repeat. A
+            # refused call returns text only, which this passes through. It
+            # turns file blocks into markdown stubs and rewrites file paths in
+            # the tool text, never a retrieval payload, so it does not change
+            # what RetrievalContextInterceptor reads.
+            artifact_interceptor,
             # Before the call is timed, logged or sent: a refused repeat
             # never reaches the server.
             RepeatGuardInterceptor(),
             LatencyInterceptor(),
             ErrorLoggingInterceptor(),
             RetrievalContextInterceptor(),
-            artifact_interceptor,
         ],
     )
     # The interceptor reads the artifact_context contextvar at call time (never

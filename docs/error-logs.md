@@ -119,9 +119,12 @@ Three layers, from inside the node outward:
 
 ```text
 MCP tool.ainvoke
-  └─ ErrorLoggingInterceptor          ← layer B (tool_error). Most MCP
-       LatencyInterceptor                failures never leave the tools node.
-       ArtifactInterceptor
+  └─ TracingInterceptor               outermost, mcp.call_tool span
+       ArtifactInterceptor              file blocks to stubs
+       RepeatGuardInterceptor           refuses a repeated call
+       LatencyInterceptor               log duration only
+       ErrorLoggingInterceptor          ← layer B (tool_error). Most MCP
+       RetrievalContextInterceptor        failures never leave the tools node.
             │
             ▼
 tools / agent / agent_fallback node body
@@ -225,9 +228,12 @@ Most tool failures **never become graph exceptions**. That is why
 MultiServerMCPClient(
     connections,
     tool_interceptors=[
-        LatencyInterceptor(),          # log duration only
-        ErrorLoggingInterceptor(),     # writes error_logs
-        ArtifactInterceptor(),
+        TracingInterceptor(),           # outermost, mcp.call_tool span
+        artifact_interceptor,           # file blocks to stubs, outside the guard
+        RepeatGuardInterceptor(),       # refuses a repeat before it is sent
+        LatencyInterceptor(),           # log duration only
+        ErrorLoggingInterceptor(),      # writes error_logs
+        RetrievalContextInterceptor(),  # innermost, reduces retrieval payloads
     ],
 )
 ```

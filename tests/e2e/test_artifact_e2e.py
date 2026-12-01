@@ -39,13 +39,18 @@ import pytest_asyncio
 
 from src.database.models.artifact import Artifact
 from src.database.mongo import async_mongo_manager
-from src.services.agents.core.interceptors import ErrorLoggingInterceptor
+from src.services.agents.core.interceptors import (
+    ErrorLoggingInterceptor,
+    RepeatGuardInterceptor,
+)
 from src.services.agents.graphs_bundle import graphs_base_module
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
     set_artifact_context,
 )
 from src.services.mcp.artifact_ingestion import ArtifactInterceptor
+from src.services.mcp.retrieval_ingestion import RetrievalContextInterceptor
+from src.services.mcp.tool_loader import TracingInterceptor
 from src.utils.helpers import get_mongodb_uri
 from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
@@ -111,7 +116,7 @@ async def _use_real_database():
 
 @pytest_asyncio.fixture
 async def mcp_client():
-    """Build the same interceptor stack runner.py uses, against the dummy server.
+    """Build the interceptor stack of ``tool_loader.py``, in its order, against the dummy server.
 
     Returns (tools, client): the LangChain tool wrappers don't keep a strong
     reference to the underlying MultiServerMCPClient (confirmed directly: a
@@ -126,9 +131,12 @@ async def mcp_client():
         {"dummy": {"transport": "streamable_http", "url": DUMMY_MCP_URL, "headers": {}}},
         tool_name_prefix=True,
         tool_interceptors=[
+            TracingInterceptor(),
+            interceptor,
+            RepeatGuardInterceptor(),
             LatencyInterceptor(),
             ErrorLoggingInterceptor(),
-            interceptor,
+            RetrievalContextInterceptor(),
         ],
     )
     interceptor.bind_client(client)

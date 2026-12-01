@@ -840,8 +840,8 @@ async def test_non_calltoolresult_passthrough(interceptor, with_context):
 
 
 @pytest.mark.asyncio
-async def test_artifact_interceptor_is_last_in_tool_interceptors(monkeypatch):
-    """The MCP tool loader appends ArtifactInterceptor last and binds it to the client."""
+async def test_the_loader_binds_its_artifact_interceptor_to_the_client(monkeypatch):
+    """ResourceLink reads go through the client the loader built."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from src.services.mcp.tool_loader import load_mcp_tools_for_servers
@@ -869,9 +869,10 @@ async def test_artifact_interceptor_is_last_in_tool_interceptors(monkeypatch):
 
     _, kwargs = mock_client_cls.call_args
     interceptors = kwargs["tool_interceptors"]
-    assert isinstance(interceptors[-1], ArtifactInterceptor)
+    kinds = [type(i) for i in interceptors]
+    artifact = interceptors[kinds.index(ArtifactInterceptor)]
     # bind_client() was called with this exact client instance (weakref resolves to it).
-    assert interceptors[-1]._client_ref() is mock_client_instance
+    assert artifact._client_ref() is mock_client_instance
 
 
 # ---------------- types come from the bytes, never from the tool -----------------

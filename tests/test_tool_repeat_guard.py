@@ -27,8 +27,11 @@ from src.services.agents.core.repeat_guard import (
     install_builtin_tool_guard,
     normalise_args,
     reset_tool_repeat_context,
+    result_outcome,
     set_tool_repeat_context,
 )
+from src.services.mcp.artifact_context import get_artifact_context
+from src.services.mcp.artifact_ingestion import QUOTA_FAILURE_TEXT, ArtifactInterceptor
 
 pytestmark = pytest.mark.no_db
 
@@ -256,17 +259,17 @@ async def test_a_real_mcp_tool_never_reaches_the_server_on_a_refused_call(turn):
     assert "NOT RUN. This exact call already ran 2 times" in str(outputs[2])
 
 
-async def test_the_loader_puts_the_guard_before_the_other_interceptors(monkeypatch):
+async def _loader_chain():
+    """Every interceptor the loader builds, in its order (first is outermost)."""
     from unittest.mock import MagicMock, patch
 
-    from src.services.agents.core.interceptors import ErrorLoggingInterceptor
     from src.services.mcp.tool_loader import load_mcp_tools_for_servers
 
     client = MagicMock()
     client.get_tools = AsyncMock(return_value=[])
     client_cls = MagicMock(return_value=client)
     server = SimpleNamespace(
-        name="effis",
+        name="dummy_image",
         config=SimpleNamespace(
             transport=SimpleNamespace(value="streamable_http"),
             url="http://example.com/mcp",
@@ -277,10 +280,220 @@ async def test_the_loader_puts_the_guard_before_the_other_interceptors(monkeypat
         "src.services.mcp.tool_loader.get_cognito_token_provider", return_value=None
     ):
         await load_mcp_tools_for_servers([server])
+    return client_cls.call_args.kwargs["tool_interceptors"]
 
-    interceptors = client_cls.call_args.kwargs["tool_interceptors"]
-    kinds = [type(i) for i in interceptors]
+
+async def _loader_interceptors(*kinds):
+    """The loader's own interceptor instances of these kinds, in its order."""
+    return [i for i in await _loader_chain() if isinstance(i, kinds)]
+
+
+async def test_the_loader_runs_the_guard_inside_the_artifact_interceptor_and_before_the_logger():
+    from src.services.agents.core.interceptors import ErrorLoggingInterceptor
+
+    kinds = [type(i) for i in await _loader_chain()]
     assert kinds.index(RepeatGuardInterceptor) < kinds.index(ErrorLoggingInterceptor)
+    # The guard sits inside the artifact interceptor: it hashes the raw
+    # server result, never the stub that names a new artifact each call.
+    assert kinds.index(ArtifactInterceptor) < kinds.index(RepeatGuardInterceptor)
+
+
+# ── tools that return files ─────────────────────────────────────────────────
+
+PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_b64(fill: int = 0) -> str:
+    import base64
+
+    return base64.b64encode(PNG_HEADER + bytes([fill]) * 32).decode("ascii")
+
+
+@pytest.fixture
+def persisted_artifact_ids(monkeypatch):
+    """Fake artifact store: every persist gets a new id, nothing reaches S3 or Mongo."""
+    from src.services.mcp.artifact_context import (
+        reset_artifact_context,
+        set_artifact_context,
+    )
+
+    persisted = []
+
+    async def fake_persist(self, data, content_type, filename, ctx, tool_name, server_name):
+        artifact = SimpleNamespace(id=f"{len(persisted) + 1:024x}", filename=filename)
+        persisted.append(artifact.id)
+        ctx.collected_artifact_ids.append(artifact.id)
+        return artifact, f"/workspace/outputs/{filename}"
+
+    monkeypatch.setattr(ArtifactInterceptor, "_persist", fake_persist)
+    _ctx, token = set_artifact_context("u1", conversation_id="c1", message_id="m1")
+    try:
+        yield persisted
+    finally:
+        reset_artifact_context(token)
+
+
+async def _image_tool(session):
+    from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
+    from mcp.types import Tool as MCPTool
+
+    return convert_mcp_tool_to_langchain_tool(
+        session,
+        MCPTool(
+            name="get_sample_image",
+            description="d",
+            inputSchema={"type": "object", "properties": {"size": {"type": "integer"}}},
+        ),
+        tool_interceptors=await _loader_interceptors(ArtifactInterceptor, RepeatGuardInterceptor),
+        server_name="dummy_image",
+        tool_name_prefix=True,
+    )
+
+
+async def test_the_same_image_three_times_is_refused_on_the_third_call(turn, persisted_artifact_ids):
+    from mcp.types import ImageContent
+
+    session = SimpleNamespace(
+        call_tool=AsyncMock(
+            return_value=CallToolResult(
+                content=[
+                    ImageContent(type="image", data=_png_b64(), mimeType="image/png"),
+                    TextContent(type="text", text="sample image"),
+                ]
+            )
+        )
+    )
+    tool = await _image_tool(session)
+    ctx = get_artifact_context()
+    outputs = [await tool.ainvoke({"size": 64}) for _ in range(2)]
+    shown_after_two = list(ctx.shown_artifact_ids)
+    outputs.append(await tool.ainvoke({"size": 64}))
+
+    assert session.call_tool.await_count == 2
+    assert "NOT RUN." in str(outputs[2])
+    assert len(persisted_artifact_ids) == 2
+    assert persisted_artifact_ids[0] in str(outputs[0])
+    assert persisted_artifact_ids[1] in str(outputs[1])
+    # The refusal passed through the artifact interceptor without adding state.
+    assert len(ctx.collected_artifact_ids) == 2
+    assert ctx.shown_artifact_ids == shown_after_two
+
+
+async def test_a_different_image_each_call_always_runs(turn, persisted_artifact_ids):
+    from mcp.types import ImageContent
+
+    results = [
+        CallToolResult(
+            content=[ImageContent(type="image", data=_png_b64(n), mimeType="image/png")]
+        )
+        for n in range(3)
+    ]
+    session = SimpleNamespace(call_tool=AsyncMock(side_effect=results))
+    tool = await _image_tool(session)
+    outputs = [await tool.ainvoke({"size": 64}) for _ in range(3)]
+
+    assert session.call_tool.await_count == 3
+    assert not any("NOT RUN." in str(o) for o in outputs)
+    assert len(persisted_artifact_ids) == 3
+
+
+def _image_result(fill: int = 0):
+    from mcp.types import ImageContent
+
+    return CallToolResult(
+        content=[ImageContent(type="image", data=_png_b64(fill), mimeType="image/png")]
+    )
+
+
+async def test_a_full_store_reaches_the_model_unchanged_and_the_guard_still_counts(
+    turn, monkeypatch
+):
+    from src.services.mcp import artifact_ingestion
+    from src.services.mcp.artifact_context import (
+        reset_artifact_context,
+        set_artifact_context,
+    )
+
+    monkeypatch.setattr(artifact_ingestion, "_load_storage_cap", AsyncMock())
+    monkeypatch.setattr(
+        artifact_ingestion, "reserve_storage", AsyncMock(return_value=(False, 100))
+    )
+    session = SimpleNamespace(call_tool=AsyncMock(return_value=_image_result()))
+    tool = await _image_tool(session)
+    ctx, token = set_artifact_context("u1", conversation_id="c1", message_id="m1")
+    try:
+        outputs = [await tool.ainvoke({"size": 64}) for _ in range(3)]
+    finally:
+        reset_artifact_context(token)
+
+    assert QUOTA_FAILURE_TEXT in str(outputs[0])
+    assert QUOTA_FAILURE_TEXT in str(outputs[1])
+    assert ctx.storage_quota_exceeded is True
+    assert ctx.collected_artifact_ids == []
+    # The guard hashed the same raw image twice, so the third call is refused.
+    assert session.call_tool.await_count == 2
+    assert "NOT RUN." in str(outputs[2])
+
+
+async def test_a_server_that_raises_twice_is_refused_on_the_third_call(
+    turn, persisted_artifact_ids
+):
+    session = SimpleNamespace(call_tool=AsyncMock(side_effect=RuntimeError("502")))
+    tool = await _image_tool(session)
+    for _ in range(2):
+        with pytest.raises(Exception):
+            await tool.ainvoke({"size": 64})
+    third = await tool.ainvoke({"size": 64})
+
+    assert session.call_tool.await_count == 2
+    assert "NOT RUN." in str(third)
+    assert persisted_artifact_ids == []
+
+
+async def test_a_fixed_resource_link_returned_three_times_is_never_refused(turn):
+    from mcp.types import ResourceLink
+
+    interceptor = RepeatGuardInterceptor()
+    handler = AsyncMock(
+        return_value=CallToolResult(
+            content=[
+                ResourceLink(
+                    type="resource_link", uri="file:///outputs/latest.png", name="latest.png"
+                )
+            ]
+        )
+    )
+    for _ in range(3):
+        result = await interceptor(_mcp_request("compute_metrics", {"region": "x"}), handler)
+        assert "NOT RUN." not in str(result)
+    assert handler.await_count == 3
+
+
+def test_the_same_blocks_give_the_same_digest_and_any_change_another():
+    def digest(result):
+        return result_outcome(result)[0]
+
+    def with_text(text, fill=0, error=False):
+        from mcp.types import ImageContent
+
+        return CallToolResult(
+            content=[
+                ImageContent(type="image", data=_png_b64(fill), mimeType="image/png"),
+                TextContent(type="text", text=text),
+            ],
+            isError=error,
+        )
+
+    assert digest(with_text("a")) == digest(with_text("a"))
+    assert digest(with_text("a")) != digest(with_text("b"))
+    assert digest(with_text("a")) != digest(with_text("a", fill=1))
+    assert digest(with_text("a")) != digest(with_text("a", error=True))
+    # Two fields that run into each other must not collide.
+    assert digest(CallToolResult(content=[TextContent(type="text", text="ab")])) != digest(
+        CallToolResult(
+            content=[TextContent(type="text", text="a"), TextContent(type="text", text="b")]
+        )
+    )
 
 
 # ── keys, log line, concurrency ─────────────────────────────────────────────
