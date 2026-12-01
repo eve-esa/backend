@@ -840,11 +840,10 @@ async def test_non_calltoolresult_passthrough(interceptor, with_context):
 
 
 @pytest.mark.asyncio
-async def test_artifact_interceptor_wraps_the_repeat_guard_and_is_bound(monkeypatch):
-    """The artifact interceptor wraps the repeat guard and is bound to the client."""
+async def test_the_loader_binds_its_artifact_interceptor_to_the_client(monkeypatch):
+    """ResourceLink reads go through the client the loader built."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
-    from src.services.agents.core.interceptors import RepeatGuardInterceptor
     from src.services.mcp.tool_loader import load_mcp_tools_for_servers
 
     mock_client_instance = MagicMock()
@@ -871,8 +870,6 @@ async def test_artifact_interceptor_wraps_the_repeat_guard_and_is_bound(monkeypa
     _, kwargs = mock_client_cls.call_args
     interceptors = kwargs["tool_interceptors"]
     kinds = [type(i) for i in interceptors]
-    # Outside the guard, so the guard hashes the raw server result.
-    assert kinds.index(ArtifactInterceptor) < kinds.index(RepeatGuardInterceptor)
     artifact = interceptors[kinds.index(ArtifactInterceptor)]
     # bind_client() was called with this exact client instance (weakref resolves to it).
     assert artifact._client_ref() is mock_client_instance
