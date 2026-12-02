@@ -17,12 +17,11 @@ Release and promotes staging. Production is promoted from there by an explicit d
 ### Added
 
 * **conversations:** report the turn still running ([#412](https://github.com/eve-esa/backend/issues/412)) ([766b57c](https://github.com/eve-esa/backend/commit/766b57c8a55753c20d2b3c02570ffa502db2f0f6))
-* **custom-models:** list a key's models from the provider ([#425](https://github.com/eve-esa/backend/issues/425)) ([a0eaffb](https://github.com/eve-esa/backend/commit/a0eaffbb5a50b624dd2509257b53e6fb6cb13b9a))
+* **custom-models:** list a key's models from the provider (flag FEATURE_CUSTOM_MODELS, prod off) ([#425](https://github.com/eve-esa/backend/issues/425)) ([a0eaffb](https://github.com/eve-esa/backend/commit/a0eaffbb5a50b624dd2509257b53e6fb6cb13b9a))
 * **generation:** tell the client which time limit stopped a turn ([#421](https://github.com/eve-esa/backend/issues/421)) ([2ffa339](https://github.com/eve-esa/backend/commit/2ffa339b646d764f196722e06d40aceda75d8734))
-* **mcp:** let users bring their own toolkit credentials ([#410](https://github.com/eve-esa/backend/issues/410)) ([94d0bb8](https://github.com/eve-esa/backend/commit/94d0bb804e09dc65ef18e60189f2594c229e456d))
-* **mcp:** store registry environments ([#416](https://github.com/eve-esa/backend/issues/416)) ([9b4100d](https://github.com/eve-esa/backend/commit/9b4100df86d54339ff5bbbcf714e5394a3fe4a97))
-* **mcp:** store registry environments ([#416](https://github.com/eve-esa/backend/issues/416)) ([c4ed06b](https://github.com/eve-esa/backend/commit/c4ed06b706ae126f0b8b37676164ce657854c268))
-* refuse writes past the storage cap ([#415](https://github.com/eve-esa/backend/issues/415)) ([30f77b2](https://github.com/eve-esa/backend/commit/30f77b29b486380d0bf78adfc90cdea88b4c1129))
+* **mcp:** let users bring their own toolkit credentials (flag FEATURE_TOOLKIT_CREDENTIALS, prod off) ([#410](https://github.com/eve-esa/backend/issues/410)) ([94d0bb8](https://github.com/eve-esa/backend/commit/94d0bb804e09dc65ef18e60189f2594c229e456d))
+* **mcp:** store registry environments (flag FEATURE_TOOLKIT_CREDENTIALS, prod off) ([#416](https://github.com/eve-esa/backend/issues/416)) ([9b4100d](https://github.com/eve-esa/backend/commit/9b4100df86d54339ff5bbbcf714e5394a3fe4a97))
+* refuse writes past the storage cap (flag FEATURE_STORAGE_QUOTA, prod off) ([#415](https://github.com/eve-esa/backend/issues/415)) ([30f77b2](https://github.com/eve-esa/backend/commit/30f77b29b486380d0bf78adfc90cdea88b4c1129))
 * stream agent reasoning ([#417](https://github.com/eve-esa/backend/issues/417)) ([55afc78](https://github.com/eve-esa/backend/commit/55afc78290dbfefb5c21356e794debfdadd08dbb))
 
 
