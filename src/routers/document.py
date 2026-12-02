@@ -847,5 +847,7 @@ async def delete_document(
 
     await document.delete()
     await release_private_document_slots(requesting_user.id, 1)
-    await delete_document_files(requesting_user.id, document_id, document.storage_key)
+    await delete_document_files(
+        requesting_user.id, document_id, document.storage_key, document.storage_bytes
+    )
     return {"message": "Document and embeddings deleted successfully"}

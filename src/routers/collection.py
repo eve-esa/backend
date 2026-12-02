@@ -300,7 +300,7 @@ async def delete_collection(
             )
 
         stored = await Document.get_primary_collection().find(
-            {"collection_id": collection_id}, {"_id": 1, "storage_key": 1}
+            {"collection_id": collection_id}, {"_id": 1, "storage_key": 1, "storage_bytes": 1}
         ).to_list(length=None)
         documents_deleted = await Document.delete_many({"collection_id": collection_id})
         if documents_deleted:
@@ -310,7 +310,10 @@ async def delete_collection(
         # Originals and parser files of the deleted documents (best effort, as the points).
         for row in stored:
             await delete_document_files(
-                requesting_user.id, str(row["_id"]), row.get("storage_key")
+                requesting_user.id,
+                str(row["_id"]),
+                row.get("storage_key"),
+                row.get("storage_bytes"),
             )
 
         await collection.delete()

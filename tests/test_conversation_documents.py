@@ -1554,6 +1554,9 @@ async def test_a_failed_row_delete_after_qdrant_keeps_the_document_for_a_retry(
             async def delete_one(self, *args, **kwargs):
                 raise RuntimeError("mongo refused")
 
+            async def find_one_and_delete(self, *args, **kwargs):
+                raise RuntimeError("mongo refused")
+
         with monkeypatch.context() as patch:
             patch.setattr(
                 Document,

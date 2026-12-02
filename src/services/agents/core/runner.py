@@ -90,7 +90,10 @@ from src.services.agents.core.skills import (
     skills_root_key,
 )
 from src.services.checkpoint_retention import build_mongo_checkpointer
-from src.services.conversation_documents import attached_document_names
+from src.services.conversation_documents import (
+    attached_document_files,
+    attached_document_names,
+)
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
     set_artifact_context,
@@ -2798,9 +2801,22 @@ async def _attached_files(
     turn; a reused one gets this message's files copied in here. Without a
     sandbox the paths would name nothing, so there are none. A lookup that
     fails leaves the turn without the block.
+
+    The conversation's attached documents follow: they live outside that
+    folder, so every turn copies them in (see :func:`_attached_document_files`).
     """
+    if not user_id or not conversation_id or lease is None:
+        return []
+    paths = await _attached_artifact_files(request, user_id, conversation_id, lease)
+    paths += await _attached_document_files(request, conversation_id, lease)
+    return paths
+
+
+async def _attached_artifact_files(
+    request: Any, user_id: str, conversation_id: str, lease: Any
+) -> List[str]:
     ids = list(dict.fromkeys(getattr(request, "artifact_ids", None) or []))
-    if not ids or not user_id or not conversation_id or lease is None:
+    if not ids:
         return []
     from src.services.mcp.conversation_artifacts import (
         attached_file_paths,
@@ -2830,6 +2846,42 @@ async def _attached_files(
     except Exception:
         logger.warning(
             "Could not attach files conversation=%s", conversation_id, exc_info=True
+        )
+        return []
+    return [path for path, _key in files]
+
+
+async def _attached_document_files(
+    request: Any, conversation_id: str, lease: Any
+) -> List[str]:
+    """Sandbox paths of the conversation's attached documents, copied into ``lease``.
+
+    With a sandbox the agent opens attached files with its file tools (the
+    "Attached files" block), so a conversation's documents are there too:
+    the parser's Markdown of each one, beside this message's attachments
+    under ``/artifacts/``. They are not in the conversation's ``artifacts/``
+    folder, so a new sandbox has not restored them: every turn copies them.
+    The retrieve tool still searches them. A failure leaves them out.
+    """
+    collection_id = getattr(request, "attached_collection_id", None)
+    if not collection_id:
+        return []
+    from src.services.mcp.conversation_artifacts import (
+        copy_into_sandbox,
+        sandbox_path,
+    )
+
+    try:
+        files = [
+            (sandbox_path(file_path), key)
+            for file_path, key in await attached_document_files(collection_id)
+        ]
+        await copy_into_sandbox(lease.backend, files)
+    except Exception:
+        logger.warning(
+            "Could not attach documents conversation=%s",
+            conversation_id,
+            exc_info=True,
         )
         return []
     return [path for path, _key in files]

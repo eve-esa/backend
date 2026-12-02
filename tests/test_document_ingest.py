@@ -640,9 +640,89 @@ async def test_a_document_deleted_while_queued_gives_its_bytes_back(async_client
     try:
         before = await _used(user)
         await _upload(async_client, headers, coll)
-        await Document.delete_many({"collection_id": coll})
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        # The user's delete gives the row's charge back; the job then finds no row.
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+        assert resp.status_code == 200, resp.text
         await process_job(await claim_next_job())
         assert world.storage.objects == {}
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+# backend#414 review: a delete gives back what the document was charged, not what its folder
+# holds. Parser files are charged only when a result is taken, so a result the backend then
+# fails, a parse timeout or a delete mid-parse left files that were never charged, and giving
+# them back pushed storage_bytes_used down, below zero if repeated.
+
+EMPTY_PARSED = b'{"schema_name": "DoclingDocument", "name": "x", "texts": [], "tables": [], "pictures": []}'
+
+
+async def _parser_writes(world, message, body=EMPTY_PARSED):
+    """The parser's files for a ready result: document.json, pages.json and a picture."""
+    folder = message["s3_key"].rsplit("/", 1)[0] + "/"
+    await world.storage.put_object(folder + "document.json", body, "application/json")
+    await world.storage.put_object(folder + "pages.json", b'{"pages": []}', "application/json")
+    await world.storage.put_object(folder + "images/p1.png", b"x" * 5000, "image/png")
+    await handle_parse_result(
+        {
+            "version": 1,
+            "document_id": message["document_id"],
+            "status": "ready",
+            "engine": "unstructured",
+            "pages": 1,
+            "seconds": 1.0,
+            "outputs": {"json": folder + "document.json", "pages": folder + "pages.json"},
+        }
+    )
+
+
+async def test_a_ready_result_the_backend_fails_gives_back_only_what_was_charged(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        for _ in range(3):  # repeated, the counter must not drift
+            await _upload(async_client, headers, coll)
+            await process_job(await claim_next_job())
+            await _parser_writes(world, world.sent[-1])  # no chunks: the file fails
+            assert await Document.count_documents({"collection_id": coll}) == 0
+            assert world.storage.objects == {}
+            assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_a_document_deleted_while_parsing_gives_back_once(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        message = await _send(world)
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert await _used(user) == before
+
+        await _parser_writes(world, message, PARSED)  # the result lands after the delete
+        assert await _used(user) == before
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_a_ready_document_is_charged_its_original_and_parser_files(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        before = await _used(user)
+        await _upload(async_client, headers, coll)
+        await _parser_writes(world, await _send(world), PARSED)
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        charged = len(ORIGINAL) + len(PARSED) + len(b'{"pages": []}') + 5000
+        assert row.storage_bytes == charged
+        assert await _used(user) == before + charged
+
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+        assert resp.status_code == 200, resp.text
         assert await _used(user) == before
     finally:
         await _cleanup(user, coll)

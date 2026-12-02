@@ -30,7 +30,7 @@ import random
 import traceback
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import anyio
 from bson import ObjectId
@@ -139,36 +139,50 @@ def _storage_key(
     return f"{document_prefix(user_id, document_id, conversation_id)}original{extension}"
 
 
-async def _delete_prefix(user_id: str, prefix: str, document_id: str) -> None:
-    """Best effort: delete a document's folder and give its bytes back to the storage quota."""
+async def _delete_prefix(user_id: str, prefix: str, document_id: str, charged: int = 0) -> None:
+    """Best effort: delete a document's folder and give back the bytes it was charged.
+
+    ``charged`` is the Document row's ``storage_bytes``: what the upload reserved for the
+    original plus the parser files counted when the result was taken. Not what the folder
+    holds: parser files of a failed, timed-out or deleted parse were never counted, and giving
+    them back pushed ``storage_bytes_used`` below what is stored, below zero if repeated. A
+    folder whose row is already gone was given back with its row: 0. A row from before
+    ``storage_bytes`` existed gives back 0 too (the reconcile command corrects the counter).
+    """
     try:
-        _count, nbytes = await storage_service.delete_prefix(prefix)
+        await storage_service.delete_prefix(prefix)
     except Exception:
         logger.warning("document_ingest.objects_delete_failed document_id=%s", document_id)
         return
-    await release_storage(user_id, nbytes)
+    await release_storage(user_id, int(charged or 0))
+
+
+# One page of a listing: a parsed PDF writes one images/ object per picture, so its folder can
+# hold hundreds of objects. The parser caps documents at a few hundred pages.
+_FOLDER_LIST_MAX = 1000
 
 
 async def _folder_bytes(prefix: str) -> List[dict]:
-    """The objects of one document folder with their sizes (a few files)."""
+    """The objects of one document folder with their sizes."""
     records, _more = await anyio.to_thread.run_sync(
-        partial(storage_service.list_key_records, prefix, 100)
+        partial(storage_service.list_key_records, prefix, _FOLDER_LIST_MAX, scan_limit=_FOLDER_LIST_MAX)
     )
     return records
 
 
 async def delete_document_files(
-    user_id: str, document_id: str, storage_key: Optional[str] = None
+    user_id: str, document_id: str, storage_key: Optional[str] = None, charged: Optional[int] = 0
 ) -> None:
     """Best effort: remove a deleted document's original and parser files.
 
     The folder of its stored original when the row has one (conversation or private
-    collection), otherwise the private-collection layout.
+    collection), otherwise the private-collection layout. ``charged``: the deleted row's
+    ``storage_bytes``, given back to the quota.
     """
     if storage_key and "/" in storage_key:
-        await _delete_prefix(user_id, storage_key.rsplit("/", 1)[0] + "/", document_id)
+        await _delete_prefix(user_id, storage_key.rsplit("/", 1)[0] + "/", document_id, charged or 0)
     else:
-        await _delete_prefix(user_id, document_prefix(user_id, document_id), document_id)
+        await _delete_prefix(user_id, document_prefix(user_id, document_id), document_id, charged or 0)
 
 
 def document_outcomes(job: DocumentIngestJob) -> List[dict]:
@@ -199,10 +213,13 @@ def document_outcomes(job: DocumentIngestJob) -> List[dict]:
 
 
 async def delete_document_objects(
-    user_id: str, document_id: str, conversation_id: Optional[str] = None
+    user_id: str, document_id: str, conversation_id: Optional[str] = None, charged: Optional[int] = 0
 ) -> None:
-    """Best effort: remove a document's original and the parser's files."""
-    await _delete_prefix(user_id, document_prefix(user_id, document_id, conversation_id), document_id)
+    """Best effort: remove a document's original and the parser's files, and give back the
+    deleted row's ``storage_bytes``."""
+    await _delete_prefix(
+        user_id, document_prefix(user_id, document_id, conversation_id), document_id, charged or 0
+    )
 
 
 async def enqueue_upload(
@@ -250,8 +267,10 @@ async def enqueue_upload(
                     source_url=(source_urls[index] if source_urls else "") or "",
                 )
             )
+            # storage_bytes: what this document holds of the reservation; a delete gives
+            # back exactly this, plus the parser files counted later.
             await Document.get_collection().update_one(
-                {"_id": ObjectId(document.id)}, {"$set": {"storage_key": key}}
+                {"_id": ObjectId(document.id)}, {"$set": {"storage_key": key, "storage_bytes": len(body)}}
             )
         return await DocumentIngestJob.create(
             user_id=user_id,
@@ -267,6 +286,10 @@ async def enqueue_upload(
         for stored in job_files:
             await _delete_object(stored.storage_key)
         await release_storage(user_id, total)
+        # Given back above: a later delete of these rows must not give it back again.
+        await Document.get_collection().update_many(
+            {"_id": {"$in": [ObjectId(d.id) for d in documents]}}, {"$unset": {"storage_bytes": ""}}
+        )
         raise
 
 
@@ -337,14 +360,20 @@ async def _drop_documents(job: DocumentIngestJob, document_ids: List[str]) -> No
     if not document_ids:
         return
     await _delete_points(job, document_ids)
-    deleted = await Document.delete_many(
-        {"_id": {"$in": [ObjectId(document_id) for document_id in document_ids]}}
-    )
-    await release_private_document_slots(job.user_id, deleted)
+    # One row at a time, taking each row's charge with it: a user deleting the same document
+    # at once gives its bytes back only once, whichever delete gets the row.
+    charged: Dict[str, int] = {}
+    for document_id in document_ids:
+        row = await Document.get_primary_collection().find_one_and_delete(
+            {"_id": ObjectId(document_id)}, projection={"storage_bytes": 1}
+        )
+        if row is not None:
+            charged[document_id] = int(row.get("storage_bytes") or 0)
+    await release_private_document_slots(job.user_id, len(charged))
     folders = {f.document_id: _folder(f) for f in job.files}
     for document_id in document_ids:
         if document_id in folders:
-            await _delete_prefix(job.user_id, folders[document_id], document_id)
+            await _delete_prefix(job.user_id, folders[document_id], document_id, charged.get(document_id, 0))
 
 
 async def _fail(job: DocumentIngestJob, code: str) -> None:
@@ -579,7 +608,15 @@ async def _count_parser_outputs(user_id: str, file: IngestJobFile) -> None:
         logger.warning("document_ingest.outputs_count_failed document_id=%s", file.document_id)
         return
     outputs = sum(int(r.get("size") or 0) for r in records if r.get("key") != file.storage_key)
-    await count_storage(user_id, outputs)
+    if outputs <= 0:
+        return
+    # On the row first: what the counter gains, a delete gives back. A row deleted meanwhile
+    # charges nothing (its delete gave back what it held, and took its folder).
+    added = await Document.get_primary_collection().update_one(
+        {"_id": ObjectId(file.document_id)}, {"$inc": {"storage_bytes": outputs}}
+    )
+    if added.matched_count:
+        await count_storage(user_id, outputs)
 
 
 async def _close_parsed_job(job_id: str) -> None:

@@ -109,3 +109,94 @@ async def test_fresh_sandbox_is_not_copied_into_again(monkeypatch):
         assert await _attached_files(request, user_id, conversation_id, None) == []
     finally:
         await Artifact.get_collection().delete_many({"_id": ObjectId(mine)})
+
+
+# --- a conversation's attached documents ---------------------------------------
+
+
+async def _seed_document(collection_id: str, **fields) -> str:
+    from src.database.models.document import Document
+
+    oid = ObjectId()
+    prefix = f"users/u1/conversations/{collection_id}/uploads/{oid}/"
+    await Document.get_collection().insert_one(
+        {
+            "_id": oid,
+            "user_id": "u1",
+            "collection_id": collection_id,
+            "chunk_count": 3,
+            "status": "ready",
+            "storage_key": prefix + fields.pop("original", "original.pdf"),
+            **fields,
+        }
+    )
+    return str(oid)
+
+
+@pytest.mark.asyncio
+async def test_the_conversation_documents_are_copied_in_every_turn(monkeypatch):
+    """Since main gives attached files to the agent in its sandbox, the agent
+    opens "this pdf" with its file tools: the parsed Markdown has to be there."""
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    parsed = await _seed_document(
+        collection_id, name="nasa-scan.pdf", file_type="pdf", parser="unstructured"
+    )
+    note = await _seed_document(
+        collection_id, name="notes.md", file_type="md", original="original.md"
+    )
+    unparsed = await _seed_document(collection_id, name="old.pdf", file_type="pdf")
+    pending = await _seed_document(
+        collection_id, name="later.pdf", file_type="pdf", parser="unstructured", chunk_count=0
+    )
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    try:
+        monkeypatch.setattr(
+            "src.services.mcp.conversation_artifacts.storage_service",
+            _Store(
+                {
+                    f"{prefix}{parsed}/document.md": b"# NASA scan",
+                    f"{prefix}{note}/original.md": b"my notes",
+                }
+            ),
+        )
+        for fresh in (True, False):  # a new sandbox has not restored them either
+            sandbox = _Sandbox()
+            request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+            lease = SimpleNamespace(backend=sandbox, fresh=fresh)
+
+            paths = await _attached_files(request, "u1", collection_id, lease)
+
+            assert paths == [f"/artifacts/{parsed}/nasa-scan.md", f"/artifacts/{note}/notes.md"]
+            assert sandbox.files == [
+                (f"/artifacts/{parsed}/nasa-scan.md", b"# NASA scan"),
+                (f"/artifacts/{note}/notes.md", b"my notes"),
+            ]
+        assert unparsed and pending  # an unparsed PDF and an unfinished upload: retrieval only
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.asyncio
+async def test_a_failing_document_lookup_keeps_the_attached_files(monkeypatch):
+    user_id, conversation_id = str(ObjectId()), str(ObjectId())
+    mine = await _seed(user_id, conversation_id, "pic.png")
+    try:
+        key = f"users/{user_id}/conversations/{conversation_id}/artifacts/{mine}/pic.png"
+        monkeypatch.setattr(
+            "src.services.mcp.conversation_artifacts.storage_service", _Store({key: b"png"})
+        )
+
+        async def broken(_collection_id):
+            raise RuntimeError("mongo down")
+
+        monkeypatch.setattr("src.services.agents.core.runner.attached_document_files", broken)
+        request = SimpleNamespace(artifact_ids=[mine], attached_collection_id=conversation_id)
+        lease = SimpleNamespace(backend=_Sandbox(), fresh=False)
+
+        assert await _attached_files(request, user_id, conversation_id, lease) == [
+            f"/artifacts/{mine}/pic.png"
+        ]
+    finally:
+        await Artifact.get_collection().delete_many({"_id": ObjectId(mine)})
