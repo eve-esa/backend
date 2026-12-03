@@ -455,7 +455,8 @@ async def upload_conversation_documents(
 
     Args:
         conversation_id (str): Conversation identifier.
-        files (list[UploadFile]): PDF, TXT or MD files, at most 100 MB each.
+        files (list[UploadFile]): PDF, TXT or MD files, at most 10 MB each
+            (100 MB with FEATURE_BACKGROUND_INGEST).
         requesting_user (User): Authenticated user injected by dependency.
 
     Returns:
@@ -464,7 +465,8 @@ async def upload_conversation_documents(
     Raises:
         HTTPException: 404 if the feature is off or the conversation is not
         found or belongs to another user; 415 for a file type other than pdf,
-        txt or md; 413 for a file over 100 MB, or files that split into more
+        txt or md; 413 for a file over 10 MB (100 MB with
+        FEATURE_BACKGROUND_INGEST), or files that split into more
         than 600 chunks together; 400 ``conversation_document_limit`` past 10 documents in
         the conversation, or the private document limit; 422 if no file yields
         any text; 504 ``conversation_document_timeout`` past the upload

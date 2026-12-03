@@ -8,7 +8,7 @@ from bson import ObjectId
 from src.database.models.artifact import Artifact
 from src.services.agents.core.runner import _attached_files, _build_initial_messages
 from src.services.mcp.conversation_artifacts import attached_file_paths
-from tests.test_conversation_artifacts import _Sandbox, _Store
+from tests.test_conversation_artifacts import _AgentCoreSandbox, _Sandbox, _Store
 
 
 @pytest.mark.no_db
@@ -213,7 +213,8 @@ async def _two_parsed_documents(collection_id: str) -> tuple[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_a_reused_sandbox_gets_only_the_missing_documents(monkeypatch):
+@pytest.mark.parametrize("sandbox_type", [_Sandbox, _AgentCoreSandbox])
+async def test_a_reused_sandbox_gets_only_the_missing_documents(monkeypatch, sandbox_type):
     from src.database.models.document import Document
 
     collection_id = str(ObjectId())
@@ -222,7 +223,7 @@ async def test_a_reused_sandbox_gets_only_the_missing_documents(monkeypatch):
     store = _Store({f"{prefix}{a}/document.md": b"# A", f"{prefix}{b}/document.md": b"# B"})
     try:
         monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
-        sandbox = _Sandbox(present=(f"/artifacts/{a}/a.md",))  # an earlier turn copied it
+        sandbox = sandbox_type(present=(f"/artifacts/{a}/a.md",))  # an earlier turn copied it
         request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
 
         paths = await _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=False))
@@ -253,6 +254,26 @@ async def test_documents_past_the_byte_budget_are_neither_copied_nor_named(monke
         assert paths == [f"/artifacts/{a}/a.md"]
         assert [p for p, _ in sandbox.files] == [f"/artifacts/{a}/a.md"]
         assert store.fetched == [f"{prefix}{a}/document.md"]  # the second was never downloaded
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.asyncio
+async def test_a_document_whose_upload_failed_is_not_named(monkeypatch):
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    a, b = await _two_parsed_documents(collection_id)
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    store = _Store({f"{prefix}{a}/document.md": b"# A", f"{prefix}{b}/document.md": b"# B"})
+    try:
+        monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+        sandbox = _AgentCoreSandbox(refuse=(f"/artifacts/{b}/b.md",))  # e.g. the session expired
+        request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+
+        paths = await _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=True))
+
+        assert paths == [f"/artifacts/{a}/a.md"]
     finally:
         await Document.get_collection().delete_many({"collection_id": collection_id})
 
