@@ -243,6 +243,7 @@ async def test_eleventh_document_is_refused(async_client, store):
 
 async def test_wrong_type_and_oversize_use_no_slot(async_client, store, monkeypatch):
     monkeypatch.setattr("src.routers.document.MAX_CONVERSATION_DOCUMENT_BYTES", 1024)
+    monkeypatch.setattr("src.routers.document.MAX_INLINE_CONVERSATION_DOCUMENT_BYTES", 1024)
     user, token = await create_test_user_and_token()
     conversation = await _conversation(user)
     try:
@@ -1611,4 +1612,69 @@ async def test_a_hung_qdrant_stops_the_delete_within_its_deadline(
         assert await Conversation.find_by_id(conversation.id) is not None
     finally:
         await asyncio.sleep(2.0)  # let the abandoned delete finish before cleanup
+        await _cleanup(user, conversation)
+
+
+
+@pytest.mark.no_db
+@pytest.mark.parametrize(("background", "limit_mb"), [(True, 100), (False, 10)], ids=["parser", "inline"])
+def test_the_size_limit_follows_the_ingest_path(monkeypatch, background, limit_mb):
+    """100 MB only when document-parser reads the file in the background; the inline path reads
+    and parses every file inside the request, so it keeps 10 MB (backend#414 review)."""
+    from src.routers.document import _conversation_document_limit
+
+    monkeypatch.setattr("src.config.FEATURE_BACKGROUND_INGEST", background)
+    assert _conversation_document_limit() == limit_mb * 1024 * 1024
+
+
+class _StoredOriginal:
+    """Object storage holding one original, streamed in chunks like boto3's body."""
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def get_object(self, key):
+        return {"Body": io.BytesIO(self.body), "ContentLength": len(self.body), "ContentType": "x/evil"}
+
+    async def stream_body(self, body, chunk_size: int = 4):
+        while chunk := body.read(chunk_size):
+            yield chunk
+
+
+async def test_the_file_route_streams_a_non_ascii_name(async_client, store, monkeypatch):
+    """backend#414 review: the route built the header by hand, so a name like 論文.pdf answered
+    500 (latin-1). It now streams and uses artifact.py's Content-Disposition."""
+    from src.services.conversation_documents import get_or_create_conversation_collection
+
+    original = b"%PDF-1.4 a paper"
+    monkeypatch.setattr("src.services.storage.storage_service", _StoredOriginal(original))
+    user, token = await create_test_user_and_token()
+    conversation = await _conversation(user)
+    try:
+        collection = await get_or_create_conversation_collection(user.id, conversation.id)
+        row = await Document.get_collection().insert_one(
+            {
+                "user_id": user.id,
+                "collection_id": collection.id,
+                "name": "論文 ‮gnp.pdf",
+                "chunk_count": 1,
+                "status": "ready",
+                "storage_key": f"users/{user.id}/conversations/{conversation.id}/uploads/d1/original.pdf",
+            }
+        )
+
+        resp = await async_client.get(
+            f"/conversations/{conversation.id}/documents/{row.inserted_id}/file",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.content == original
+        disposition = resp.headers["content-disposition"]
+        assert disposition.startswith("attachment; ") and "filename*=UTF-8''" in disposition
+        assert "‮" not in disposition  # no bidi override in the saved name
+        assert resp.headers["content-type"] == "application/pdf"  # from the extension, not the upload
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["cache-control"] == "private, no-cache"
+    finally:
         await _cleanup(user, conversation)

@@ -176,6 +176,54 @@ async def copy_into_sandbox(
         await upload_artifact(sandbox_backend, path, body)
 
 
+async def sandbox_paths_present(sandbox_backend: Any, root: str = SANDBOX_PREFIX) -> set[str]:
+    """Paths of the files two levels under *root* (``{id}/{name}``) in a live sandbox.
+
+    One glob. A failure answers the empty set: the caller then copies again.
+    """
+    glob = getattr(sandbox_backend, "aglob", None)
+    try:
+        if glob is not None:
+            result = await glob("*/*", path=root)
+        else:
+            result = await run_in_threadpool(sandbox_backend.glob, "*/*", root)
+    except Exception:
+        logger.warning("artifacts.sandbox_glob_failed", exc_info=True)
+        return set()
+    matches = getattr(result, "matches", None) or []
+    return {m["path"] for m in matches if isinstance(m, dict) and not m.get("is_dir")}
+
+
+async def copy_within_budget(
+    sandbox_backend: Any, files: list[tuple[str, str]], max_bytes: int, copied: list[str]
+) -> None:
+    """Copy ``(sandbox path, object key)`` files in order while their sizes fit *max_bytes*.
+
+    The size is read before the download, so a file past the budget is never fetched. Each
+    copied path is appended to *copied* as it lands, so a caller that stops this on a timeout
+    knows what is in the sandbox. A file that cannot be read or uploaded is logged and skipped.
+    """
+    left = max_bytes
+    for path, key in files:
+        try:
+            size = await storage_service.object_size(key)
+        except Exception:
+            logger.warning("artifacts.attach_size_failed key=%s", key, exc_info=True)
+            continue
+        if size <= 0 or size > left:
+            logger.info("artifacts.attach_skipped_size key=%s size=%s left=%s", key, size, left)
+            continue
+        try:
+            response = await storage_service.get_object(key)
+            body = await run_in_threadpool(_read_body, response)
+        except Exception:
+            logger.warning("artifacts.attach_read_failed key=%s", key, exc_info=True)
+            continue
+        await upload_artifact(sandbox_backend, path, body)
+        left -= len(body)
+        copied.append(path)
+
+
 def _rejected(relative: str) -> bool:
     if not relative or relative.startswith("/"):
         return True

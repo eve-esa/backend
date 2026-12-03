@@ -29,16 +29,27 @@ class _Store:
         return records[:max_keys], False
 
     async def get_object(self, key):
+        self.fetched = getattr(self, "fetched", []) + [key]
         return {"Body": _Body(self.objects[key])}
+
+    async def object_size(self, key):
+        return len(self.objects.get(key, b""))
 
 
 class _Sandbox:
-    def __init__(self):
+    def __init__(self, present: tuple[str, ...] = ()):
         self.files: list[tuple[str, bytes]] = []
+        self.present = list(present)
 
     def upload_files(self, files):
         self.files.extend(files)
         return [{} for _ in files]
+
+    def glob(self, pattern, path=None):
+        from types import SimpleNamespace
+
+        paths = self.present + [p for p, _ in self.files]
+        return SimpleNamespace(matches=[{"path": p, "is_dir": False} for p in paths])
 
 
 @pytest.mark.no_db

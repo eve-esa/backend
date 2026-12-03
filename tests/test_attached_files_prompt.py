@@ -200,3 +200,89 @@ async def test_a_failing_document_lookup_keeps_the_attached_files(monkeypatch):
         ]
     finally:
         await Artifact.get_collection().delete_many({"_id": ObjectId(mine)})
+
+
+
+# backend#414 review: every turn copied every attached document, with no cap and no timeout.
+
+
+async def _two_parsed_documents(collection_id: str) -> tuple[str, str]:
+    a = await _seed_document(collection_id, name="a.pdf", file_type="pdf", parser="unstructured")
+    b = await _seed_document(collection_id, name="b.pdf", file_type="pdf", parser="unstructured")
+    return a, b
+
+
+@pytest.mark.asyncio
+async def test_a_reused_sandbox_gets_only_the_missing_documents(monkeypatch):
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    a, b = await _two_parsed_documents(collection_id)
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    store = _Store({f"{prefix}{a}/document.md": b"# A", f"{prefix}{b}/document.md": b"# B"})
+    try:
+        monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+        sandbox = _Sandbox(present=(f"/artifacts/{a}/a.md",))  # an earlier turn copied it
+        request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+
+        paths = await _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=False))
+
+        assert paths == [f"/artifacts/{a}/a.md", f"/artifacts/{b}/b.md"]
+        assert sandbox.files == [(f"/artifacts/{b}/b.md", b"# B")]  # only the missing one
+        assert store.fetched == [f"{prefix}{b}/document.md"]
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.asyncio
+async def test_documents_past_the_byte_budget_are_neither_copied_nor_named(monkeypatch):
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    a, b = await _two_parsed_documents(collection_id)
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    store = _Store({f"{prefix}{a}/document.md": b"x" * 600, f"{prefix}{b}/document.md": b"y" * 600})
+    try:
+        monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+        monkeypatch.setattr("src.services.agents.core.tool_results.RESTORE_MAX_BYTES", 1000)
+        sandbox = _Sandbox()
+        request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+
+        paths = await _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=True))
+
+        assert paths == [f"/artifacts/{a}/a.md"]
+        assert [p for p, _ in sandbox.files] == [f"/artifacts/{a}/a.md"]
+        assert store.fetched == [f"{prefix}{a}/document.md"]  # the second was never downloaded
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.asyncio
+async def test_a_slow_copy_stops_and_names_only_what_landed(monkeypatch):
+    import asyncio
+
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    a, b = await _two_parsed_documents(collection_id)
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    store = _Store({f"{prefix}{a}/document.md": b"# A", f"{prefix}{b}/document.md": b"# B"})
+    real_get = store.get_object
+
+    async def slow_second(key):
+        if key.endswith(f"{b}/document.md"):
+            await asyncio.sleep(5)
+        return await real_get(key)
+
+    store.get_object = slow_second
+    try:
+        monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+        monkeypatch.setattr("src.services.agents.core.runner._ATTACHED_DOCUMENTS_COPY_S", 0.3)
+        sandbox = _Sandbox()
+        request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+
+        paths = await _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=True))
+
+        assert paths == [f"/artifacts/{a}/a.md"]
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})

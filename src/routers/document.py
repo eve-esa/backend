@@ -7,6 +7,7 @@ from typing import List, Optional
 
 import anyio
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Path, Response
+from fastapi.responses import StreamingResponse
 from bson import ObjectId
 
 from src import config
@@ -28,6 +29,7 @@ from src.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CHUNK_OVERLAP,
     MAX_CONVERSATION_DOCUMENT_BYTES,
+    MAX_INLINE_CONVERSATION_DOCUMENT_BYTES,
     MAX_CONVERSATION_DOCUMENT_CHUNKS,
     MAX_CONVERSATION_DOCUMENTS,
 )
@@ -43,6 +45,7 @@ from src.services.document_ingest import (
     delete_document_files,
     document_outcomes,
     enqueue_upload,
+    upload_size,
 )
 from src.services.conversation_documents import (
     count_attached_documents,
@@ -406,8 +409,17 @@ def _conversation_document_error(status_code: int, code: str, message: str):
     )
 
 
+def _conversation_document_limit() -> int:
+    """Largest file the conversation route takes: 100 MB when the parser reads it in the
+    background, 10 MB on the inline path, which reads and parses every file in the request."""
+    if config.FEATURE_BACKGROUND_INGEST:
+        return MAX_CONVERSATION_DOCUMENT_BYTES
+    return MAX_INLINE_CONVERSATION_DOCUMENT_BYTES
+
+
 async def _validate_conversation_files(files: List[UploadFile]) -> None:
     """Reject a wrong type (415) or an oversize file (413) before any slot is taken."""
+    limit = _conversation_document_limit()
     for file in files:
         extension = os.path.splitext(file.filename or "")[1].lower()
         if extension not in CONVERSATION_DOCUMENT_EXTENSIONS:
@@ -416,16 +428,11 @@ async def _validate_conversation_files(files: List[UploadFile]) -> None:
                 "conversation_document_type",
                 f"{file.filename} is not a PDF, TXT or MD file.",
             )
-        size = file.size
-        if size is None:  # measured without reading 100 MB into memory
-            size = file.file.seek(0, os.SEEK_END)
-            file.file.seek(0)
-        if size > MAX_CONVERSATION_DOCUMENT_BYTES:
+        if await upload_size(file) > limit:
             raise _conversation_document_error(
                 413,
                 "conversation_document_size",
-                f"{file.filename} is larger than "
-                f"{MAX_CONVERSATION_DOCUMENT_BYTES // (1024 * 1024)} MB.",
+                f"{file.filename} is larger than {limit // (1024 * 1024)} MB.",
             )
 
 
@@ -753,6 +760,10 @@ async def delete_conversation_document(
     return {"message": "Document deleted successfully"}
 
 
+# Originals the conversation route accepts (CONVERSATION_DOCUMENT_EXTENSIONS).
+_DOCUMENT_MEDIA_TYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown"}
+
+
 @router.get("/conversations/{conversation_id}/documents/{document_id}/file")
 async def download_conversation_document(
     conversation_id: str = Path(..., description="Conversation ID"),
@@ -779,16 +790,28 @@ async def download_conversation_document(
         raise HTTPException(status_code=404, detail="Document not found")
     from src.services.storage import ObjectNotFoundError, storage_service
 
+    from src.routers.artifact import content_disposition
+
     try:
         obj = await storage_service.get_object(row.storage_key)
     except ObjectNotFoundError:
         raise HTTPException(status_code=404, detail="Document not found")
-    body = await anyio.to_thread.run_sync(obj["Body"].read)
-    filename = (row.name or "document").replace('"', "")
-    return Response(
-        content=body,
-        media_type=obj.get("ContentType") or "application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    # As artifact.py serves a file: streamed (up to 100 MB, never held in memory), a
+    # Content-Disposition any name can travel in (a raw "論文.pdf" made the latin-1 header
+    # raise), and the type from the extension we accepted, not the upload's claim.
+    extension = os.path.splitext(row.storage_key)[1].lower()
+    headers = {
+        "Cache-Control": "private, no-cache",
+        "Vary": "Authorization",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": content_disposition("attachment", row.name or "document"),
+    }
+    if obj.get("ContentLength") is not None:
+        headers["Content-Length"] = str(obj["ContentLength"])
+    return StreamingResponse(
+        storage_service.stream_body(obj["Body"]),
+        media_type=_DOCUMENT_MEDIA_TYPES.get(extension, "application/octet-stream"),
+        headers=headers,
     )
 
 

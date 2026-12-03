@@ -222,7 +222,7 @@ async def delete_document_objects(
     )
 
 
-async def _upload_size(file: UploadFile) -> int:
+async def upload_size(file: UploadFile) -> int:
     """An upload's size without reading it into memory: Starlette spools large uploads to disk."""
     if file.size is not None:
         return int(file.size)
@@ -259,7 +259,7 @@ async def enqueue_upload(
     # Sizes first, bodies one at a time: files go up to MAX_CONVERSATION_DOCUMENT_BYTES (100 MB)
     # and an upload holds up to ten, so reading them all before the reservation would hold the
     # whole upload in memory at once.
-    sizes = [await _upload_size(file) for file in files]
+    sizes = [await upload_size(file) for file in files]
     total = sum(sizes)
     user = await User.find_by_id(user_id)
     cap = quota_bytes_for(user) if user is not None else None

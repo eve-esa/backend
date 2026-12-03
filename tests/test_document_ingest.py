@@ -735,7 +735,7 @@ async def test_an_upload_is_measured_without_reading_it():
 
     from starlette.datastructures import UploadFile
 
-    from src.services.document_ingest import _upload_size
+    from src.services.document_ingest import upload_size
 
     class NoRead(io.BytesIO):
         def read(self, *args):
@@ -743,5 +743,5 @@ async def test_an_upload_is_measured_without_reading_it():
 
     upload = UploadFile(file=NoRead(b"x" * 12345), filename="big.pdf")  # size unknown
     assert upload.size is None
-    assert await _upload_size(upload) == 12345
+    assert await upload_size(upload) == 12345
     assert upload.file.tell() == 0  # rewound for the store
