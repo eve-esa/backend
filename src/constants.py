@@ -27,7 +27,7 @@ MAX_PRIVATE_DOCUMENTS = 150
 # Documents attached to one conversation (POST /conversations/{id}/documents).
 # They also count against MAX_PRIVATE_DOCUMENTS.
 MAX_CONVERSATION_DOCUMENTS = 10
-MAX_CONVERSATION_DOCUMENT_BYTES = 10 * 1024 * 1024
+MAX_CONVERSATION_DOCUMENT_BYTES = 100 * 1024 * 1024
 # Per request, all files together, after splitting: 600 chunks are 19 batches of
 # 32, which embed well inside the deadline below. Past it the request is
 # refused before any embedding call.

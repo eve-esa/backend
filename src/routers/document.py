@@ -417,9 +417,9 @@ async def _validate_conversation_files(files: List[UploadFile]) -> None:
                 f"{file.filename} is not a PDF, TXT or MD file.",
             )
         size = file.size
-        if size is None:
-            size = len(await file.read())
-            await file.seek(0)
+        if size is None:  # measured without reading 100 MB into memory
+            size = file.file.seek(0, os.SEEK_END)
+            file.file.seek(0)
         if size > MAX_CONVERSATION_DOCUMENT_BYTES:
             raise _conversation_document_error(
                 413,
@@ -448,7 +448,7 @@ async def upload_conversation_documents(
 
     Args:
         conversation_id (str): Conversation identifier.
-        files (list[UploadFile]): PDF, TXT or MD files, at most 10 MB each.
+        files (list[UploadFile]): PDF, TXT or MD files, at most 100 MB each.
         requesting_user (User): Authenticated user injected by dependency.
 
     Returns:
@@ -457,7 +457,7 @@ async def upload_conversation_documents(
     Raises:
         HTTPException: 404 if the feature is off or the conversation is not
         found or belongs to another user; 415 for a file type other than pdf,
-        txt or md; 413 for a file over 10 MB, or files that split into more
+        txt or md; 413 for a file over 100 MB, or files that split into more
         than 600 chunks together; 400 ``conversation_document_limit`` past 10 documents in
         the conversation, or the private document limit; 422 if no file yields
         any text; 504 ``conversation_document_timeout`` past the upload

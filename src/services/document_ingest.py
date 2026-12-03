@@ -222,6 +222,19 @@ async def delete_document_objects(
     )
 
 
+async def _upload_size(file: UploadFile) -> int:
+    """An upload's size without reading it into memory: Starlette spools large uploads to disk."""
+    if file.size is not None:
+        return int(file.size)
+
+    def measure() -> int:
+        size = file.file.seek(0, os.SEEK_END)
+        file.file.seek(0)
+        return size
+
+    return int(await anyio.to_thread.run_sync(measure))
+
+
 async def enqueue_upload(
     *,
     user_id: str,
@@ -243,22 +256,27 @@ async def enqueue_upload(
     job_files: List[IngestJobFile] = []
     collection = await Collection.find_by_id_on_primary(collection_id)
     conversation_id = collection.conversation_id if collection is not None else None
-    bodies = []
-    for file in files:
-        await file.seek(0)
-        bodies.append(await file.read())
-    total = sum(len(body) for body in bodies)
+    # Sizes first, bodies one at a time: files go up to MAX_CONVERSATION_DOCUMENT_BYTES (100 MB)
+    # and an upload holds up to ten, so reading them all before the reservation would hold the
+    # whole upload in memory at once.
+    sizes = [await _upload_size(file) for file in files]
+    total = sum(sizes)
     user = await User.find_by_id(user_id)
     cap = quota_bytes_for(user) if user is not None else None
     accepted, used = await reserve_storage(user_id, total, cap)
     if not accepted:
         raise storage_quota_http(used, cap or 0, total)
     try:
-        for index, (file, document, body) in enumerate(zip(files, documents, bodies)):
+        for index, (file, document) in enumerate(zip(files, documents)):
             key = _storage_key(user_id, document.id, file.filename or document.name, conversation_id)
+            await file.seek(0)
+            body = await file.read()
+            if len(body) != sizes[index]:  # the reservation was for the announced size
+                raise ValueError("upload size changed while reading")
             await storage_service.put_object(
                 key, body, file.content_type or "application/octet-stream"
             )
+            del body
             job_files.append(
                 IngestJobFile(
                     document_id=document.id,
@@ -270,7 +288,7 @@ async def enqueue_upload(
             # storage_bytes: what this document holds of the reservation; a delete gives
             # back exactly this, plus the parser files counted later.
             await Document.get_collection().update_one(
-                {"_id": ObjectId(document.id)}, {"$set": {"storage_key": key, "storage_bytes": len(body)}}
+                {"_id": ObjectId(document.id)}, {"$set": {"storage_key": key, "storage_bytes": sizes[index]}}
             )
         return await DocumentIngestJob.create(
             user_id=user_id,

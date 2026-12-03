@@ -726,3 +726,22 @@ async def test_a_ready_document_is_charged_its_original_and_parser_files(async_c
         assert await _used(user) == before
     finally:
         await _cleanup(user, coll)
+
+
+async def test_an_upload_is_measured_without_reading_it():
+    """Uploads go up to 100 MB, ten at a time: their size is read from the spooled file, not by
+    loading the body."""
+    import io
+
+    from starlette.datastructures import UploadFile
+
+    from src.services.document_ingest import _upload_size
+
+    class NoRead(io.BytesIO):
+        def read(self, *args):
+            raise AssertionError("the body was read to measure it")
+
+    upload = UploadFile(file=NoRead(b"x" * 12345), filename="big.pdf")  # size unknown
+    assert upload.size is None
+    assert await _upload_size(upload) == 12345
+    assert upload.file.tell() == 0  # rewound for the store
