@@ -11,6 +11,12 @@ identical calls already ran in a row and returned the same result (or are
 still running, as with copies sent in one step). A call whose result
 changes, such as polling a job, is never refused. Distinct calls always run.
 
+The guard sits inside ``ArtifactInterceptor``, so it hashes the raw MCP result
+(file bytes included), never the stub that names a new artifact on each call.
+A result that carries a ``ResourceLink`` is never compared: the guard sees only
+the link, the content behind it is read later by the ingestion, and a fixed
+link to a file that changes (a "latest" output) must keep running.
+
 The refusal is a tool result that starts with ``NOT RUN.`` and says how many
 identical calls really ran. From the 5th identical attempt, or once two
 refusals were given in the turn, it tells the model to stop calling tools
@@ -55,6 +61,7 @@ import inspect
 import json
 import logging
 import threading
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -175,13 +182,51 @@ def result_outcome(result: Any) -> Tuple[str, bool]:
         is_error = status == "error" or text.lstrip().startswith("Error")
         return _digest(f"{status}:{text}"), is_error
     if hasattr(result, "isError") and hasattr(result, "content"):
-        blocks = [
-            b.model_dump() if hasattr(b, "model_dump") else str(b)
-            for b in (result.content or [])
-        ]
         is_error = bool(result.isError)
-        return _digest(json.dumps([is_error, blocks], default=str, sort_keys=True)), is_error
+        blocks = result.content or []
+        if any(getattr(b, "type", None) == "resource_link" for b in blocks):
+            # Never equal to another digest: the linked content is unseen here.
+            return f"resource_link:{uuid.uuid4().hex}", is_error
+        return _call_tool_result_digest(is_error, blocks), is_error
     return _digest(repr(result)), False
+
+
+# Large strings are fed in slices so a 30 MB base64 image is never copied whole.
+_HASH_SLICE = 1 << 20
+# Block fields that may hold a whole file: hashed as bytes, kept out of the JSON.
+_BULK_FIELDS = ("data", "blob", "text")
+
+
+def _feed_text(h: Any, label: str, value: str) -> None:
+    # The length prefix keeps two fields from running into each other.
+    h.update(f"\x00{label}:{len(value)}:".encode())
+    for start in range(0, len(value), _HASH_SLICE):
+        h.update(value[start : start + _HASH_SLICE].encode("utf-8", "replace"))
+
+
+def _feed_fields(h: Any, label: str, obj: Any) -> None:
+    """The bulk fields of *obj* as bytes, the rest as one small sorted JSON."""
+    for name in _BULK_FIELDS:
+        value = getattr(obj, name, None)
+        if isinstance(value, str):
+            _feed_text(h, f"{label}.{name}", value)
+    small = obj.model_dump(mode="json", exclude=set(_BULK_FIELDS) | {"resource"})
+    _feed_text(h, f"{label}.fields", json.dumps(small, sort_keys=True, default=str))
+
+
+def _call_tool_result_digest(is_error: bool, blocks: Any) -> str:
+    """sha256 of an MCP result, block by block, without building one payload."""
+    h = hashlib.sha256(b"error" if is_error else b"ok")
+    for index, block in enumerate(blocks):
+        label = f"block{index}"
+        if not hasattr(block, "model_dump"):
+            _feed_text(h, label, str(block))
+            continue
+        _feed_fields(h, label, block)
+        resource = getattr(block, "resource", None)
+        if resource is not None and hasattr(resource, "model_dump"):
+            _feed_fields(h, f"{label}.resource", resource)
+    return h.hexdigest()
 
 
 @dataclass

@@ -40,7 +40,7 @@ COPY --from=builder /opt/tokenizers /code/tokenizers
 ADD https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /code/global-bundle.pem
 
 COPY *.py ./
-COPY config.yaml provider_models.yaml start.sh create_user.sh ./
+COPY config.yaml provider_models.yaml provider_model_metadata.json start.sh create_user.sh ./
 RUN chmod +x start.sh create_user.sh
 COPY src/ ./src/
 

@@ -1,5 +1,7 @@
 # Provider catalog bootstrap for user-owned custom models (agentic EVE).
-# Seeded into MongoDB on first startup when catalog collections are empty.
+# Seeded into MongoDB on first startup when catalog collections are empty, and
+# applied to an existing database with python -m src.commands.sync_provider_catalog.
+# context_window comes from provider_model_metadata.json (models.dev).
 # Back office can add or update providers/models in Mongo without redeploying.
 
 platform:
@@ -20,23 +22,28 @@ providers:
       - id: mistral-small-latest
         display_name: Mistral Small
         model_name: mistral-small-latest
+        context_window: 262144
       - id: mistral-medium-latest
         display_name: Mistral Medium
         model_name: mistral-medium-latest
+        context_window: 262144
       - id: mistral-large-latest
         display_name: Mistral Large
         model_name: mistral-large-latest
+        context_window: 1048576
 
   - id: claude
-    display_name: Claude
+    display_name: Anthropic
     base_url: https://api.anthropic.com/v1
     models:
       - id: claude-sonnet-5
         display_name: Claude Sonnet 5
         model_name: claude-sonnet-5
+        context_window: 1000000
       - id: claude-opus-4-8
         display_name: Claude Opus 4.8
         model_name: claude-opus-4-8
+        context_window: 1000000
 
   - id: openai
     display_name: OpenAI
@@ -45,6 +52,8 @@ providers:
       - id: gpt-5.5-2026-04-23
         display_name: GPT-5.5
         model_name: gpt-5.5-2026-04-23
+        context_window: 1050000
       - id: gpt-5.4-2026-03-05
         display_name: GPT-5.4
         model_name: gpt-5.4-2026-03-05
+        context_window: 1050000

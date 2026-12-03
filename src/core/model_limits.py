@@ -1,7 +1,8 @@
 """Context window of a model on an endpoint, looked up once and stored.
 
-Order: the process cache, then Mongo, then a catalog override, then
-``GET /models``. A lookup that finds nothing is remembered for ten minutes.
+Order: the process cache, then Mongo, then a catalog override (the catalog row,
+then the models.dev snapshot for that provider), then ``GET /models``. A
+lookup that finds nothing is remembered for ten minutes.
 A stored window older than seven days is still used, and refreshed in the
 background. The API key is never logged.
 """
@@ -109,6 +110,15 @@ async def _catalog_window(base_url: str, model_name: str) -> Optional[int]:
         for model in doc.models:
             if model.model_name == model_name and model.context_window:
                 return int(model.context_window)
+    # No window on the row: the snapshot of the provider with this base URL. It
+    # spares a provider call that some answer without one (Anthropic: 400).
+    from src.services.provider_catalog import get_model_metadata
+
+    for doc in docs:
+        entry = get_model_metadata(doc.catalog_id, model_name) or {}
+        window = entry.get("context_window")
+        if isinstance(window, int) and not isinstance(window, bool) and window > 0:
+            return window
     return None
 
 
