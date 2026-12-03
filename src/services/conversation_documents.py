@@ -8,6 +8,7 @@ that conversation searches it, and GET /collections does not list it.
 from __future__ import annotations
 
 import logging
+import os
 from functools import partial
 from typing import Any, Optional
 
@@ -163,6 +164,32 @@ async def list_conversation_documents(
     return [Document.from_dict(row) for row in await _ingested_rows(collection.id)]
 
 
+async def list_conversation_documents_with_pending(
+    user_id: str, conversation_id: str
+) -> list[Document]:
+    """Like :func:`list_conversation_documents`, plus uploads still being processed.
+
+    With background ingest a document is ``queued`` until the worker finishes,
+    and the composer shows it as Processing. It is still neither searched nor
+    named to the model until it is ready.
+    """
+    collection = await get_conversation_collection(user_id, conversation_id)
+    if collection is None:
+        return []
+    rows = (
+        await Document.get_primary_collection()
+        .find(
+            {
+                "collection_id": collection.id,
+                "$or": [{"chunk_count": {"$gt": 0}}, {"status": "queued"}],
+            }
+        )
+        .sort([("timestamp", 1), ("_id", 1)])
+        .to_list(length=None)
+    )
+    return [Document.from_dict(row) for row in rows]
+
+
 async def attached_document_names(collection_id: str) -> list[str]:
     """Names of a conversation collection's documents, oldest first.
 
@@ -172,6 +199,41 @@ async def attached_document_names(collection_id: str) -> list[str]:
     rows = await _ingested_rows(collection_id, projection={"name": 1, "filename": 1})
     names = (str(row.get("name") or row.get("filename") or "") for row in rows)
     return [name for name in names if name.strip()]
+
+
+# Uploads whose original the file tools can read as it is.
+_TEXT_FILE_TYPES = {"txt", "md"}
+
+
+async def attached_document_files(collection_id: str) -> list[tuple[str, str]]:
+    """``(file path, object key)`` of a conversation's documents the agent can open.
+
+    The file path is ``{document_id}/{name}``; the sandbox puts it under
+    ``/artifacts/`` like an attached file (see
+    :func:`src.services.mcp.conversation_artifacts.sandbox_path`). A document the
+    parser read gives its Markdown, ``document.md`` beside the original, so a
+    PDF or a scan is text the file tools can read. A TXT or MD upload gives its
+    original. Anything else is only searched by the retrieve tool.
+    """
+    rows = await _ingested_rows(
+        collection_id,
+        projection={"name": 1, "filename": 1, "storage_key": 1, "parser": 1, "file_type": 1},
+    )
+    files: list[tuple[str, str]] = []
+    for row in rows:
+        key = str(row.get("storage_key") or "")
+        if "/" not in key:
+            continue
+        name = os.path.basename(str(row.get("name") or row.get("filename") or "").replace("\\", "/"))
+        if name in {"", ".", ".."}:
+            name = "document"
+        document_id = str(row["_id"])
+        if row.get("parser"):
+            stem = os.path.splitext(name)[0] or "document"
+            files.append((f"{document_id}/{stem}.md", key.rsplit("/", 1)[0] + "/document.md"))
+        elif str(row.get("file_type") or "").lower() in _TEXT_FILE_TYPES:
+            files.append((f"{document_id}/{name}", key))
+    return files
 
 
 async def _ingested_rows(
@@ -230,7 +292,9 @@ async def delete_conversation_document(
         )
         raise _cleanup_failed()
     try:
-        removed = (await documents.delete_one(row_filter)).deleted_count
+        # The row's charge leaves with it, so two racing deletes give it back once.
+        deleted_row = await documents.find_one_and_delete(row_filter, projection={"storage_bytes": 1})
+        removed = 1 if deleted_row is not None else 0
     except Exception:
         logger.error(
             "Failed to delete Mongo row for conversation document %s",
@@ -241,6 +305,11 @@ async def delete_conversation_document(
     if not removed:
         return False
     await _release_slots(user_id, removed)
+    from src.services.document_ingest import delete_document_objects
+
+    await delete_document_objects(
+        user_id, document_id, conversation_id, int(deleted_row.get("storage_bytes") or 0)
+    )
     await delete_conversation_collection_if_empty(collection)
     return True
 
@@ -278,6 +347,12 @@ async def delete_conversation_documents(user_id: str, conversation_id: str) -> N
             exc_info=True,
         )
         raise _cleanup_failed()
+    charged = {
+        str(row["_id"]): int(row.get("storage_bytes") or 0)
+        for row in await Document.get_primary_collection()
+        .find(row_filter, {"_id": 1, "storage_bytes": 1})
+        .to_list(length=None)
+    }
     try:
         deleted = await Document.delete_many(row_filter)
     except Exception:
@@ -288,6 +363,10 @@ async def delete_conversation_documents(user_id: str, conversation_id: str) -> N
         )
         raise _cleanup_failed()
     await _release_slots(user_id, deleted)
+    from src.services.document_ingest import delete_document_objects
+
+    for document_id, nbytes in charged.items():
+        await delete_document_objects(user_id, document_id, conversation_id, nbytes)
     if collection is None:
         return
     try:

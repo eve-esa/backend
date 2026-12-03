@@ -6,7 +6,8 @@ from functools import partial
 from typing import List, Optional
 
 import anyio
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Path
+from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Path, Response
+from fastapi.responses import StreamingResponse
 from bson import ObjectId
 
 from src import config
@@ -28,6 +29,7 @@ from src.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CHUNK_OVERLAP,
     MAX_CONVERSATION_DOCUMENT_BYTES,
+    MAX_INLINE_CONVERSATION_DOCUMENT_BYTES,
     MAX_CONVERSATION_DOCUMENT_CHUNKS,
     MAX_CONVERSATION_DOCUMENTS,
 )
@@ -37,6 +39,14 @@ from src.services.private_document_limit import (
     release_private_document_slots,
 )
 from src.services.request_rate_limiter import enforce_request_rate
+from src.database.models.document_ingest_job import DocumentIngestJob
+from src.services.document_ingest import (
+    DOCUMENT_QUEUED,
+    delete_document_files,
+    document_outcomes,
+    enqueue_upload,
+    upload_size,
+)
 from src.services.conversation_documents import (
     count_attached_documents,
     delete_conversation_collection_if_empty,
@@ -45,6 +55,7 @@ from src.services.conversation_documents import (
     get_or_create_conversation_collection,
     keep_conversation_collection,
     list_conversation_documents as list_attached_documents,
+    list_conversation_documents_with_pending,
 )
 
 # Setup
@@ -202,6 +213,7 @@ async def get_document(
     dependencies=[Depends(enforce_request_rate("upload"))],
 )
 async def upload_documents(
+    response: Response,
     collection_id: str = Path(..., description="Collection ID"),
     files: List[UploadFile] = File(...),
     metadata_urls: Optional[List[str] | str] = Form(default=None),
@@ -265,6 +277,7 @@ async def upload_documents(
                 filename=file.filename,
                 file_type=os.path.splitext(file.filename)[1].lstrip("."),
                 source_url=metadata_urls[i] if metadata_urls else None,
+                status=DOCUMENT_QUEUED if config.FEATURE_BACKGROUND_INGEST else None,
             )
             for i, file in enumerate(files)
         ]
@@ -272,6 +285,20 @@ async def upload_documents(
         created_docs = await DocumentModel.bulk_create(docs_data)
 
         effective_model = collection.embeddings_model or embeddings_model
+        if config.FEATURE_BACKGROUND_INGEST:
+            job = await enqueue_upload(
+                user_id=requesting_user.id,
+                collection_id=collection_id,
+                files=files,
+                documents=created_docs,
+                embeddings_model=effective_model,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                source_urls=metadata_urls if isinstance(metadata_urls, list) else None,
+            )
+            response.status_code = 202
+            return _queued_response(job, collection_id, created_docs)
+
         result = await document_service.add_documents(
             collection_id=collection_id,
             user_id=requesting_user.id,
@@ -329,14 +356,70 @@ async def upload_documents(
         )
 
 
+def _queued_response(
+    job: DocumentIngestJob, collection_id: str, documents: List[DocumentModel]
+) -> dict:
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "collection_id": collection_id,
+        "documents": [
+            {"document_id": doc.id, "name": doc.name, "status": DOCUMENT_QUEUED}
+            for doc in documents
+        ],
+    }
+
+
+@router.get("/document-ingest-jobs/{job_id}")
+async def get_document_ingest_job(
+    job_id: str = Path(..., description="Job ID"),
+    requesting_user: User = Depends(get_current_user),
+) -> dict:
+    """
+    Progress of a background document upload.
+
+    Args:
+        job_id (str): The ``job_id`` the upload answered with.
+        requesting_user (User): Authenticated user injected by dependency.
+
+    Returns:
+        The status (queued, running, parsing, done or failed), the error code
+        when it failed, the chunk count per ready document, and ``documents``:
+        per file its ``document_id``, ``status`` (queued, processing, ready or
+        failed) and ``error_code``. A done job can hold failed files.
+
+    Raises:
+        HTTPException: 404 if the job is not found or belongs to another user.
+    """
+    job = await DocumentIngestJob.find_by_id_on_primary(job_id)
+    if not job or job.user_id != requesting_user.id:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "error_code": job.error_code,
+        "chunk_counts": job.chunk_counts,
+        "documents": document_outcomes(job),
+    }
+
+
 def _conversation_document_error(status_code: int, code: str, message: str):
     return HTTPException(
         status_code=status_code, detail={"code": code, "message": message}
     )
 
 
+def _conversation_document_limit() -> int:
+    """Largest file the conversation route takes: 100 MB when the parser reads it in the
+    background, 10 MB on the inline path, which reads and parses every file in the request."""
+    if config.FEATURE_BACKGROUND_INGEST:
+        return MAX_CONVERSATION_DOCUMENT_BYTES
+    return MAX_INLINE_CONVERSATION_DOCUMENT_BYTES
+
+
 async def _validate_conversation_files(files: List[UploadFile]) -> None:
     """Reject a wrong type (415) or an oversize file (413) before any slot is taken."""
+    limit = _conversation_document_limit()
     for file in files:
         extension = os.path.splitext(file.filename or "")[1].lower()
         if extension not in CONVERSATION_DOCUMENT_EXTENSIONS:
@@ -345,16 +428,11 @@ async def _validate_conversation_files(files: List[UploadFile]) -> None:
                 "conversation_document_type",
                 f"{file.filename} is not a PDF, TXT or MD file.",
             )
-        size = file.size
-        if size is None:
-            size = len(await file.read())
-            await file.seek(0)
-        if size > MAX_CONVERSATION_DOCUMENT_BYTES:
+        if await upload_size(file) > limit:
             raise _conversation_document_error(
                 413,
                 "conversation_document_size",
-                f"{file.filename} is larger than "
-                f"{MAX_CONVERSATION_DOCUMENT_BYTES // (1024 * 1024)} MB.",
+                f"{file.filename} is larger than {limit // (1024 * 1024)} MB.",
             )
 
 
@@ -363,6 +441,7 @@ async def _validate_conversation_files(files: List[UploadFile]) -> None:
     dependencies=[Depends(enforce_request_rate("upload"))],
 )
 async def upload_conversation_documents(
+    response: Response,
     conversation_id: str = Path(..., description="Conversation ID"),
     files: List[UploadFile] = File(...),
     requesting_user: User = Depends(get_current_user),
@@ -376,7 +455,8 @@ async def upload_conversation_documents(
 
     Args:
         conversation_id (str): Conversation identifier.
-        files (list[UploadFile]): PDF, TXT or MD files, at most 10 MB each.
+        files (list[UploadFile]): PDF, TXT or MD files, at most 10 MB each
+            (100 MB with FEATURE_BACKGROUND_INGEST).
         requesting_user (User): Authenticated user injected by dependency.
 
     Returns:
@@ -385,7 +465,8 @@ async def upload_conversation_documents(
     Raises:
         HTTPException: 404 if the feature is off or the conversation is not
         found or belongs to another user; 415 for a file type other than pdf,
-        txt or md; 413 for a file over 10 MB, or files that split into more
+        txt or md; 413 for a file over 10 MB (100 MB with
+        FEATURE_BACKGROUND_INGEST), or files that split into more
         than 600 chunks together; 400 ``conversation_document_limit`` past 10 documents in
         the conversation, or the private document limit; 422 if no file yields
         any text; 504 ``conversation_document_timeout`` past the upload
@@ -439,6 +520,7 @@ async def upload_conversation_documents(
                     filename=file.filename,
                     file_type=os.path.splitext(file.filename)[1].lstrip("."),
                     file_size=file.size,
+                    status=DOCUMENT_QUEUED if config.FEATURE_BACKGROUND_INGEST else None,
                 )
                 for file in files
             ]
@@ -447,6 +529,19 @@ async def upload_conversation_documents(
         # collection between get_or_create and the insert above: put it back,
         # or these rows would sit under a collection nothing can find.
         await keep_conversation_collection(collection)
+        if config.FEATURE_BACKGROUND_INGEST:
+            job = await enqueue_upload(
+                user_id=requesting_user.id,
+                collection_id=collection.id,
+                files=files,
+                documents=created_docs,
+                embeddings_model=collection.embeddings_model,
+                chunk_size=DEFAULT_CHUNK_SIZE,
+                chunk_overlap=DEFAULT_CHUNK_OVERLAP,
+                max_chunks=MAX_CONVERSATION_DOCUMENT_CHUNKS,
+            )
+            response.status_code = 202
+            return _queued_response(job, collection.id, created_docs)
         names = [file.filename for file in files]
         with anyio.fail_after(CONVERSATION_DOCUMENT_DEADLINE_SECONDS):
             result = await document_service.add_documents(
@@ -597,7 +692,8 @@ async def list_conversation_documents(
     List the documents attached to one conversation, oldest first.
 
     A document appears once its upload has finished, so every entry has a
-    ``chunk_count`` above 0.
+    ``chunk_count`` above 0. With background ingest, documents still being
+    processed are listed too, with ``status`` "queued" and no ``chunk_count``.
 
     Args:
         conversation_id (str): Conversation identifier.
@@ -611,7 +707,12 @@ async def list_conversation_documents(
         found or belongs to another user.
     """
     await _require_own_conversation(conversation_id, requesting_user)
-    documents = await list_attached_documents(requesting_user.id, conversation_id)
+    if config.FEATURE_BACKGROUND_INGEST:
+        documents = await list_conversation_documents_with_pending(
+            requesting_user.id, conversation_id
+        )
+    else:
+        documents = await list_attached_documents(requesting_user.id, conversation_id)
     return {
         "documents": [
             {
@@ -620,6 +721,9 @@ async def list_conversation_documents(
                 "chunk_count": doc.chunk_count,
                 "file_type": doc.file_type,
                 "file_size": doc.file_size,
+                "status": doc.status or ("ready" if doc.chunk_count else None),
+                "pages": doc.pages,
+                "parser": doc.parser,
             }
             for doc in documents
         ]
@@ -656,6 +760,61 @@ async def delete_conversation_document(
     ):
         raise HTTPException(status_code=404, detail="Document not found")
     return {"message": "Document deleted successfully"}
+
+
+# Originals the conversation route accepts (CONVERSATION_DOCUMENT_EXTENSIONS).
+_DOCUMENT_MEDIA_TYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/markdown"}
+
+
+@router.get("/conversations/{conversation_id}/documents/{document_id}/file")
+async def download_conversation_document(
+    conversation_id: str = Path(..., description="Conversation ID"),
+    document_id: str = Path(..., description="Document ID"),
+    requesting_user: User = Depends(get_current_user),
+) -> Response:
+    """
+    The original file of one document of a conversation, from object storage.
+
+    Raises:
+        HTTPException: 404 if the conversation, the document or its stored
+        original is not found, or belongs to another user.
+    """
+    await _require_own_conversation(conversation_id, requesting_user)
+    collection = await get_conversation_collection(requesting_user.id, conversation_id)
+    row = await DocumentModel.find_by_id(document_id) if ObjectId.is_valid(document_id) else None
+    if (
+        not collection
+        or not row
+        or row.collection_id != collection.id
+        or row.user_id != requesting_user.id
+        or not row.storage_key
+    ):
+        raise HTTPException(status_code=404, detail="Document not found")
+    from src.services.storage import ObjectNotFoundError, storage_service
+
+    from src.routers.artifact import content_disposition
+
+    try:
+        obj = await storage_service.get_object(row.storage_key)
+    except ObjectNotFoundError:
+        raise HTTPException(status_code=404, detail="Document not found")
+    # As artifact.py serves a file: streamed (up to 100 MB, never held in memory), a
+    # Content-Disposition any name can travel in (a raw "論文.pdf" made the latin-1 header
+    # raise), and the type from the extension we accepted, not the upload's claim.
+    extension = os.path.splitext(row.storage_key)[1].lower()
+    headers = {
+        "Cache-Control": "private, no-cache",
+        "Vary": "Authorization",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": content_disposition("attachment", row.name or "document"),
+    }
+    if obj.get("ContentLength") is not None:
+        headers["Content-Length"] = str(obj["ContentLength"])
+    return StreamingResponse(
+        storage_service.stream_body(obj["Body"]),
+        media_type=_DOCUMENT_MEDIA_TYPES.get(extension, "application/octet-stream"),
+        headers=headers,
+    )
 
 
 @router.delete("/collections/{collection_id}/documents/{document_id}")
@@ -713,4 +872,7 @@ async def delete_document(
 
     await document.delete()
     await release_private_document_slots(requesting_user.id, 1)
+    await delete_document_files(
+        requesting_user.id, document_id, document.storage_key, document.storage_bytes
+    )
     return {"message": "Document and embeddings deleted successfully"}

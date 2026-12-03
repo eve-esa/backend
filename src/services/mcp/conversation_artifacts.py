@@ -57,22 +57,25 @@ def conversation_prefix(user_id: str, conversation_id: str) -> str:
 
 async def upload_artifact(
     sandbox_backend: Any, path: str, data: bytes
-) -> None:
-    """Copy one file into the live sandbox. A missing uploader is a no-op."""
+) -> bool:
+    """Copy one file into the live sandbox. True when it landed.
+
+    A missing uploader is a no-op and answers False.
+    """
     if sandbox_backend is None:
-        return
+        return False
     payload = [(path, data)]
     upload = getattr(sandbox_backend, "aupload_files", None)
     try:
         if upload is not None:
-            _log_upload_errors(await upload(payload))
-            return
+            return _log_upload_errors(await upload(payload))
         sync_upload = getattr(sandbox_backend, "upload_files", None)
         if sync_upload is None:
-            return
-        _log_upload_errors(await run_in_threadpool(sync_upload, payload))
+            return False
+        return _log_upload_errors(await run_in_threadpool(sync_upload, payload))
     except Exception:
         logger.warning("artifacts.upload_failed path=%s", path, exc_info=True)
+        return False
 
 
 async def restore_artifacts(
@@ -176,6 +179,65 @@ async def copy_into_sandbox(
         await upload_artifact(sandbox_backend, path, body)
 
 
+async def sandbox_paths_present(sandbox_backend: Any, root: str = SANDBOX_PREFIX) -> set[str]:
+    """Paths of the files two levels under *root* (``{id}/{name}``) in a live sandbox.
+
+    Each path is in the form the model reads, ``{root}/{id}/{name}``: AgentCore
+    resolves *root* under the session cwd and answers absolute paths there,
+    OpenSandbox answers *root* as given. One glob. A failure answers the empty
+    set: the caller then copies again.
+    """
+    glob = getattr(sandbox_backend, "aglob", None)
+    try:
+        if glob is not None:
+            result = await glob("*/*", path=root)
+        else:
+            result = await run_in_threadpool(sandbox_backend.glob, "*/*", root)
+    except Exception:
+        logger.warning("artifacts.sandbox_glob_failed", exc_info=True)
+        return set()
+    matches = getattr(result, "matches", None) or []
+    present = set()
+    for match in matches:
+        if not isinstance(match, dict) or match.get("is_dir"):
+            continue
+        parts = [part for part in str(match.get("path") or "").split("/") if part]
+        if len(parts) >= 2:
+            present.add(f"{root}/{parts[-2]}/{parts[-1]}")
+    return present
+
+
+async def copy_within_budget(
+    sandbox_backend: Any, files: list[tuple[str, str]], max_bytes: int, copied: list[str]
+) -> None:
+    """Copy ``(sandbox path, object key)`` files in order while their sizes fit *max_bytes*.
+
+    The size is read before the download, so a file past the budget is never fetched. Each
+    copied path is appended to *copied* as it lands, so a caller that stops this on a timeout
+    knows what is in the sandbox. A file that cannot be read or uploaded is logged and skipped,
+    and is not appended.
+    """
+    left = max_bytes
+    for path, key in files:
+        try:
+            size = await storage_service.object_size(key)
+        except Exception:
+            logger.warning("artifacts.attach_size_failed key=%s", key, exc_info=True)
+            continue
+        if size <= 0 or size > left:
+            logger.info("artifacts.attach_skipped_size key=%s size=%s left=%s", key, size, left)
+            continue
+        try:
+            response = await storage_service.get_object(key)
+            body = await run_in_threadpool(_read_body, response)
+        except Exception:
+            logger.warning("artifacts.attach_read_failed key=%s", key, exc_info=True)
+            continue
+        left -= len(body)
+        if await upload_artifact(sandbox_backend, path, body):
+            copied.append(path)
+
+
 def _rejected(relative: str) -> bool:
     if not relative or relative.startswith("/"):
         return True
@@ -198,8 +260,12 @@ def _upload_error(response: Any) -> Optional[str]:
     return getattr(response, "error", None)
 
 
-def _log_upload_errors(responses: Any) -> None:
+def _log_upload_errors(responses: Any) -> bool:
+    """Log each upload error. True when no response carries one."""
+    clean = True
     for response in responses or []:
         error = _upload_error(response)
         if error:
+            clean = False
             logger.warning("artifacts.upload_failed error=%s", error)
+    return clean

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence, Tuple
 
+import anyio
 from fastapi import BackgroundTasks
 
 from src import config as src_config
@@ -90,7 +91,10 @@ from src.services.agents.core.skills import (
     skills_root_key,
 )
 from src.services.checkpoint_retention import build_mongo_checkpointer
-from src.services.conversation_documents import attached_document_names
+from src.services.conversation_documents import (
+    attached_document_files,
+    attached_document_names,
+)
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
     set_artifact_context,
@@ -2798,9 +2802,22 @@ async def _attached_files(
     turn; a reused one gets this message's files copied in here. Without a
     sandbox the paths would name nothing, so there are none. A lookup that
     fails leaves the turn without the block.
+
+    The conversation's attached documents follow: they live outside that
+    folder, so every turn copies them in (see :func:`_attached_document_files`).
     """
+    if not user_id or not conversation_id or lease is None:
+        return []
+    paths = await _attached_artifact_files(request, user_id, conversation_id, lease)
+    paths += await _attached_document_files(request, conversation_id, lease)
+    return paths
+
+
+async def _attached_artifact_files(
+    request: Any, user_id: str, conversation_id: str, lease: Any
+) -> List[str]:
     ids = list(dict.fromkeys(getattr(request, "artifact_ids", None) or []))
-    if not ids or not user_id or not conversation_id or lease is None:
+    if not ids:
         return []
     from src.services.mcp.conversation_artifacts import (
         attached_file_paths,
@@ -2833,6 +2850,73 @@ async def _attached_files(
         )
         return []
     return [path for path, _key in files]
+
+
+# How long copying attached documents may hold up the turn. Their byte budget is the restore's
+# (tool_results.RESTORE_MAX_BYTES); documents already in the sandbox cost nothing.
+_ATTACHED_DOCUMENTS_COPY_S = 30.0
+
+
+async def _attached_document_files(
+    request: Any, conversation_id: str, lease: Any
+) -> List[str]:
+    """Sandbox paths of the conversation's attached documents present in ``lease``.
+
+    With a sandbox the agent opens attached files with its file tools (the
+    "Attached files" block), so a conversation's documents are there too:
+    the parser's Markdown of each one, beside this message's attachments
+    under ``/artifacts/``. They are not in the conversation's ``artifacts/``
+    folder, so a new sandbox has not restored them.
+
+    A reused sandbox keeps what earlier turns copied: one glob finds those,
+    and only the missing ones are copied. A document's file never changes
+    (its path carries the document id). The copy stops at
+    the restore's byte budget and after ``_ATTACHED_DOCUMENTS_COPY_S``;
+    only files that are in the sandbox are named, so the block never points
+    at a missing file. The retrieve tool still searches every document. A
+    failure leaves them out.
+    """
+    collection_id = getattr(request, "attached_collection_id", None)
+    if not collection_id:
+        return []
+    from src.services.agents.core.tool_results import RESTORE_MAX_BYTES
+    from src.services.mcp.conversation_artifacts import (
+        copy_within_budget,
+        sandbox_path,
+        sandbox_paths_present,
+    )
+
+    present: set[str] = set()
+    copied: List[str] = []
+    try:
+        files = [
+            (sandbox_path(file_path), key)
+            for file_path, key in await attached_document_files(collection_id)
+        ]
+        if not files:
+            return []
+        with anyio.move_on_after(_ATTACHED_DOCUMENTS_COPY_S) as scope:
+            if not getattr(lease, "fresh", False):
+                present = await sandbox_paths_present(lease.backend)
+            missing = [(path, key) for path, key in files if path not in present]
+            await copy_within_budget(
+                lease.backend, missing, RESTORE_MAX_BYTES, copied
+            )
+        if scope.cancelled_caught:
+            logger.warning(
+                "attached_documents.copy_timed_out conversation=%s copied=%s",
+                conversation_id,
+                len(copied),
+            )
+    except Exception:
+        logger.warning(
+            "Could not attach documents conversation=%s",
+            conversation_id,
+            exc_info=True,
+        )
+        return []
+    there = present | set(copied)
+    return [path for path, _key in files if path in there]
 
 
 def _retrieval_call_collections(rag_tool_names: set[str]) -> List[Dict[str, Any]]:

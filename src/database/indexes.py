@@ -89,6 +89,9 @@ async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -
 
 async def ensure_indexes() -> None:
     """Create MongoDB indexes required by MCP proxy, usage tracking, API keys, artifacts, and messages."""
+    await _create_index(
+        get_collection("document_ingest_jobs"), [("status", 1), ("available_at", 1)]
+    )
     mcp_servers = get_collection("mcp_servers")
     skills = get_collection("skills")
     mcp_usage = get_collection("mcp_usage")
