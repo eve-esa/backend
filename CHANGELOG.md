@@ -11,6 +11,13 @@ but is not yet released is visible in the open `chore(main): release ...` pull r
 what cuts the release: merging it commits the version, creates the `vX.Y.Z` tag, publishes the GitHub
 Release and promotes staging. Production is promoted from there by an explicit dispatch.
 
+## [1.9.1](https://github.com/eve-esa/backend/compare/v1.9.0...v1.9.1) (2026-12-03)
+
+
+### Fixed
+
+* **deps:** pin agents to v0.5.7 ([#426](https://github.com/eve-esa/backend/issues/426)) ([6058971](https://github.com/eve-esa/backend/commit/60589717b4c138f2381780632f558a5d95427a4e))
+
 ## [1.9.0](https://github.com/eve-esa/backend/compare/v1.8.1...v1.9.0) (2026-12-01)
 
 
