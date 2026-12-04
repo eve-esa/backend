@@ -745,3 +745,60 @@ async def test_an_upload_is_measured_without_reading_it():
     assert upload.size is None
     assert await upload_size(upload) == 12345
     assert upload.file.tell() == 0  # rewound for the store
+
+
+# A document deleted while its job runs: the parser no longer finds the original and answers
+# file_missing (the e2e spec does this on every run). Not a failure: the job ends done, with no
+# error code and no warning, and nothing the parser wrote is left behind.
+
+
+async def test_a_document_deleted_while_parsing_ends_the_job_done_not_file_missing(
+    async_client, world, caplog
+):
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        message = await _send(world)
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        resp = await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+        assert resp.status_code == 200, resp.text
+
+        with caplog.at_level("INFO", logger="src.services.document_ingest"):
+            await _parser_answers(world, message, status="failed", error_code="file_missing")
+
+        [job] = await DocumentIngestJob.find_all(filter_dict={"collection_id": coll})
+        assert job.status == "done" and job.error_code is None
+        assert job.parse_errors == {}
+        assert not [r for r in caplog.records if r.levelname == "WARNING" and "parser_failed" in r.getMessage()]
+        assert any("result_for_deleted_document" in r.getMessage() for r in caplog.records)
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_parser_files_written_after_the_delete_are_removed(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        message = await _send(world)
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        await async_client.delete(f"/collections/{coll}/documents/{row.id}", headers=headers)
+
+        await _parser_answers(world, message)  # finished and wrote document.json after the delete
+
+        [job] = await DocumentIngestJob.find_all(filter_dict={"collection_id": coll})
+        assert job.status == "done"
+        assert world.storage.objects == {}
+    finally:
+        await _cleanup(user, coll)
+
+
+async def test_the_parse_time_is_kept_on_the_document(async_client, world):
+    """Shown as the document's step when the message is read back."""
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        await _parser_answers(world, await _send(world))  # reports seconds=12.3
+        [row] = await Document.find_all(filter_dict={"collection_id": coll})
+        assert row.parse_seconds == 12.3 and row.pages == 2
+    finally:
+        await _cleanup(user, coll)
