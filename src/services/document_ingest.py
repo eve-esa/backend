@@ -602,7 +602,16 @@ async def _embed_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dic
     pages = result.get("pages") or page_count(parsed)
     await Document.get_collection().update_one(
         {"_id": ObjectId(document_id)},
-        {"$set": {"status": DOCUMENT_READY, "chunk_count": len(documents), "pages": pages, "parser": engine}},
+        {
+            "$set": {
+                "status": DOCUMENT_READY,
+                "chunk_count": len(documents),
+                "pages": pages,
+                "parser": engine,
+                # How long the parser read it: shown as the document's step after a reload.
+                "parse_seconds": result.get("seconds"),
+            }
+        },
     )
     if await _mark(job, document_id, PARSE_DONE, **{f"chunk_counts.{document_id}": len(documents)}):
         await _count_parser_outputs(job.user_id, file)
@@ -657,10 +666,33 @@ async def _close_parsed_job(job_id: str) -> None:
     await _settle(job, existing)
 
 
+async def _document_exists(document_id: str) -> bool:
+    row = await Document.get_primary_collection().find_one({"_id": ObjectId(document_id)}, {"_id": 1})
+    return row is not None
+
+
+async def _close_deleted(job: DocumentIngestJob) -> None:
+    """Every file of the job was deleted while it ran: done, not failed.
+
+    The deletes gave back each document's charge and took its folder; a parser that wrote
+    after a delete leaves files there, so the folders go again, charging nothing.
+    """
+    for file in job.files:
+        await _delete_prefix(job.user_id, _folder(file), file.document_id)
+    await _finish(job, JOB_DONE)
+    logger.info("document_ingest.job_deleted job_id=%s files=%s", job.id, len(job.files))
+    collection = await Collection.find_by_id_on_primary(job.collection_id)
+    if collection is not None and collection.conversation_id:
+        await delete_conversation_collection_if_empty(collection)
+
+
 async def _settle(job: DocumentIngestJob, existing: List[str]) -> None:
     """Close a job whose files are all final: done with the ready ones, the others dropped;
     failed with the most specific reason when none is ready."""
     states = job.parse_state
+    if not existing:
+        await _close_deleted(job)
+        return
     done = [d for d in existing if states.get(d) == PARSE_DONE]
     if not done:
         errors = set(job.parse_errors.values())
@@ -692,7 +724,17 @@ async def handle_parse_result(result: dict) -> None:
         return
     if job.parse_state.get(document_id) in (PARSE_DONE, PARSE_FAILED, PARSE_EMBEDDING):
         return
-    if status == "failed":
+    if status == "failed" and not await _document_exists(document_id):
+        # Deleted while the parser worked on it: its original went with it, so the parser
+        # answers file_missing. Not a failure of anything: no error code, no warning.
+        logger.info(
+            "document_ingest.result_for_deleted_document document_id=%s code=%s",
+            document_id,
+            result.get("error_code"),
+        )
+        if not await _claim(job, document_id, PARSE_FAILED):
+            return
+    elif status == "failed":
         code = _PARSER_ERRORS.get(result.get("error_code") or "", ERROR_INTERNAL)
         logger.warning(
             "document_ingest.parser_failed document_id=%s code=%s", document_id, result.get("error_code")

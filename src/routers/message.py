@@ -240,6 +240,76 @@ async def resolve_artifact_attachments(
     return attachments
 
 
+async def resolve_document_attachments(
+    document_ids: Optional[list], conversation_id: str, requesting_user: User
+) -> list:
+    """Attachment records for the conversation documents sent with a message.
+
+    Only the user's ready documents of this conversation are kept; any other id
+    is dropped, not refused: the documents were checked when they were uploaded
+    and a stale id must not fail the turn. The record carries what the client
+    shows after a reload: the file chip and the document's steps.
+    """
+    if not document_ids:
+        return []
+    from src.services.conversation_documents import get_conversation_collection
+
+    collection = await get_conversation_collection(requesting_user.id, conversation_id)
+    if collection is None:
+        return []
+    ids = [ObjectId(d) for d in dict.fromkeys(document_ids) if ObjectId.is_valid(d)]
+    from src.database.models.document import Document as DocumentModel
+
+    rows = await DocumentModel.get_primary_collection().find(
+        {
+            "_id": {"$in": ids},
+            "user_id": requesting_user.id,
+            "collection_id": collection.id,
+            "chunk_count": {"$gt": 0},
+        }
+    ).to_list(length=len(ids))
+    by_id = {str(row["_id"]): row for row in rows}
+    attachments = []
+    for document_id in dict.fromkeys(document_ids):
+        row = by_id.get(document_id)
+        if row is None:
+            continue
+        attachments.append(
+            {
+                "kind": "document",
+                "document_id": document_id,
+                "url": f"/conversations/{conversation_id}/documents/{document_id}/file",
+                "filename": row.get("name") or row.get("filename") or "document",
+                "content_type": _DOCUMENT_CONTENT_TYPES.get(
+                    str(row.get("file_type") or "").lower(), "application/octet-stream"
+                ),
+                "size_bytes": row.get("file_size"),
+                "pages": row.get("pages"),
+                "parser": row.get("parser"),
+                "parse_seconds": row.get("parse_seconds"),
+            }
+        )
+    return attachments
+
+
+_DOCUMENT_CONTENT_TYPES = {"pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown"}
+
+
+async def resolve_message_attachments(
+    request: Any, conversation_id: str, requesting_user: User
+) -> Optional[list]:
+    """The attachments a message is stored with: its artifacts, then its documents."""
+    attachments = await resolve_artifact_attachments(
+        getattr(request, "artifact_ids", None), conversation_id, requesting_user
+    )
+    documents = await resolve_document_attachments(
+        getattr(request, "document_ids", None), conversation_id, requesting_user
+    )
+    if not documents:
+        return attachments
+    return [*(attachments or []), *documents]
+
+
 async def get_lower_bound(usage_kg: float) -> Optional[CO2EquivalenceComparison]:
     """Find the largest co2eq_kg <= usage_kg."""
     try:
@@ -665,8 +735,8 @@ async def create_message(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -1169,8 +1239,8 @@ async def create_message_stream(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2231,8 +2301,8 @@ async def create_agentic_message(
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2415,8 +2485,8 @@ async def create_agentic_message_stream(
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic stream collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
