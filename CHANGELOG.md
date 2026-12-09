@@ -11,6 +11,14 @@ but is not yet released is visible in the open `chore(main): release ...` pull r
 what cuts the release: merging it commits the version, creates the `vX.Y.Z` tag, publishes the GitHub
 Release and promotes staging. Production is promoted from there by an explicit dispatch.
 
+## [1.10.0](https://github.com/eve-esa/backend/compare/v1.9.1...v1.10.0) (2026-12-09)
+
+
+### Added
+
+* **documents:** parse uploads through document-parser over SQS ([#414](https://github.com/eve-esa/backend/issues/414)) ([2515daf](https://github.com/eve-esa/backend/commit/2515dafcca9badd6c25659a62c81b5eb262656d1))
+* **documents:** read conversation documents in the sandbox, and store a message's documents ([#429](https://github.com/eve-esa/backend/issues/429)) ([4cadfbe](https://github.com/eve-esa/backend/commit/4cadfbea2db0aba6fafd9bd8b419acea13ab6200))
+
 ## [1.9.1](https://github.com/eve-esa/backend/compare/v1.9.0...v1.9.1) (2026-12-03)
 
 
