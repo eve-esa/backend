@@ -802,3 +802,201 @@ async def test_the_parse_time_is_kept_on_the_document(async_client, world):
         assert row.parse_seconds == 12.3 and row.pages == 2
     finally:
         await _cleanup(user, coll)
+
+
+# --- A conversation's documents read in the sandbox (CONVERSATION_DOCUMENTS_MODE) -----------
+
+MARKDOWN = b"# A paper\n\n| A | B |\n|---|---|\n| 1 | 2 |\n"
+
+
+@pytest.fixture
+def sandbox_mode(monkeypatch):
+    monkeypatch.setattr("src.config.CONVERSATION_DOCUMENTS_MODE", "sandbox")
+
+    def no_qdrant(self, **_):
+        raise AssertionError("read in the sandbox: Qdrant is never called")
+
+    monkeypatch.setattr(f"{VSM}.delete_points_for_collection", no_qdrant)
+    monkeypatch.setattr(f"{VSM}.delete_private_docs", no_qdrant)
+
+
+async def _conversation_upload(async_client, headers, conversation, name, body, content_type):
+    return await async_client.post(
+        f"/conversations/{conversation}/documents",
+        headers=headers,
+        files={"files": (name, io.BytesIO(body), content_type)},
+    )
+
+
+async def _parser_writes_markdown(world, message):
+    """The parser's ready result in sandbox mode: document.md (and document.json) beside the original."""
+    folder = message["s3_key"].rsplit("/", 1)[0] + "/"
+    await world.storage.put_object(folder + "document.json", PARSED, "application/json")
+    await world.storage.put_object(folder + "document.md", MARKDOWN, "text/markdown")
+    await handle_parse_result(
+        {
+            "version": 1,
+            "document_id": message["document_id"],
+            "status": "ready",
+            "engine": "unstructured",
+            "pages": 2,
+            "seconds": 4.5,
+            "outputs": {"json": folder + "document.json", "markdown": folder + "document.md"},
+        }
+    )
+
+
+async def _new_conversation(async_client):
+    user, token = await create_test_user_and_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    conversation = (
+        await async_client.post("/conversations", headers=headers, json={"name": "c"})
+    ).json()["id"]
+    return user, headers, conversation
+
+
+async def test_a_pdf_read_in_the_sandbox_is_ready_without_chunks_or_points(
+    async_client, world, sandbox_mode
+):
+    from src.services.conversation_documents import (
+        attached_document_files,
+        list_conversation_documents,
+    )
+
+    user, headers, conversation = await _new_conversation(async_client)
+    try:
+        resp = await _conversation_upload(
+            async_client, headers, conversation, "paper.pdf", b"%PDF-1.4 a paper", "application/pdf"
+        )
+        assert resp.status_code == 202, resp.text
+        message = await _send(world)
+        await _parser_writes_markdown(world, message)
+
+        job = await _job(async_client, headers, resp.json()["job_id"])
+        assert job["status"] == "done"
+        assert [d["status"] for d in job["documents"]] == ["ready"]
+        assert world.adds == 0 and world.points == []
+        [row] = await list_conversation_documents(user.id, conversation)
+        assert row.status == "ready" and not row.chunk_count
+        assert (row.parser, row.pages, row.parse_seconds) == ("unstructured", 2, 4.5)
+        folder = message["s3_key"].rsplit("/", 1)[0]
+        assert await attached_document_files(row.collection_id) == [
+            (f"{row.id}/paper.md", f"{folder}/document.md")
+        ]
+    finally:
+        resp = await async_client.delete(f"/conversations/{conversation}", headers=headers)
+        assert resp.status_code == 200, resp.text  # without touching Qdrant
+        await cleanup_models([user])
+
+
+async def test_an_md_read_in_the_sandbox_skips_the_parser(async_client, world, sandbox_mode):
+    from src.services.conversation_documents import (
+        attached_document_files,
+        list_conversation_documents,
+    )
+
+    user, headers, conversation = await _new_conversation(async_client)
+    try:
+        resp = await _conversation_upload(
+            async_client, headers, conversation, "notes.md", MARKDOWN, "text/markdown"
+        )
+        assert resp.status_code == 202, resp.text
+        # Ready in the upload's own answer: the job is written done, nothing waits for a worker.
+        assert resp.json()["status"] == "done"
+        assert [d["status"] for d in resp.json()["documents"]] == ["ready"]
+        assert await claim_next_job() is None
+
+        assert world.sent == []  # its original is the text: nothing to parse
+        job = await _job(async_client, headers, resp.json()["job_id"])
+        assert job["status"] == "done"
+        assert [d["status"] for d in job["documents"]] == ["ready"]
+        [row] = await list_conversation_documents(user.id, conversation)
+        assert row.status == "ready" and not row.parser and not row.chunk_count
+        assert await attached_document_files(row.collection_id) == [
+            (f"{row.id}/notes.md", row.storage_key)
+        ]
+        # Only the original is stored: no document.json, pages.json or a second .md.
+        assert [k for k in world.storage.objects if k.startswith(row.storage_key.rsplit("/", 1)[0])] == [
+            row.storage_key
+        ]
+    finally:
+        await async_client.delete(f"/conversations/{conversation}", headers=headers)
+        await cleanup_models([user])
+
+
+async def test_one_document_read_in_the_sandbox_is_deleted_without_qdrant(
+    async_client, world, sandbox_mode
+):
+    user, headers, conversation = await _new_conversation(async_client)
+    try:
+        await _conversation_upload(
+            async_client, headers, conversation, "notes.txt", b"plain text", "text/plain"
+        )
+        [row] = await Document.find_all(filter_dict={"user_id": user.id})
+
+        resp = await async_client.delete(
+            f"/conversations/{conversation}/documents/{row.id}", headers=headers
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert await Document.count_documents({"_id": ObjectId(row.id)}) == 0
+        assert await _slots(user) == 0
+    finally:
+        await async_client.delete(f"/conversations/{conversation}", headers=headers)
+        await cleanup_models([user])
+
+
+async def test_an_md_sent_with_a_pdf_waits_for_the_pdf(async_client, world, sandbox_mode):
+    """One job per upload: the MD is ready when the worker takes the job, the job is done with the PDF."""
+    user, headers, conversation = await _new_conversation(async_client)
+    try:
+        resp = await async_client.post(
+            f"/conversations/{conversation}/documents",
+            headers=headers,
+            files=[
+                ("files", ("paper.pdf", io.BytesIO(b"%PDF-1.4 a paper"), "application/pdf")),
+                ("files", ("notes.md", io.BytesIO(MARKDOWN), "text/markdown")),
+            ],
+        )
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["status"] == "queued"
+
+        message = await _send(world)
+        assert message["s3_key"].endswith("/original.pdf") and len(world.sent) == 1
+        job = await _job(async_client, headers, resp.json()["job_id"])
+        assert job["status"] == "parsing"
+        assert sorted(d["status"] for d in job["documents"]) == ["queued", "ready"]
+
+        await _parser_writes_markdown(world, message)
+        job = await _job(async_client, headers, resp.json()["job_id"])
+        assert job["status"] == "done"
+        assert [d["status"] for d in job["documents"]] == ["ready", "ready"]
+    finally:
+        await async_client.delete(f"/conversations/{conversation}", headers=headers)
+        await cleanup_models([user])
+
+
+async def test_in_qdrant_mode_an_md_still_goes_to_the_parser(async_client, world, monkeypatch):
+    monkeypatch.setattr("src.config.CONVERSATION_DOCUMENTS_MODE", "qdrant")
+    user, headers, conversation = await _new_conversation(async_client)
+    try:
+        await _conversation_upload(async_client, headers, conversation, "notes.md", MARKDOWN, "text/markdown")
+        message = await _send(world)
+        assert message["s3_key"].endswith("/original.md")
+        [job] = await DocumentIngestJob.find_all(filter_dict={"user_id": user.id})
+        assert job.embed is True
+    finally:
+        await async_client.delete(f"/conversations/{conversation}", headers=headers)
+        await cleanup_models([user])
+
+
+async def test_a_private_collection_is_embedded_in_sandbox_mode_too(async_client, world, monkeypatch):
+    """My Collections keeps Qdrant: only a conversation's documents are read in the sandbox."""
+    monkeypatch.setattr("src.config.CONVERSATION_DOCUMENTS_MODE", "sandbox")
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload(async_client, headers, coll)
+        await _parser_answers(world, await _send(world))
+        assert world.adds == 1 and len(world.points) == PARSED_CHUNKS
+    finally:
+        await _cleanup(user, coll)

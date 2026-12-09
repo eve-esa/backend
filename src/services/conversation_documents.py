@@ -1,8 +1,10 @@
 """Documents attached to one conversation (POST /conversations/{id}/documents).
 
-They live in an ordinary private collection whose ``conversation_id`` is set:
-its points sit in the shared private Qdrant collection like any other, chat in
-that conversation searches it, and GET /collections does not list it.
+They live in an ordinary private collection whose ``conversation_id`` is set,
+which GET /collections does not list. Where the model reads them depends on
+:func:`documents_in_sandbox`: in the sandbox (the parser's Markdown, no
+points), or through the retrieve tool (points in the shared private Qdrant
+collection, searched by chat in that conversation).
 """
 
 from __future__ import annotations
@@ -32,6 +34,37 @@ from src.services.private_document_limit import release_private_document_slots
 logger = logging.getLogger(__name__)
 
 CONVERSATION_COLLECTION_NAME = "Attached documents"
+
+_SANDBOX_MODE = "sandbox"
+_QDRANT_MODE = "qdrant"
+
+
+def sandbox_provider_set() -> bool:
+    """SANDBOX_PROVIDER names a provider: a deep-graph turn gets a sandbox."""
+    return os.environ.get("SANDBOX_PROVIDER", "").strip().lower() not in {"", "none"}
+
+
+def sandbox_configured() -> bool:
+    """The default graph runs with a sandbox: only the deep graph creates one."""
+    return sandbox_provider_set() and config.AGENT_GRAPH_TYPE == "deep"
+
+
+def documents_in_sandbox() -> bool:
+    """Whether the model reads a conversation's documents in the sandbox.
+
+    True: an upload is parsed but neither chunked nor embedded (a TXT or MD
+    upload is not even parsed), the conversation collection is not searched by
+    the retrieve tool, and the turn copies each document's Markdown into the
+    sandbox. False: the documents are chunked into Qdrant and searched, as
+    before. CONVERSATION_DOCUMENTS_MODE picks it, ``auto`` from the sandbox
+    settings. The collection row stays in both: it groups the documents.
+    """
+    mode = config.CONVERSATION_DOCUMENTS_MODE
+    if mode == _SANDBOX_MODE:
+        return True
+    if mode == _QDRANT_MODE:
+        return False
+    return sandbox_configured()
 
 
 async def get_conversation_collection(
@@ -128,14 +161,33 @@ async def collection_for_chat(
     return await get_conversation_collection(user_id, conversation_id)
 
 
-def _ingested_documents(collection_id: str) -> dict[str, Any]:
+# A finished upload: chunked into Qdrant (chunk_count), or, read in the sandbox,
+# marked ready with no chunks.
+_FINISHED = [{"chunk_count": {"$gt": 0}}, {"status": "ready"}]
+
+
+def ingested_documents(collection_id: str) -> dict[str, Any]:
     """Rows whose upload finished.
 
     An upload inserts its rows first and sets ``chunk_count`` once the points
-    are written. Until then a row is neither listed nor deletable: a delete
-    landing mid-upload would leave the points written after it with no row.
+    are written (``status`` ``ready`` with no points when the documents are
+    read in the sandbox). Until then a row is neither listed nor deletable: a
+    delete landing mid-upload would leave the points written after it with no
+    row.
     """
-    return {"collection_id": collection_id, "chunk_count": {"$gt": 0}}
+    return {"collection_id": collection_id, "$or": _FINISHED}
+
+
+def _has_points(rows: list[dict[str, Any]]) -> bool:
+    """Whether Qdrant may hold points of these rows.
+
+    In sandbox mode, rows without chunks have none, so their delete skips
+    Qdrant. Rows chunked before the mode changed still have theirs. In qdrant
+    mode Qdrant always goes first: a row still uploading gets its points later.
+    """
+    if not documents_in_sandbox():
+        return True
+    return any(int(row.get("chunk_count") or 0) > 0 for row in rows)
 
 
 async def count_attached_documents(collection_id: str) -> int:
@@ -146,7 +198,7 @@ async def count_attached_documents(collection_id: str) -> int:
     hold the cap either.
     """
     return await Document.get_primary_collection().count_documents(
-        _ingested_documents(collection_id)
+        ingested_documents(collection_id)
     )
 
 
@@ -181,7 +233,7 @@ async def list_conversation_documents_with_pending(
         .find(
             {
                 "collection_id": collection.id,
-                "$or": [{"chunk_count": {"$gt": 0}}, {"status": "queued"}],
+                "$or": [*_FINISHED, {"status": "queued"}],
             }
         )
         .sort([("timestamp", 1), ("_id", 1)])
@@ -245,7 +297,7 @@ async def _ingested_rows(
     """
     return (
         await Document.get_primary_collection()
-        .find(_ingested_documents(collection_id), projection)
+        .find(ingested_documents(collection_id), projection)
         .sort([("timestamp", 1), ("_id", 1)])
         .to_list(length=None)
     )
@@ -270,20 +322,22 @@ async def delete_conversation_document(
     try:
         row_filter = {
             "_id": ObjectId(document_id),
-            **_ingested_documents(collection.id),
+            **ingested_documents(collection.id),
         }
     except InvalidId:
         return False
     documents = Document.get_primary_collection()
-    if await documents.find_one(row_filter, projection={"_id": 1}) is None:
+    row = await documents.find_one(row_filter, projection={"_id": 1, "chunk_count": 1})
+    if row is None:
         return False
     try:
-        await _delete_points(
-            "delete_private_docs",
-            user_id=user_id,
-            collection_id=collection.id,
-            metadata={"metadata.document_id": document_id},
-        )
+        if _has_points([row]):
+            await _delete_points(
+                "delete_private_docs",
+                user_id=user_id,
+                collection_id=collection.id,
+                metadata={"metadata.document_id": document_id},
+            )
     except Exception:
         logger.error(
             "Failed to delete Qdrant points for conversation document %s",
@@ -337,9 +391,15 @@ async def delete_conversation_documents(user_id: str, conversation_id: str) -> N
     ):
         return
     try:
-        await _delete_points(
-            "delete_points_for_collection", user_id=user_id, collection_id=collection_id
+        rows = (
+            await Document.get_primary_collection()
+            .find(row_filter, {"chunk_count": 1})
+            .to_list(length=None)
         )
+        if _has_points(rows):
+            await _delete_points(
+                "delete_points_for_collection", user_id=user_id, collection_id=collection_id
+            )
     except Exception:
         logger.error(
             "Failed to delete Qdrant points for conversation collection %s",

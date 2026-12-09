@@ -31,7 +31,10 @@ from src.schemas.co2 import CO2EquivalenceComparison, CO2EquivalenceResult
 from src.schemas.generation_request import GenerationRequest
 from src.schemas.message import CreateMessageResponse, MessageUpdate
 from src.services.cancel_manager import get_cancel_manager
-from src.services.conversation_documents import collection_for_chat
+from src.services.conversation_documents import (
+    collection_for_chat,
+    documents_in_sandbox,
+)
 from src.services.generate_answer import (
     build_empty_answer_payload,
     build_error_payload,
@@ -252,7 +255,10 @@ async def resolve_document_attachments(
     """
     if not document_ids:
         return []
-    from src.services.conversation_documents import get_conversation_collection
+    from src.services.conversation_documents import (
+        get_conversation_collection,
+        ingested_documents,
+    )
 
     collection = await get_conversation_collection(requesting_user.id, conversation_id)
     if collection is None:
@@ -262,10 +268,9 @@ async def resolve_document_attachments(
 
     rows = await DocumentModel.get_primary_collection().find(
         {
+            **ingested_documents(collection.id),
             "_id": {"$in": ids},
             "user_id": requesting_user.id,
-            "collection_id": collection.id,
-            "chunk_count": {"$gt": 0},
         }
     ).to_list(length=len(ids))
     by_id = {str(row["_id"]): row for row in rows}
@@ -417,7 +422,9 @@ async def apply_private_collections_to_request(
 
     attached = await collection_for_chat(user_id, conversation_id)
     request.attached_collection_id = attached.id if attached is not None else None
-    if attached is not None:
+    # Read in the sandbox, the documents have no points: the turn copies them in
+    # (runner._attached_document_files) and the retrieve tool does not search them.
+    if attached is not None and not documents_in_sandbox():
         if attached.id not in {c.id for c in user_collections}:
             user_collections.append(attached)
         # The agentic runner hands private_collections, not collection_ids, to

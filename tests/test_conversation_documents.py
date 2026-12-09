@@ -349,6 +349,15 @@ async def test_chat_searches_attached_documents_only_in_their_conversation(
         await apply_private_collections_to_request(flag_off, user.id, conversation.id)
         assert collection_id not in flag_off.collection_ids
         assert collection_id not in flag_off.private_collections
+
+        # Read in the sandbox: retrieve does not search them, the turn still knows the collection.
+        monkeypatch.setattr("src.config.FEATURE_CONVERSATION_DOCUMENTS", True)
+        monkeypatch.setattr("src.config.CONVERSATION_DOCUMENTS_MODE", "sandbox")
+        in_sandbox = GenerationRequest(query="what does the file say?")
+        await apply_private_collections_to_request(in_sandbox, user.id, conversation.id)
+        assert collection_id not in in_sandbox.collection_ids
+        assert collection_id not in in_sandbox.private_collections
+        assert in_sandbox.attached_collection_id == collection_id
     finally:
         await cleanup_models([other_conversation])
         await _cleanup(user, conversation)
@@ -1739,6 +1748,18 @@ async def test_documents_sent_with_a_message_are_stored_as_its_attachments(store
         assert await resolve_message_attachments(
             SimpleNamespace(artifact_ids=None, document_ids=None), conversation.id, user
         ) is None
+
+        # Read in the sandbox, a ready document has no chunks: stored all the same.
+        notes = (
+            await rows.insert_one(
+                {"user_id": user.id, "collection_id": collection.id, "name": "notes.md",
+                 "file_type": "md", "status": "ready", "pages": 1}
+            )
+        ).inserted_id
+        [stored] = await resolve_message_attachments(
+            SimpleNamespace(artifact_ids=None, document_ids=[str(notes)]), conversation.id, user
+        )
+        assert (stored["filename"], stored["content_type"]) == ("notes.md", "text/markdown")
     finally:
         await _cleanup(user, conversation)
         await cleanup_models([other])

@@ -234,6 +234,7 @@ APP_ENVIRONMENT=dev
 | `OPENAI_PROXY_API_KEY` | No | API key for that upstream (falls back to `MAIN_MODEL_API_KEY`, which is the same RunPod endpoint). |
 | `REDIS_URL` | No | Redis connection string for pub/sub, cancellations, and the [conversation sandbox](sandbox.md). Unset uses in-process cancellation, and the sandbox map stays in this process (default `redis://127.0.0.1:6379/0`). |
 | `SANDBOX_PROVIDER` | No | `agentcore`, `opensandbox`, or `none`. Unset starts nothing. See [Sandbox](sandbox.md). |
+| `CONVERSATION_DOCUMENTS_MODE` | No | Where the model reads documents attached to a conversation. `sandbox`: the parser's Markdown (a TXT or MD upload as it is) is copied into the sandbox, nothing is chunked or embedded, and a conversation with documents runs on the deep graph. `qdrant`: chunked into Qdrant and searched by the retrieve tool. `auto` (default): `sandbox` when `AGENT_GRAPH_TYPE` is `deep` and `SANDBOX_PROVIDER` is set, otherwise `qdrant`. My Collections always uses Qdrant. |
 | `SANDBOX_IDLE_TTL_S` | No | Seconds a conversation sandbox stays up after its last turn (default `600`). |
 | `SANDBOX_MAX_LIFETIME_S` | No | AgentCore hard session cap in seconds (default `3600`, maximum `28800`). |
 | `SANDBOX_REAPER_INTERVAL_S` | No | How often a worker looks for idle sandboxes (default `30`). |

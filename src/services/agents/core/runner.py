@@ -94,6 +94,8 @@ from src.services.checkpoint_retention import build_mongo_checkpointer
 from src.services.conversation_documents import (
     attached_document_files,
     attached_document_names,
+    documents_in_sandbox,
+    sandbox_provider_set,
 )
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
@@ -1674,17 +1676,31 @@ def _record_in_graph_fallback(
 
 
 def _resolve_agent_graph_type(request: GenerationRequest) -> str:
-    """Return request-selected graph type, else AGENT_GRAPH_TYPE from env."""
+    """Return request-selected graph type, else AGENT_GRAPH_TYPE from env.
+
+    A conversation with documents read in the sandbox runs on the deep graph
+    whatever was selected: no other graph has a sandbox, so on another one the
+    model could not open them.
+    """
     from src.config import AGENT_GRAPH_TYPE
 
     raw = getattr(request, "agent", None)
     if raw is None:
-        return AGENT_GRAPH_TYPE
-
-    s = str(raw).strip().lstrip("\ufeff").strip()
-    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
-        s = s[1:-1].strip()
-    return s or AGENT_GRAPH_TYPE
+        graph = AGENT_GRAPH_TYPE
+    else:
+        s = str(raw).strip().lstrip("\ufeff").strip()
+        if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+            s = s[1:-1].strip()
+        graph = s or AGENT_GRAPH_TYPE
+    if (
+        graph != "deep"
+        and getattr(request, "attached_collection_id", None)
+        and documents_in_sandbox()
+        and sandbox_provider_set()
+    ):
+        logger.info("agent_graph.deep_for_documents requested=%s", graph)
+        return "deep"
+    return graph
 
 
 # ─── Artifact markdown instruction ────────────────────────────────────────────
@@ -2767,7 +2783,8 @@ async def _with_attached_documents(agent: Any, tools: Any, request: Any) -> Any:
     ``private_collections``.
     """
     collection_id = getattr(request, "attached_collection_id", None)
-    if not collection_id or not _rag_tool_names(tools):
+    # Read in the sandbox, the documents are named by the "Attached files" block.
+    if not collection_id or not _rag_tool_names(tools) or documents_in_sandbox():
         return agent
     try:
         async with asyncio.timeout(_ATTACHED_DOCUMENTS_LOOKUP_S):
