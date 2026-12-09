@@ -35,6 +35,7 @@ class Document(MongoModel):
     )
     parser: Optional[str] = Field(None, description="Parser that produced the chunks")
     pages: Optional[int] = Field(None, description="Page count reported by the parser")
+    parse_seconds: Optional[float] = Field(None, description="How long the parser read the file")
 
     vector_ids: Optional[list[str]] = Field(
         None, description="Qdrant point IDs for this document's chunks"

@@ -349,6 +349,15 @@ async def test_chat_searches_attached_documents_only_in_their_conversation(
         await apply_private_collections_to_request(flag_off, user.id, conversation.id)
         assert collection_id not in flag_off.collection_ids
         assert collection_id not in flag_off.private_collections
+
+        # Read in the sandbox: retrieve does not search them, the turn still knows the collection.
+        monkeypatch.setattr("src.config.FEATURE_CONVERSATION_DOCUMENTS", True)
+        monkeypatch.setattr("src.config.CONVERSATION_DOCUMENTS_MODE", "sandbox")
+        in_sandbox = GenerationRequest(query="what does the file say?")
+        await apply_private_collections_to_request(in_sandbox, user.id, conversation.id)
+        assert collection_id not in in_sandbox.collection_ids
+        assert collection_id not in in_sandbox.private_collections
+        assert in_sandbox.attached_collection_id == collection_id
     finally:
         await cleanup_models([other_conversation])
         await _cleanup(user, conversation)
@@ -1678,3 +1687,79 @@ async def test_the_file_route_streams_a_non_ascii_name(async_client, store, monk
         assert resp.headers["cache-control"] == "private, no-cache"
     finally:
         await _cleanup(user, conversation)
+
+
+async def test_documents_sent_with_a_message_are_stored_as_its_attachments(store):
+    """The frontend sends the ready documents of a turn as document_ids. They are stored on the
+    message, so its file chips and document steps survive a reload; only the user's ready
+    documents of this conversation are kept, anything else is dropped, not refused."""
+    from types import SimpleNamespace
+
+    from src.routers.message import resolve_message_attachments
+    from src.services.conversation_documents import get_or_create_conversation_collection
+
+    user, _token = await create_test_user_and_token()
+    other, _ = await create_test_user_and_token()
+    conversation = await _conversation(user)
+    try:
+        collection = await get_or_create_conversation_collection(user.id, conversation.id)
+        rows = Document.get_collection()
+        ready = (
+            await rows.insert_one(
+                {
+                    "user_id": user.id,
+                    "collection_id": collection.id,
+                    "name": "論文.pdf",
+                    "file_type": "pdf",
+                    "file_size": 1234,
+                    "chunk_count": 5,
+                    "pages": 7,
+                    "parser": "unstructured",
+                    "parse_seconds": 48.9,
+                }
+            )
+        ).inserted_id
+        queued = (
+            await rows.insert_one({"user_id": user.id, "collection_id": collection.id, "name": "later.pdf", "chunk_count": None})
+        ).inserted_id
+        theirs = (
+            await rows.insert_one({"user_id": other.id, "collection_id": collection.id, "name": "x.pdf", "chunk_count": 1})
+        ).inserted_id
+        request = SimpleNamespace(
+            artifact_ids=None,
+            document_ids=[str(ready), str(queued), str(theirs), "not-an-id", str(ready)],
+        )
+
+        attachments = await resolve_message_attachments(request, conversation.id, user)
+
+        assert attachments == [
+            {
+                "kind": "document",
+                "document_id": str(ready),
+                "url": f"/conversations/{conversation.id}/documents/{ready}/file",
+                "filename": "論文.pdf",
+                "content_type": "application/pdf",
+                "size_bytes": 1234,
+                "pages": 7,
+                "parser": "unstructured",
+                "parse_seconds": 48.9,
+            }
+        ]
+        assert await resolve_message_attachments(
+            SimpleNamespace(artifact_ids=None, document_ids=None), conversation.id, user
+        ) is None
+
+        # Read in the sandbox, a ready document has no chunks: stored all the same.
+        notes = (
+            await rows.insert_one(
+                {"user_id": user.id, "collection_id": collection.id, "name": "notes.md",
+                 "file_type": "md", "status": "ready", "pages": 1}
+            )
+        ).inserted_id
+        [stored] = await resolve_message_attachments(
+            SimpleNamespace(artifact_ids=None, document_ids=[str(notes)]), conversation.id, user
+        )
+        assert (stored["filename"], stored["content_type"]) == ("notes.md", "text/markdown")
+    finally:
+        await _cleanup(user, conversation)
+        await cleanup_models([other])

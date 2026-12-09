@@ -12,6 +12,7 @@ python-dotenv==1.2.3
 # file is copied in by the Dockerfile; nothing downloads it at runtime.
 tokenizers==0.23.3
 langchain==1.4.9
+langchain-core==1.8.5
 langchain-community==0.4.2
 langchain-openai==1.6.7
 langchain-mcp-adapters==0.3.2

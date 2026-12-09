@@ -38,6 +38,10 @@ class DocumentIngestJob(MongoModel):
     chunk_size: int
     chunk_overlap: int
     max_chunks: Optional[int] = None
+    # False: a conversation's documents read in the sandbox. The parser's result marks a file
+    # ready without chunks or points, and a TXT or MD file is not sent to the parser. Fixed
+    # when the job is written, so a mode change does not split one upload.
+    embed: bool = True
 
     status: str = JOB_QUEUED
     attempts: int = 0

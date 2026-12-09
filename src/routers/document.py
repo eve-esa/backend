@@ -39,9 +39,10 @@ from src.services.private_document_limit import (
     release_private_document_slots,
 )
 from src.services.request_rate_limiter import enforce_request_rate
-from src.database.models.document_ingest_job import DocumentIngestJob
+from src.database.models.document_ingest_job import JOB_DONE, DocumentIngestJob
 from src.services.document_ingest import (
     DOCUMENT_QUEUED,
+    DOCUMENT_READY,
     delete_document_files,
     document_outcomes,
     enqueue_upload,
@@ -364,7 +365,12 @@ def _queued_response(
         "status": job.status,
         "collection_id": collection_id,
         "documents": [
-            {"document_id": doc.id, "name": doc.name, "status": DOCUMENT_QUEUED}
+            {
+                "document_id": doc.id,
+                "name": doc.name,
+                # A text-only upload read in the sandbox is written done: ready already.
+                "status": DOCUMENT_READY if job.status == JOB_DONE else DOCUMENT_QUEUED,
+            }
             for doc in documents
         ],
     }

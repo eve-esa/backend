@@ -71,6 +71,15 @@ class GenerationRequest(BaseModel):
             "The legacy field name 'image_ids' is still accepted."
         ),
     )
+    document_ids: Optional[List[str]] = Field(
+        default=None,
+        max_length=10,
+        description=(
+            "Documents of this conversation sent with the message (POST "
+            "/conversations/{id}/documents, ready). Stored on the message as "
+            "attachments, so its file chips and document steps survive a reload."
+        ),
+    )
     custom_model_id: Optional[str] = Field(
         default=None,
         description=(

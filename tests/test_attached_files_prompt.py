@@ -307,3 +307,45 @@ async def test_a_slow_copy_stops_and_names_only_what_landed(monkeypatch):
         assert paths == [f"/artifacts/{a}/a.md"]
     finally:
         await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_copy_cancels_at_once_and_copies_nothing_more(monkeypatch):
+    """Stop cancels the turn's task. The copy must not swallow that (its own timeout is
+    anyio's, its error handling catches Exception only) and must not start another file."""
+    import asyncio
+    import time
+
+    from fastapi.concurrency import run_in_threadpool
+
+    from src.database.models.document import Document
+
+    collection_id = str(ObjectId())
+    a, b = await _two_parsed_documents(collection_id)
+    prefix = f"users/u1/conversations/{collection_id}/uploads/"
+    store = _Store({f"{prefix}{a}/document.md": b"# A", f"{prefix}{b}/document.md": b"# B"})
+    real_get = store.get_object
+
+    async def slow_like_s3(key):
+        await run_in_threadpool(time.sleep, 1.0)  # boto3 reads in a worker thread
+        return await real_get(key)
+
+    store.get_object = slow_like_s3
+    try:
+        monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+        sandbox = _Sandbox()
+        request = SimpleNamespace(artifact_ids=[], attached_collection_id=collection_id)
+        task = asyncio.create_task(
+            _attached_files(request, "u1", collection_id, SimpleNamespace(backend=sandbox, fresh=True))
+        )
+        await asyncio.sleep(0.2)  # the first download is in flight
+
+        stopped_at = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert time.monotonic() - stopped_at < 0.5  # not after the download, not after 30 s
+        await asyncio.sleep(1.5)
+        assert sandbox.files == []  # the file in flight was not uploaded, the next not started
+    finally:
+        await Document.get_collection().delete_many({"collection_id": collection_id})

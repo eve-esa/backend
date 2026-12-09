@@ -374,6 +374,14 @@ FEATURE_LANGFUSE_SCORES = getenv_or("FEATURE_LANGFUSE_SCORES").lower() == "true"
 FEATURE_CONVERSATION_DOCUMENTS = (
     getenv_or("FEATURE_CONVERSATION_DOCUMENTS").lower() == "true"
 )
+# Where the model reads a conversation's documents (see
+# conversation_documents.documents_in_sandbox). "sandbox": the parser's
+# document.md (or a TXT/MD original as it is) is copied into the sandbox and
+# nothing is chunked or embedded. "qdrant": the documents are chunked into the
+# conversation's Qdrant collection and the retrieve tool searches them.
+# "auto" (default): sandbox where the deep graph runs with a sandbox
+# (AGENT_GRAPH_TYPE=deep and SANDBOX_PROVIDER set), qdrant elsewhere.
+CONVERSATION_DOCUMENTS_MODE = (getenv_or("CONVERSATION_DOCUMENTS_MODE") or "auto").strip().lower()
 # On: POST /conversations/{id}/agui streams an agentic turn as AG-UI 1.0 events
 # (src/routers/agui.py). Off: the route answers 404 and the legacy
 # stream-generate-agentic route is the only agentic stream. Default off, like

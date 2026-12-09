@@ -4,10 +4,14 @@ A request stores each original in object storage, writes one job and answers 202
 document is ``queued``. A worker claims the job from Mongo with a lease and sends one message
 per document to eve-esa/document-parser through SQS (parse-jobs), and the job waits in
 ``parsing``. The parser has every page read by the OCR model (Blablador alias-ocr) and writes
-document.json, document.md and pages.json next to the original. A result consumer
+document.json and document.md next to the original. A result consumer
 (parse-results) chunks each document.json by section, tables whole, every chunk with its page
 numbers, embeds it, and marks the document ``ready``; a failed result marks it failed. The job
-closes once every file is ready or failed. A job with no final result after
+closes once every file is ready or failed.
+
+A conversation's documents read in the sandbox (``documents_in_sandbox``, fixed on the job as
+``embed`` False) skip the chunks and points: the parser's result marks the file ready as it is,
+and a TXT or MD file is ready without going to the parser, its original being the text. A job with no final result after
 PARSE_TIMEOUT_SECONDS fails as document_parser_unavailable.
 
 Originals live under the task's layout:
@@ -58,7 +62,10 @@ from src.database.models.document_ingest_job import (
     IngestJobFile,
 )
 from src.services import document_parser_queue as parser_queue
-from src.services.conversation_documents import delete_conversation_collection_if_empty
+from src.services.conversation_documents import (
+    delete_conversation_collection_if_empty,
+    documents_in_sandbox,
+)
 from src.services.docling_chunks import chunks_from_docling, page_count
 from src.services.private_document_limit import release_private_document_slots
 from src.services.storage import storage_service
@@ -157,8 +164,8 @@ async def _delete_prefix(user_id: str, prefix: str, document_id: str, charged: i
     await release_storage(user_id, int(charged or 0))
 
 
-# One page of a listing: a parsed PDF writes one images/ object per picture, so its folder can
-# hold hundreds of objects. The parser caps documents at a few hundred pages.
+# One page of a listing: a document folder holds the original and the parser's files (parsers
+# before 2026-12 also wrote one images/ object per picture, up to hundreds).
 _FOLDER_LIST_MAX = 1000
 
 
@@ -256,6 +263,7 @@ async def enqueue_upload(
     job_files: List[IngestJobFile] = []
     collection = await Collection.find_by_id_on_primary(collection_id)
     conversation_id = collection.conversation_id if collection is not None else None
+    embed = not (conversation_id and documents_in_sandbox())
     # Sizes first, bodies one at a time: files go up to MAX_CONVERSATION_DOCUMENT_BYTES (100 MB)
     # and an upload holds up to ten, so reading them all before the reservation would hold the
     # whole upload in memory at once.
@@ -290,7 +298,13 @@ async def enqueue_upload(
             await Document.get_collection().update_one(
                 {"_id": ObjectId(document.id)}, {"$set": {"storage_key": key, "storage_bytes": sizes[index]}}
             )
-        return await DocumentIngestJob.create(
+        # Read in the sandbox, an upload of TXT and MD files only has nothing to wait for: its
+        # documents are ready now and the job is written done, so the first poll ends the wait.
+        done_now = not embed and all(_is_text(file) for file in job_files)
+        if done_now:
+            for file in job_files:
+                await _set_ready(file.document_id, pages=1)
+        job = await DocumentIngestJob.create(
             user_id=user_id,
             collection_id=collection_id,
             files=job_files,
@@ -298,8 +312,21 @@ async def enqueue_upload(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             max_chunks=max_chunks,
+            embed=embed,
             available_at=_now(),
+            **(
+                {
+                    "status": JOB_DONE,
+                    "finished_at": _now(),
+                    "parse_state": {file.document_id: PARSE_DONE for file in job_files},
+                }
+                if done_now
+                else {}
+            ),
         )
+        if done_now:
+            logger.info("document_ingest.text_ready job_id=%s files=%s", job.id, len(job_files))
+        return job
     except Exception:
         for stored in job_files:
             await _delete_object(stored.storage_key)
@@ -344,6 +371,8 @@ async def _delete_object(key: str) -> None:
 
 
 async def _delete_points(job: DocumentIngestJob, document_ids: List[str]) -> None:
+    if not job.embed:
+        return  # read in the sandbox: no points were written
     store = VectorStoreManager(qdrant_timeout_s=QDRANT_TIMEOUT_S)
     for document_id in document_ids:
         await anyio.to_thread.run_sync(
@@ -419,34 +448,63 @@ async def _parse_timed_out(job: DocumentIngestJob, existing: List[str]) -> None:
     await _settle(job, existing)
 
 
-async def _ingest_via_queue(job: DocumentIngestJob, document_ids: List[str]) -> None:
-    """Hand the files to document-parser. The job then waits in parsing for the results."""
-    files = [file for file in job.files if file.document_id in document_ids]
-    # Sent before the job is marked: a failed send is retried like any other attempt.
-    await parser_queue.send_jobs(
-        [
-            parser_queue.job_body(
-                document_id=file.document_id,
-                key=file.storage_key,
-                filename=file.filename,
-                user_id=job.user_id,
-                collection_id=job.collection_id,
-            )
-            for file in files
-        ]
+# Uploads whose original is already text: read in the sandbox, they skip the parser.
+_TEXT_SUFFIXES = {".txt", ".md"}
+
+
+def _is_text(file: IngestJobFile) -> bool:
+    return os.path.splitext(file.storage_key)[1].lower() in _TEXT_SUFFIXES
+
+
+async def _set_ready(document_id: str, **fields) -> None:
+    await Document.get_collection().update_one(
+        {"_id": ObjectId(document_id)}, {"$set": {"status": DOCUMENT_READY, **fields}}
     )
+
+
+async def _ingest_via_queue(job: DocumentIngestJob, document_ids: List[str]) -> None:
+    """Hand the files to document-parser. The job then waits in parsing for the results.
+
+    Read in the sandbox, a TXT or MD file is ready at once: the model reads its original. An
+    upload of text files only never gets here (enqueue_upload writes its job done).
+    """
+    files = [file for file in job.files if file.document_id in document_ids]
+    text = [] if job.embed else [file for file in files if _is_text(file)]
+    sent = [file for file in files if file not in text]
+    # Sent before the job is marked: a failed send is retried like any other attempt.
+    if sent:
+        await parser_queue.send_jobs(
+            [
+                parser_queue.job_body(
+                    document_id=file.document_id,
+                    key=file.storage_key,
+                    filename=file.filename,
+                    user_id=job.user_id,
+                    collection_id=job.collection_id,
+                )
+                for file in sent
+            ]
+        )
+    for file in text:
+        await _set_ready(file.document_id, pages=1)
+    state = {file.document_id: PARSE_QUEUED for file in sent}
+    state.update({file.document_id: PARSE_DONE for file in text})
     await DocumentIngestJob.get_collection().update_one(
         {"_id": ObjectId(job.id)},
         {
             "$set": {
                 "status": JOB_PARSING,
                 "lease_expires_at": _now() + timedelta(seconds=config.PARSE_TIMEOUT_SECONDS),
-                "parse_state": {file.document_id: PARSE_QUEUED for file in files},
+                "parse_state": state,
                 "parse_errors": {},
             }
         },
     )
-    logger.info("document_ingest.sent_to_parser job_id=%s files=%s", job.id, len(files))
+    logger.info(
+        "document_ingest.sent_to_parser job_id=%s files=%s text=%s", job.id, len(sent), len(text)
+    )
+    if text:
+        await _close_parsed_job(job.id)  # closes it when nothing went to the parser
 
 
 async def _ingest(job: DocumentIngestJob, document_ids: List[str]) -> None:
@@ -602,7 +660,16 @@ async def _embed_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dic
     pages = result.get("pages") or page_count(parsed)
     await Document.get_collection().update_one(
         {"_id": ObjectId(document_id)},
-        {"$set": {"status": DOCUMENT_READY, "chunk_count": len(documents), "pages": pages, "parser": engine}},
+        {
+            "$set": {
+                "status": DOCUMENT_READY,
+                "chunk_count": len(documents),
+                "pages": pages,
+                "parser": engine,
+                # How long the parser read it: shown as the document's step after a reload.
+                "parse_seconds": result.get("seconds"),
+            }
+        },
     )
     if await _mark(job, document_id, PARSE_DONE, **{f"chunk_counts.{document_id}": len(documents)}):
         await _count_parser_outputs(job.user_id, file)
@@ -613,8 +680,32 @@ async def _embed_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dic
     )
 
 
+async def _take_parsed(job: DocumentIngestJob, file: IngestJobFile, result: dict) -> None:
+    """Read in the sandbox: the file is ready once the parser wrote its Markdown. No chunks,
+    no points; the turn copies document.md into the sandbox."""
+    document_id = file.document_id
+    if not await _document_exists(document_id):
+        await _mark(job, document_id, PARSE_FAILED)  # deleted while parsing
+        return
+    if not _parsed_key_allowed(file, (result.get("outputs") or {}).get("markdown")):
+        logger.warning("document_ingest.parsed_key_rejected document_id=%s", document_id)
+        await _mark(job, document_id, PARSE_FAILED, **{f"parse_errors.{document_id}": ERROR_INTERNAL})
+        return
+    engine = result.get("engine") or "document-parser"
+    await _set_ready(
+        document_id, pages=result.get("pages"), parser=engine, parse_seconds=result.get("seconds")
+    )
+    if await _mark(job, document_id, PARSE_DONE):
+        await _count_parser_outputs(job.user_id, file)
+    logger.info(
+        "document_ingest.parsed document_id=%s pages=%s seconds=%s engine=%s flagged=%s sandbox=true",
+        document_id, result.get("pages"), result.get("seconds"), engine,
+        len(result.get("flagged_pages") or []),
+    )
+
+
 async def _count_parser_outputs(user_id: str, file: IngestJobFile) -> None:
-    """Add the parser's files (document.json, .md, pages.json, images/) to the storage quota.
+    """Add the parser's files (document.json, document.md; pages.json and images/ from earlier parsers) to the storage quota.
 
     The parser writes them, not the backend, so nothing reserved them. Counted once, when the
     result is taken (the ready mark succeeds once per file), and without a cap: they exist
@@ -657,10 +748,33 @@ async def _close_parsed_job(job_id: str) -> None:
     await _settle(job, existing)
 
 
+async def _document_exists(document_id: str) -> bool:
+    row = await Document.get_primary_collection().find_one({"_id": ObjectId(document_id)}, {"_id": 1})
+    return row is not None
+
+
+async def _close_deleted(job: DocumentIngestJob) -> None:
+    """Every file of the job was deleted while it ran: done, not failed.
+
+    The deletes gave back each document's charge and took its folder; a parser that wrote
+    after a delete leaves files there, so the folders go again, charging nothing.
+    """
+    for file in job.files:
+        await _delete_prefix(job.user_id, _folder(file), file.document_id)
+    await _finish(job, JOB_DONE)
+    logger.info("document_ingest.job_deleted job_id=%s files=%s", job.id, len(job.files))
+    collection = await Collection.find_by_id_on_primary(job.collection_id)
+    if collection is not None and collection.conversation_id:
+        await delete_conversation_collection_if_empty(collection)
+
+
 async def _settle(job: DocumentIngestJob, existing: List[str]) -> None:
     """Close a job whose files are all final: done with the ready ones, the others dropped;
     failed with the most specific reason when none is ready."""
     states = job.parse_state
+    if not existing:
+        await _close_deleted(job)
+        return
     done = [d for d in existing if states.get(d) == PARSE_DONE]
     if not done:
         errors = set(job.parse_errors.values())
@@ -692,7 +806,17 @@ async def handle_parse_result(result: dict) -> None:
         return
     if job.parse_state.get(document_id) in (PARSE_DONE, PARSE_FAILED, PARSE_EMBEDDING):
         return
-    if status == "failed":
+    if status == "failed" and not await _document_exists(document_id):
+        # Deleted while the parser worked on it: its original went with it, so the parser
+        # answers file_missing. Not a failure of anything: no error code, no warning.
+        logger.info(
+            "document_ingest.result_for_deleted_document document_id=%s code=%s",
+            document_id,
+            result.get("error_code"),
+        )
+        if not await _claim(job, document_id, PARSE_FAILED):
+            return
+    elif status == "failed":
         code = _PARSER_ERRORS.get(result.get("error_code") or "", ERROR_INTERNAL)
         logger.warning(
             "document_ingest.parser_failed document_id=%s code=%s", document_id, result.get("error_code")
@@ -706,7 +830,10 @@ async def handle_parse_result(result: dict) -> None:
         if not await _claim(job, document_id, PARSE_EMBEDDING):
             return
         try:
-            await _embed_parsed(job, file, result)
+            if job.embed:
+                await _embed_parsed(job, file, result)
+            else:
+                await _take_parsed(job, file, result)
         except BaseException:
             # Give the file back so the redelivered result can try again. A process killed
             # mid-embedding leaves it claimed: the job's parse timeout fails it.

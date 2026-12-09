@@ -31,7 +31,10 @@ from src.schemas.co2 import CO2EquivalenceComparison, CO2EquivalenceResult
 from src.schemas.generation_request import GenerationRequest
 from src.schemas.message import CreateMessageResponse, MessageUpdate
 from src.services.cancel_manager import get_cancel_manager
-from src.services.conversation_documents import collection_for_chat
+from src.services.conversation_documents import (
+    collection_for_chat,
+    documents_in_sandbox,
+)
 from src.services.generate_answer import (
     build_empty_answer_payload,
     build_error_payload,
@@ -240,6 +243,78 @@ async def resolve_artifact_attachments(
     return attachments
 
 
+async def resolve_document_attachments(
+    document_ids: Optional[list], conversation_id: str, requesting_user: User
+) -> list:
+    """Attachment records for the conversation documents sent with a message.
+
+    Only the user's ready documents of this conversation are kept; any other id
+    is dropped, not refused: the documents were checked when they were uploaded
+    and a stale id must not fail the turn. The record carries what the client
+    shows after a reload: the file chip and the document's steps.
+    """
+    if not document_ids:
+        return []
+    from src.services.conversation_documents import (
+        get_conversation_collection,
+        ingested_documents,
+    )
+
+    collection = await get_conversation_collection(requesting_user.id, conversation_id)
+    if collection is None:
+        return []
+    ids = [ObjectId(d) for d in dict.fromkeys(document_ids) if ObjectId.is_valid(d)]
+    from src.database.models.document import Document as DocumentModel
+
+    rows = await DocumentModel.get_primary_collection().find(
+        {
+            **ingested_documents(collection.id),
+            "_id": {"$in": ids},
+            "user_id": requesting_user.id,
+        }
+    ).to_list(length=len(ids))
+    by_id = {str(row["_id"]): row for row in rows}
+    attachments = []
+    for document_id in dict.fromkeys(document_ids):
+        row = by_id.get(document_id)
+        if row is None:
+            continue
+        attachments.append(
+            {
+                "kind": "document",
+                "document_id": document_id,
+                "url": f"/conversations/{conversation_id}/documents/{document_id}/file",
+                "filename": row.get("name") or row.get("filename") or "document",
+                "content_type": _DOCUMENT_CONTENT_TYPES.get(
+                    str(row.get("file_type") or "").lower(), "application/octet-stream"
+                ),
+                "size_bytes": row.get("file_size"),
+                "pages": row.get("pages"),
+                "parser": row.get("parser"),
+                "parse_seconds": row.get("parse_seconds"),
+            }
+        )
+    return attachments
+
+
+_DOCUMENT_CONTENT_TYPES = {"pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown"}
+
+
+async def resolve_message_attachments(
+    request: Any, conversation_id: str, requesting_user: User
+) -> Optional[list]:
+    """The attachments a message is stored with: its artifacts, then its documents."""
+    attachments = await resolve_artifact_attachments(
+        getattr(request, "artifact_ids", None), conversation_id, requesting_user
+    )
+    documents = await resolve_document_attachments(
+        getattr(request, "document_ids", None), conversation_id, requesting_user
+    )
+    if not documents:
+        return attachments
+    return [*(attachments or []), *documents]
+
+
 async def get_lower_bound(usage_kg: float) -> Optional[CO2EquivalenceComparison]:
     """Find the largest co2eq_kg <= usage_kg."""
     try:
@@ -347,7 +422,9 @@ async def apply_private_collections_to_request(
 
     attached = await collection_for_chat(user_id, conversation_id)
     request.attached_collection_id = attached.id if attached is not None else None
-    if attached is not None:
+    # Read in the sandbox, the documents have no points: the turn copies them in
+    # (runner._attached_document_files) and the retrieve tool does not search them.
+    if attached is not None and not documents_in_sandbox():
         if attached.id not in {c.id for c in user_collections}:
             user_collections.append(attached)
         # The agentic runner hands private_collections, not collection_ids, to
@@ -665,8 +742,8 @@ async def create_message(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -1169,8 +1246,8 @@ async def create_message_stream(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2231,8 +2308,8 @@ async def create_agentic_message(
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2415,8 +2492,8 @@ async def create_agentic_message_stream(
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic stream collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
