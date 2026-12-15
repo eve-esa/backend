@@ -157,6 +157,8 @@ async def test_the_conversation_documents_are_copied_in_every_turn(monkeypatch):
             _Store(
                 {
                     f"{prefix}{parsed}/document.md": b"# NASA scan",
+                    f"{prefix}{parsed}/pages.jsonl": b'{"page":1}',
+                    f"{prefix}{parsed}/geometry.jsonl.gz": b"compressed",
                     f"{prefix}{note}/original.md": b"my notes",
                 }
             ),
@@ -168,10 +170,17 @@ async def test_the_conversation_documents_are_copied_in_every_turn(monkeypatch):
 
             paths = await _attached_files(request, "u1", collection_id, lease)
 
-            assert paths == [f"/artifacts/{parsed}/nasa-scan.md", f"/artifacts/{note}/notes.md"]
+            assert paths == [
+                f"/artifacts/{parsed}/nasa-scan.md",
+                f"/artifacts/{note}/notes.md",
+                f"/artifacts/{parsed}/pages.jsonl",
+                f"/artifacts/{parsed}/geometry.jsonl.gz",
+            ]
             assert sandbox.files == [
                 (f"/artifacts/{parsed}/nasa-scan.md", b"# NASA scan"),
                 (f"/artifacts/{note}/notes.md", b"my notes"),
+                (f"/artifacts/{parsed}/pages.jsonl", b'{"page":1}'),
+                (f"/artifacts/{parsed}/geometry.jsonl.gz", b"compressed"),
             ]
         assert unparsed and pending  # an unparsed PDF and an unfinished upload: retrieval only
     finally:
@@ -349,3 +358,85 @@ async def test_stop_during_the_copy_cancels_at_once_and_copies_nothing_more(monk
         assert sandbox.files == []  # the file in flight was not uploaded, the next not started
     finally:
         await Document.get_collection().delete_many({"collection_id": collection_id})
+
+
+@pytest.mark.no_db
+@pytest.mark.asyncio
+async def test_direct_answer_fills_missing_exports_and_releases_lease(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.services.agents.core import runner
+
+    prefix = "users/u/conversations/c/uploads/d/"
+    sandbox = _Sandbox(present=("/artifacts/d/paper.md",))
+    lease = SimpleNamespace(backend=sandbox, fresh=False)
+    store = _Store({prefix + "pages.jsonl": b"pages", prefix + "geometry.jsonl.gz": b"gzip"})
+    release = AsyncMock()
+    monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+    monkeypatch.setattr(runner, "documents_in_sandbox", lambda: True)
+    monkeypatch.setattr(runner, "sandbox_provider_set", lambda: True)
+    monkeypatch.setattr(runner, "acquire_sandbox", AsyncMock(return_value=lease))
+    monkeypatch.setattr(runner, "release_sandbox", release)
+    monkeypatch.setattr(
+        runner, "attached_document_files", AsyncMock(return_value=[("d/paper.md", prefix + "document.md")])
+    )
+    request = SimpleNamespace(attached_collection_id="c")
+    await runner._publish_direct_documents(request, "u", "c")
+    await runner._publish_direct_documents(request, "u", "c")
+    assert release.await_count == 2
+    release.assert_awaited_with(lease)
+    assert store.fetched == [prefix + "pages.jsonl", prefix + "geometry.jsonl.gz"]
+    assert sandbox.files == [
+        ("/artifacts/d/pages.jsonl", b"pages"),
+        ("/artifacts/d/geometry.jsonl.gz", b"gzip"),
+    ]
+
+
+@pytest.mark.no_db
+@pytest.mark.asyncio
+async def test_parser_exports_cannot_displace_another_documents_text(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.services.agents.core import runner
+
+    pairs = [("a/a.md", "a/document.md"), ("b/b.md", "b/document.md")]
+    store = _Store({key: b"text" for _, key in pairs} | {"a/pages.jsonl": b"data", "a/geometry.jsonl.gz": b"gz"})
+    monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+    monkeypatch.setattr("src.services.agents.core.tool_results.RESTORE_MAX_BYTES", 8)
+    monkeypatch.setattr(runner, "attached_document_files", AsyncMock(return_value=pairs))
+    lease = SimpleNamespace(backend=_Sandbox(), fresh=True)
+    paths = await runner._attached_document_files(SimpleNamespace(attached_collection_id="c"), "c", lease)
+    assert paths == ["/artifacts/a/a.md", "/artifacts/b/b.md"]
+    assert store.fetched == ["a/document.md", "b/document.md"]
+
+
+@pytest.mark.no_db
+@pytest.mark.asyncio
+async def test_disconnect_during_direct_sandbox_start_still_releases_lease(monkeypatch):
+    import anyio
+
+    from src.services.agents.core import runner
+
+    events = []
+    with anyio.CancelScope() as stream:
+        async def acquire(*args, **kwargs):
+            stream.cancel()
+            await anyio.sleep(0)
+            events.append("registered")
+            return SimpleNamespace(backend=_Sandbox(), fresh=True)
+
+        async def release(lease):
+            await anyio.sleep(0)
+            events.append("released")
+
+        async def attach(*args):
+            await anyio.sleep(0)
+            events.append("copied")
+
+        monkeypatch.setattr(runner, "documents_in_sandbox", lambda: True)
+        monkeypatch.setattr(runner, "sandbox_provider_set", lambda: True)
+        monkeypatch.setattr(runner, "acquire_sandbox", acquire)
+        monkeypatch.setattr(runner, "release_sandbox", release)
+        monkeypatch.setattr(runner, "_attached_document_files", attach)
+        await runner._publish_direct_documents(SimpleNamespace(), "u", "c")
+    assert events == ["registered", "released"]

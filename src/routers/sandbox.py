@@ -11,6 +11,7 @@ route does not confirm that it exists.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from src import config
@@ -27,6 +28,7 @@ from src.services.agents.core.sandbox_inspect import (
     conversation_prefix,
     relative_path,
 )
+from src.services.document_crops import CROP_PATH, render_saved_crop
 
 
 def require_sandbox_api_enabled() -> None:
@@ -100,7 +102,17 @@ async def get_conversation_file(
     except InvalidPath:
         raise HTTPException(status_code=404, detail="File not found")
     key = conversation_prefix(requesting_user.id, conversation_id) + relative
-    return await stream_sandbox_output(key)
+    try:
+        return await stream_sandbox_output(key)
+    except HTTPException as exc:
+        # Older uploads have real files. Only fall back for a missing PDF crop
+        # after the conversation owner and path have been checked above.
+        match = CROP_PATH.fullmatch(relative)
+        if exc.status_code != 404 or not match:
+            raise
+        return await run_in_threadpool(
+            render_saved_crop, key.rsplit("images/", 1)[0], match[1]
+        )
 
 
 @router.get(

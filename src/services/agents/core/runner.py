@@ -37,7 +37,7 @@ from src.config import (
     TRUNCATE_ARGS_MAX_CHARS,
 )
 from src.core.llm_health import is_endpoint_failure
-from src.core.llm_manager import LLMType, endpoint_timeout
+from src.core.llm_manager import LLMType, MainChatOpenAI, endpoint_timeout
 from bson import ObjectId
 
 from src.database.models.artifact import Artifact
@@ -97,10 +97,12 @@ from src.services.conversation_documents import (
     documents_in_sandbox,
     sandbox_provider_set,
 )
+from src.services.document_overview import overview_source, summarize
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
     set_artifact_context,
 )
+from src.services.table_copy import exact_table_copy
 from src.services.storage_quota import (
     STORAGE_QUOTA_CODE,
     notice_frame,
@@ -2399,6 +2401,8 @@ def _build_react_graph(
         except (TypeError, ValueError):
             pass
     policy_cb = on_policy if on_policy is not None else _graph_on_policy(graph_name)
+    if isinstance(llm, MainChatOpenAI) and fallback_llm is not None:
+        llm, policy_cb = llm.for_turn(policy_cb)
     from src.services.agents.core.image_notice import install_image_read_notice
     from src.services.agents.core.tool_args import ensure_tool_args_are_json
 
@@ -2881,7 +2885,7 @@ async def _attached_document_files(
 
     With a sandbox the agent opens attached files with its file tools (the
     "Attached files" block), so a conversation's documents are there too:
-    the parser's Markdown of each one, beside this message's attachments
+    the Markdown, page records and compressed geometry, beside attachments
     under ``/artifacts/``. They are not in the conversation's ``artifacts/``
     folder, so a new sandbox has not restored them.
 
@@ -2912,6 +2916,14 @@ async def _attached_document_files(
         ]
         if not files:
             return []
+        # Expand only the sandbox copy. Table and overview selection rely on
+        # one primary per document. Give all text priority over large exports.
+        parsed = [(path, key) for path, key in files if key.endswith("/document.md")]
+        for name in ("pages.jsonl", "geometry.jsonl.gz"):
+            files.extend(
+                (path.rsplit("/", 1)[0] + "/" + name, key.rsplit("/", 1)[0] + "/" + name)
+                for path, key in parsed
+            )
         with anyio.move_on_after(_ATTACHED_DOCUMENTS_COPY_S) as scope:
             if not getattr(lease, "fresh", False):
                 present = await sandbox_paths_present(lease.backend)
@@ -3371,6 +3383,56 @@ async def _seed_conversation_sources(
     return True
 
 
+def _overview_fallback(metadata):
+    name = LLMType.Fallback.value
+    return get_shared_llm_manager().client_for_candidate(name), {
+        **metadata,
+        "agentic_llm_resolved": name,
+        "endpoint": endpoint_answered_by(metadata["endpoint"], name),
+        "used_fallback_llm": True,
+    }
+
+
+async def _publish_direct_documents(
+    request: GenerationRequest, user_id: str, conversation_id: Optional[str]
+) -> None:
+    """Fast document answers bypass the agent but still need live artifacts."""
+    if not conversation_id or not documents_in_sandbox() or not sandbox_provider_set():
+        return
+    try:
+        # A stream disconnect can arrive while the provider is starting the
+        # session in a thread. Let the pool register it so it can be reaped.
+        with anyio.CancelScope(shield=True):
+            lease = await acquire_sandbox(
+                conversation_id,
+                resolve_skills_root(getattr(request, "skill_configs", None)),
+                on_fresh=_on_fresh_tool_results(user_id, conversation_id),
+                user_id=user_id,
+            )
+        if lease is not None:
+            try:
+                await _attached_document_files(request, conversation_id, lease)
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await release_sandbox(lease)
+    except Exception:
+        logger.warning("Could not publish parser files conversation=%s", conversation_id, exc_info=True)
+
+
+async def _direct_document_answer(request: GenerationRequest, user_id: str):
+    copied = await exact_table_copy(request)
+    if copied:
+        return copied, {"source": "parser_table"}, None, 0.0
+    source = await overview_source(request)
+    if not source:
+        return None
+    start = time.perf_counter()
+    answer, metadata, message = await summarize(
+        source, request, user_id, _resolve_agentic_llm_client, _overview_fallback
+    )
+    return answer, metadata, message, time.perf_counter() - start
+
+
 async def generate_answer_agentic(
     request: GenerationRequest,
     *,
@@ -3399,6 +3461,18 @@ async def generate_answer_agentic(
         raise RuntimeError("LangGraph is not available — cannot run agentic generation")
 
     total_start = time.perf_counter()
+    direct = await _direct_document_answer(request, user_id)
+    if direct:
+        await _publish_direct_documents(request, user_id, conversation_id)
+        answer, metadata, _, generation = direct
+        latencies = _build_agentic_latencies(
+            total_latency=time.perf_counter() - total_start,
+            generation_latency=generation,
+            node_latencies={},
+            setup_latencies={},
+        )
+        return answer, [], False, latencies, metadata, [], []
+
     # message_id tags the human message on the thread. Artifacts stay linked
     # via conversation_id; the router attaches artifact_ids to the Message.
     artifact_ctx, artifact_token = set_artifact_context(
@@ -4042,6 +4116,44 @@ async def generate_answer_agentic_stream_helper(
             if opening is not None:
                 storage_notices.append(STORAGE_QUOTA_CODE)
                 yield f"data: {json.dumps(opening)}\n\n"
+
+        direct = await _direct_document_answer(request, user_id)
+        if direct and cancelled():
+            await persist_message_state(message_id, stopped=True, trace_id=trace_id)
+            yield f"data: {json.dumps({'type': 'stopped'})}\n\n"
+            return
+        if direct:
+            answer, llm_prompts, reply, generation = direct
+            endpoint_metadata = llm_prompts.pop("endpoint", None)
+            first_token_latency = time.perf_counter() - total_start
+            latencies = _turn_latencies(first_token_latency, generation)
+            usage = _usage_row(
+                reply, (endpoint_metadata or {}).get("answered"),
+                (getattr(reply, "response_metadata", None) or {}).get("model_name"),
+            )
+            if usage:
+                usage_rows.append(usage)
+            await persist_message_state(
+                message_id,
+                trace_id=trace_id,
+                output=answer,
+                documents=[],
+                use_rag=False,
+                latencies=latencies,
+                **_attribution(),
+                clear_error=True,
+            )
+            final_emitted = True
+            if output_format == "json":
+                yield f"data: {json.dumps({'type': 'token', 'content': answer})}\n\n"
+            else:
+                for line in answer.split("\n"):
+                    yield f"data: {line}\n"
+                yield "\n"
+            await _publish_direct_documents(request, user_id, conversation_id)
+            for event in _final_events(answer, latencies):
+                yield event
+            return
 
         if src_config.FEATURE_INLINE_CITATIONS:
             citing = await _seed_conversation_sources(
