@@ -2,6 +2,7 @@
 from .collection import router as collection_router
 from .health_check import router as health_check_router
 from .document import router as document_router
+from .document_draft import router as document_draft_router
 from .artifact import router as artifact_router
 from .bug_report import router as bug_report_router
 from .message import router as message_router
@@ -22,6 +23,7 @@ __all__ = [
     "collection_router",
     "health_check_router",
     "document_router",
+    "document_draft_router",
     "artifact_router",
     "bug_report_router",
     "message_router",

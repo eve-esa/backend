@@ -392,7 +392,9 @@ async def get_document_ingest_job(
         The status (queued, running, parsing, done or failed), the error code
         when it failed, the chunk count per ready document, and ``documents``:
         per file its ``document_id``, ``status`` (queued, processing, ready or
-        failed) and ``error_code``. A done job can hold failed files.
+        failed) and ``error_code``, plus ``pages_done`` and ``pages_total``
+        while the parser reads it, and ``pages`` and ``parse_seconds`` once it
+        has. A done job can hold failed files.
 
     Raises:
         HTTPException: 404 if the job is not found or belongs to another user.
@@ -405,8 +407,29 @@ async def get_document_ingest_job(
         "status": job.status,
         "error_code": job.error_code,
         "chunk_counts": job.chunk_counts,
-        "documents": document_outcomes(job),
+        "documents": await _with_parse_stats(document_outcomes(job)),
     }
+
+
+async def _with_parse_stats(outcomes: List[dict]) -> List[dict]:
+    """*outcomes* with the ``pages`` and ``parse_seconds`` of each ready document."""
+    ready = [ObjectId(doc["document_id"]) for doc in outcomes if doc["status"] == "ready"]
+    if not ready:
+        return outcomes
+    rows = await DocumentModel.get_primary_collection().find(
+        {"_id": {"$in": ready}}, {"pages": 1, "parse_seconds": 1}
+    ).to_list(length=len(ready))
+    stats = {str(row["_id"]): row for row in rows}
+    return [
+        {
+            **doc,
+            "pages": stats[doc["document_id"]].get("pages"),
+            "parse_seconds": stats[doc["document_id"]].get("parse_seconds"),
+        }
+        if doc["document_id"] in stats
+        else doc
+        for doc in outcomes
+    ]
 
 
 def _conversation_document_error(status_code: int, code: str, message: str):

@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+from openai import APITimeoutError
 from pydantic import PrivateAttr
 
 from src.config import (
@@ -373,6 +374,52 @@ class ReasoningChatOpenAI(ChatOpenAI):
         return result
 
 
+class MainChatOpenAI(ReasoningChatOpenAI):
+    """Let the agent retry a silent primary once, before using its fallback.
+
+    LangChain wraps the SDK timeout as OpenAITimeoutError. The agent policy
+    matches SDK errors by exact class name but accepts any built-in timeout.
+    """
+
+    _skip_primary: bool = PrivateAttr(default=False)
+
+    def for_turn(self, on_policy: Any) -> tuple["MainChatOpenAI", Any]:
+        """Keep the shared HTTP pool, but isolate an outage to one agent turn."""
+        primary = self.model_copy()
+
+        async def observe(**event: Any) -> None:
+            if event.get("policy") == "fallback" and isinstance(event.get("error"), TimeoutError):
+                primary._skip_primary = True
+            await on_policy(**event)
+
+        return primary, observe
+
+    def _check_primary(self) -> None:
+        if self._skip_primary:
+            # Non-transient for this turn. The agent still invokes and labels
+            # its own fallback through the usual middleware.
+            raise RuntimeError("Main model already timed out during this turn")
+
+    async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_primary()
+        try:
+            return await super()._agenerate(*args, **kwargs)
+        except APITimeoutError as exc:
+            raise TimeoutError("Main model stopped responding") from exc
+
+    async def _astream(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_primary()
+        started = False
+        try:
+            async for chunk in super()._astream(*args, **kwargs):
+                started = started or _has_output(getattr(chunk, "message", None))
+                yield chunk
+        except APITimeoutError as exc:
+            if started:
+                raise
+            raise TimeoutError("Main model did not start responding") from exc
+
+
 class BreakerAwareChatOpenAI(ReasoningChatOpenAI):
     """ChatOpenAI that keeps its endpoint out of a rate limit window.
 
@@ -615,7 +662,7 @@ class LLMManager:
                 raise RuntimeError(
                     "MAIN_MODEL_API_KEY (or RUNPOD_API_KEY) is not set (required for main model)"
                 )
-            self._main_chat_openai = ReasoningChatOpenAI(
+            self._main_chat_openai = MainChatOpenAI(
                 api_key=MAIN_MODEL_API_KEY,
                 base_url=self._main_base_url,
                 model=self._main_model_name,

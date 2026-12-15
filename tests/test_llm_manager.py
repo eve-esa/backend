@@ -172,7 +172,7 @@ def test_each_endpoint_carries_its_own_first_token_budget(
             return self
 
     # The JSC clients are the rate-limit aware subclass.
-    for name in ("ReasoningChatOpenAI", "BreakerAwareChatOpenAI"):
+    for name in ("MainChatOpenAI", "ReasoningChatOpenAI", "BreakerAwareChatOpenAI"):
         monkeypatch.setattr(f"src.core.llm_manager.{name}", _Client)
     monkeypatch.setattr(f"src.core.llm_manager.{api_key_name}", "test-key")
     manager = LLMManager()
