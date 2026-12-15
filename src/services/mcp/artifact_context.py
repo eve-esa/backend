@@ -49,6 +49,8 @@ class ArtifactRequestContext:
     # no sandbox. Not set in ``set_artifact_context``: the sandbox is
     # acquired later.
     sandbox_backend: Any = None
+    # Only conversation document files confirmed present in this turn's sandbox.
+    document_paths: frozenset[str] = frozenset()
     # Storage cap for this turn, loaded once. ``storage_cap_loaded`` tells a
     # missing cap (unlimited) apart from "not loaded yet".
     storage_cap: Optional[int] = None
