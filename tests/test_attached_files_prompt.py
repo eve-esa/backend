@@ -7,6 +7,7 @@ from bson import ObjectId
 
 from src.database.models.artifact import Artifact
 from src.services.agents.core.runner import _attached_files, _build_initial_messages
+from src.services.mcp.artifact_context import artifact_context
 from src.services.mcp.conversation_artifacts import attached_file_paths
 from tests.test_conversation_artifacts import _AgentCoreSandbox, _Sandbox, _Store
 
@@ -35,6 +36,34 @@ def test_human_message_without_attachments_is_the_query():
     request = SimpleNamespace(query="Hello")
 
     assert _build_initial_messages(request, [])[-1].content == "Hello"
+
+
+@pytest.mark.no_db
+async def test_confirmed_document_exports_are_grouped_separately_from_ordinary_files(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.services.agents.core import runner
+
+    doc = "6b21162d2fbd3d499c8f473a"
+    prefix = "test/uploads/"
+    store = _Store({prefix + "document.md": b"Resume", prefix + "pages.jsonl": b"{}"})
+    monkeypatch.setattr("src.services.mcp.conversation_artifacts.storage_service", store)
+    monkeypatch.setattr(
+        runner, "attached_document_files", AsyncMock(return_value=[(doc + "/resume.md", prefix + "document.md")])
+    )
+    image = "/artifacts/image/plot.png"
+    monkeypatch.setattr(runner, "_attached_artifact_files", AsyncMock(return_value=[image]))
+    request = SimpleNamespace(query="What's this?", attached_collection_id="c")
+    with artifact_context("user", "c") as ctx:
+        lease = SimpleNamespace(backend=_AgentCoreSandbox(), fresh=True)
+        paths = await _attached_files(request, "user", "c", lease)
+        message = _build_initial_messages(request, [], attached_files=paths)[-1].content
+        assert ctx.document_paths == {f"/artifacts/{doc}/resume.md", f"/artifacts/{doc}/pages.jsonl"}
+        assert message.startswith("What's this?\n\n## Attached files")
+        assert image in message
+        assert "use read_file on the Text path first" in message
+        assert f"Document 1:\n  Text: /artifacts/{doc}/resume.md\n  Page records: /artifacts/{doc}/pages.jsonl" in message
+        assert "geometry.jsonl.gz" not in message
 
 
 @pytest.mark.no_db

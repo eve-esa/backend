@@ -86,6 +86,21 @@ def test_no_line_returns_the_same_agent():
 ATTACHED = SimpleNamespace(attached_collection_id="c1")
 
 
+@pytest.mark.parametrize("graph_type", ["react", "simple", "deep"])
+async def test_sandbox_documents_get_reading_instructions_only_for_this_turn(monkeypatch, graph_type):
+    monkeypatch.setattr(runner, "documents_in_sandbox", lambda: True)
+    agent = get_agent_graph(graph_type)
+    original = agent.instruction_text(history=[], summary=None)
+
+    with_document = await _with_attached_documents(agent, [], ATTACHED)
+    system = with_document.instruction_text(history=[], summary=None)
+    assert "What's this?" in system
+    assert "read_file on its Text path" in system
+    assert "Never infer contents from a filename" in system
+    assert await _with_attached_documents(agent, [], SimpleNamespace()) is agent
+    assert agent.instruction_text(history=[], summary=None) == original
+
+
 async def test_the_line_is_added_only_when_a_retrieve_tool_can_search(monkeypatch):
     calls = []
 
