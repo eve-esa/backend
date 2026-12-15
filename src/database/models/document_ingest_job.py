@@ -55,5 +55,7 @@ class DocumentIngestJob(MongoModel):
     # code of each failed one.
     parse_state: dict = Field(default_factory=dict)
     parse_errors: dict = Field(default_factory=dict)
+    # document_id -> {"done", "total"}: pages read so far, as the parser reports them.
+    parse_progress: dict = Field(default_factory=dict)
 
     collection_name: ClassVar[str] = "document_ingest_jobs"

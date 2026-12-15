@@ -394,6 +394,8 @@ async def test_a_parse_timeout_keeps_the_files_already_ready(async_client, world
         outcomes = {d["document_id"]: d for d in job["documents"]}
         assert outcomes[ready["document_id"]] == {
             "document_id": ready["document_id"], "status": "ready", "error_code": None,
+            "pages": 2,
+            "parse_seconds": 12.3,
         }
         assert outcomes[late["document_id"]]["status"] == "failed"
         assert outcomes[late["document_id"]]["error_code"] == "document_parser_unavailable"
@@ -421,6 +423,28 @@ async def test_two_deliveries_of_one_result_embed_once(async_client, world):
         await _cleanup(user, coll)
 
 
+async def test_a_document_being_read_reports_its_pages(async_client, world):
+    user, headers, coll = await _setup(async_client)
+    try:
+        body = (await _upload(async_client, headers, coll)).json()
+        message = await _send(world)
+        working = {"version": 1, "document_id": message["document_id"], "status": "processing"}
+        await handle_parse_result(working)
+        [doc] = (await _job(async_client, headers, body["job_id"]))["documents"]
+        assert doc["status"] == "processing" and "pages_done" not in doc
+
+        for done in (0, 12, 7):  # 7 arrives late
+            await handle_parse_result({**working, "pages_done": done, "pages_total": 75})
+        [doc] = (await _job(async_client, headers, body["job_id"]))["documents"]
+        assert (doc["status"], doc["pages_done"], doc["pages_total"]) == ("processing", 12, 75)
+
+        await _parser_answers(world, message)
+        [doc] = (await _job(async_client, headers, body["job_id"]))["documents"]
+        assert doc["status"] == "ready" and "pages_done" not in doc
+    finally:
+        await _cleanup(user, coll)
+
+
 async def test_a_ready_document_reports_per_document_outcomes(async_client, world):
     user, headers, coll = await _setup(async_client)
     try:
@@ -436,6 +460,8 @@ async def test_a_ready_document_reports_per_document_outcomes(async_client, worl
             first["document_id"]: ("ready", None),
             second["document_id"]: ("failed", "document_unreadable"),
         }
+        ready = next(d for d in job["documents"] if d["status"] == "ready")
+        assert (ready["pages"], ready["parse_seconds"]) == (2, 12.3)
     finally:
         await _cleanup(user, coll)
 

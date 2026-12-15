@@ -34,7 +34,7 @@ import random
 import traceback
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import anyio
 from bson import ObjectId
@@ -194,7 +194,8 @@ async def delete_document_files(
 
 def document_outcomes(job: DocumentIngestJob) -> List[dict]:
     """Per file of *job*: ``document_id``, ``status`` (queued, processing, ready or failed) and
-    ``error_code`` (one of ours, or None). A ``done`` job can hold failed files."""
+    ``error_code`` (one of ours, or None). A file being read also has ``pages_done`` and
+    ``pages_total`` once the parser reports them. A ``done`` job can hold failed files."""
     outcomes = []
     for file in job.files:
         document_id = file.document_id
@@ -215,7 +216,11 @@ def document_outcomes(job: DocumentIngestJob) -> List[dict]:
             error = job.error_code
         else:
             status = "processing" if job.status == JOB_RUNNING else "queued"
-        outcomes.append({"document_id": document_id, "status": status, "error_code": error})
+        outcome = {"document_id": document_id, "status": status, "error_code": error}
+        progress = job.parse_progress.get(document_id)
+        if status == "processing" and progress:
+            outcome.update(pages_done=progress.get("done"), pages_total=progress.get("total"))
+        outcomes.append(outcome)
     return outcomes
 
 
@@ -787,6 +792,14 @@ async def _settle(job: DocumentIngestJob, existing: List[str]) -> None:
     await _finish(job, JOB_DONE, chunk_counts={d: job.chunk_counts[d] for d in done if d in job.chunk_counts})
 
 
+def reported_pages(result: dict) -> Optional[Tuple[int, int]]:
+    """(pages read, pages in the file) of a processing message, when it has them."""
+    done, total = result.get("pages_done"), result.get("pages_total")
+    if type(done) is int and type(total) is int and 0 <= done <= total:
+        return done, total
+    return None
+
+
 async def handle_parse_result(result: dict) -> None:
     """One message from parse-results. Raises to leave it on the queue for another try."""
     document_id = result["document_id"]
@@ -794,7 +807,12 @@ async def handle_parse_result(result: dict) -> None:
         {"status": JOB_PARSING, "files.document_id": document_id}
     )
     if row is None:
-        return  # finished, timed out or deleted: nothing waits for this result
+        from src.services.document_drafts import take_draft_result
+
+        # A file still in the composer; otherwise finished, timed out or deleted, and nothing
+        # waits for this result.
+        await take_draft_result(result)
+        return
     job = DocumentIngestJob.from_dict(row)
     file = next(f for f in job.files if f.document_id == document_id)
     status = result["status"]
@@ -803,6 +821,17 @@ async def handle_parse_result(result: dict) -> None:
             {"_id": ObjectId(job.id), f"parse_state.{document_id}": PARSE_QUEUED},
             {"$set": {f"parse_state.{document_id}": PARSE_PROCESSING}},
         )
+        pages = reported_pages(result)
+        if pages:
+            done, total = pages
+            # $max: SQS can deliver an older count after a newer one.
+            await DocumentIngestJob.get_collection().update_one(
+                {"_id": ObjectId(job.id)},
+                {
+                    "$max": {f"parse_progress.{document_id}.done": done},
+                    "$set": {f"parse_progress.{document_id}.total": total},
+                },
+            )
         return
     if job.parse_state.get(document_id) in (PARSE_DONE, PARSE_FAILED, PARSE_EMBEDDING):
         return
@@ -905,9 +934,13 @@ _OPEN_JOBS = {"status": {"$in": [JOB_QUEUED, JOB_RUNNING, JOB_PARSING]}}
 async def _drain(poll_s: float) -> None:
     """Flag off: finish the jobs already started (they hold slots and rows), then stop.
 
-    New uploads take the synchronous route, so no new job appears.
+    New uploads take the synchronous route, so no new job appears. Drafts cannot be attached
+    any more: they go, with the storage they hold.
     """
+    from src.services.document_drafts import expire_drafts
+
     try:
+        await expire_drafts(0)
         if not await DocumentIngestJob.get_primary_collection().count_documents(_OPEN_JOBS, limit=1):
             return
     except Exception as exc:
@@ -938,10 +971,13 @@ def start_workers(concurrency: Optional[int] = None) -> List[asyncio.Task]:
         return []
     if not config.FEATURE_BACKGROUND_INGEST:
         return [asyncio.create_task(_drain(config.INGEST_POLL_SECONDS))]
+    from src.services.document_drafts import sweep_loop
+
     tasks = [
         asyncio.create_task(_worker_loop(config.INGEST_POLL_SECONDS))
         for _ in range(count)
     ]
+    tasks.append(asyncio.create_task(sweep_loop()))
     tasks += [
         asyncio.create_task(_result_loop()) for _ in range(max(1, config.PARSE_RESULT_CONSUMERS))
     ]

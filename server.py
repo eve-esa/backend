@@ -27,6 +27,7 @@ from src.routers import (
     collection_router,
     conversation_router,
     custom_model_router,
+    document_draft_router,
     document_router,
     error_log_router,
     health_check_router,
@@ -82,6 +83,7 @@ def register_routers(app: FastAPI):
 
     # Documents
     app.include_router(document_router, tags=["Documents"])
+    app.include_router(document_draft_router, tags=["Documents"])
 
     # Artifacts
     app.include_router(artifact_router, tags=["Artifacts"])
