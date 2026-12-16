@@ -2715,19 +2715,6 @@ async def _fetch_conversation_context(
     return history, summary
 
 
-def _agent_for_external_model(agent: Any) -> Any:
-    """*agent* without EVE's identity, for a model the user brings a key for.
-
-    The text lives in eve-esa-agents; a release without the method keeps the
-    full prompt.
-    """
-    without_identity = getattr(agent, "without_identity", None)
-    if without_identity is None:
-        logger.warning("eve-esa-agents cannot leave EVE's identity out of the prompt")
-        return agent
-    return without_identity()
-
-
 def _agent_with_pinned_context(agent: Any) -> Any:
     """Copy *agent* with the standing rules in its system prompt.
 
@@ -3263,8 +3250,6 @@ async def _prepare_agent_context(
     conversation_id: Optional[str],
     checkpointer: Any,
     message_id: Optional[str],
-    *,
-    external_model: bool = False,
 ) -> tuple[List[Any], Optional[str], List[Any], bool, Any, Any]:
     """Return history, summary, seeded turns, new-checkpoint, agent, checkpoint.
 
@@ -3272,16 +3257,13 @@ async def _prepare_agent_context(
     Without one, the stored turns are seeded into the new thread. ``simple``
     and ``react`` keep the rolling summary and the one-turn window. The
     checkpoint tuple is the deep turn's one read of the thread, ``None``, or
-    ``_CHECKPOINT_UNREADABLE`` when the read failed. ``external_model`` is a
-    turn on the user's own model, whose prompt does not call it EVE.
+    ``_CHECKPOINT_UNREADABLE`` when the read failed.
     """
     history, summary = await _fetch_conversation_context(conversation_id)
     prior: List[Any] = []
     checkpoint: Any = None
     new_checkpoint = not history
     agent = get_agent_graph(agent_graph_type)
-    if external_model:
-        agent = _agent_for_external_model(agent)
     if agent_graph_type == "deep" and conversation_id:
         exists, checkpoint = await _read_checkpoint(checkpointer, conversation_id)
         if exists:
@@ -3573,11 +3555,7 @@ async def generate_answer_agentic(
             agent,
             checkpoint,
         ) = await _prepare_agent_context(
-            agent_graph_type,
-            conversation_id,
-            checkpointer,
-            message_id,
-            external_model=bool(request.custom_model_id),
+            agent_graph_type, conversation_id, checkpointer, message_id
         )
         agent = await _with_attached_documents(agent, tools, request)
         setup_latencies["setup_loading_history_s"] = time.perf_counter() - step_start
@@ -4258,11 +4236,7 @@ async def generate_answer_agentic_stream_helper(
             agent,
             checkpoint,
         ) = await _prepare_agent_context(
-            agent_graph_type,
-            conversation_id,
-            checkpointer,
-            message_id,
-            external_model=bool(request.custom_model_id),
+            agent_graph_type, conversation_id, checkpointer, message_id
         )
         agent = await _with_attached_documents(agent, tools, request)
         setup_latencies["setup_loading_history_s"] = time.perf_counter() - step_start
