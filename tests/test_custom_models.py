@@ -148,6 +148,8 @@ async def test_update_and_delete_custom_model(async_client):
             "src.routers.custom_model.update_custom_model_secret",
             new=AsyncMock(return_value="new-encrypted-blob"),
         ) as update_secret, patch(
+            "src.routers.custom_model.ensure_key_accepted", new=AsyncMock()
+        ), patch(
             "src.routers.custom_model.delete_custom_model_secret",
             new=AsyncMock(),
         ) as delete_secret:

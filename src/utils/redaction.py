@@ -12,9 +12,14 @@ Two entry points:
 - :func:`redact_value` walks dicts, lists, tuples and exceptions, blanks values
   stored under secret looking keys and runs :func:`redact_secrets` on every
   string it meets.
+
+:func:`remember_secret` adds a user's own API key to what ``redact_secrets``
+replaces: a provider can repeat the key in an error, and some keys have no
+prefix or format a pattern could match.
 """
 
 import re
+import threading
 from enum import Enum
 from typing import Any, Optional
 
@@ -142,6 +147,38 @@ def _redact_emails(value: str) -> str:
     return "".join(out)
 
 
+# Keys users brought, newest last. Kept for the whole process, not per request:
+# spans are exported from another thread. The floor keeps a short made-up "key"
+# from blanking ordinary words in every log line; the cap bounds the scan.
+_KNOWN_SECRET_MIN_LEN = 16
+_KNOWN_SECRETS_MAX = 200
+_known_secrets: tuple = ()
+_known_secrets_lock = threading.Lock()
+
+
+def remember_secret(value: Optional[str]) -> None:
+    """Have :func:`redact_secrets` replace ``value`` wherever it appears."""
+    global _known_secrets
+    if not isinstance(value, str) or len(value) < _KNOWN_SECRET_MIN_LEN:
+        return
+    with _known_secrets_lock:
+        others = [known for known in _known_secrets if known != value]
+        _known_secrets = tuple([*others, value][-_KNOWN_SECRETS_MAX:])
+
+
+def clear_known_secrets_for_tests() -> None:
+    global _known_secrets
+    _known_secrets = ()
+
+
+def _redact_known_secrets(value: str) -> str:
+    found = [secret for secret in _known_secrets if secret in value]
+    # Longest first, so a key that starts with another one is replaced whole.
+    for secret in sorted(found, key=len, reverse=True):
+        value = value.replace(secret, REDACTED)
+    return value
+
+
 def _redact_query_param(match: "re.Match[str]") -> str:
     sep, name, val = match.group(1), match.group(2), match.group(3)
     if _SECRET_PARAM_NAME_RE.search(name):
@@ -158,7 +195,8 @@ def redact_secrets(value: str) -> str:
     """
     if not value or not isinstance(value, str):
         return value
-    out = _URL_USERINFO_RE.sub(f"://{REDACTED}@", value)
+    out = _redact_known_secrets(value)
+    out = _URL_USERINFO_RE.sub(f"://{REDACTED}@", out)
     out = _redact_jwts(out)
     out = _BEARER_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", out)
     out = _BASIC_RE.sub(lambda m: f"{m.group(1)} {REDACTED}", out)

@@ -23,6 +23,7 @@ from src.services.provider_catalog import (
     CatalogProvider,
     get_model_metadata,
 )
+from src.utils.redaction import remember_secret
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,7 @@ async def list_available_models(
     ``provider_unavailable``.
     """
     kind = _kind(provider)
+    remember_secret(api_key)
     try:
         entries = await _fetch_entries(provider, kind, api_key)
     except ProviderModelsError as exc:
@@ -247,6 +249,19 @@ async def list_available_models(
         models.values(),
         key=lambda model: (model.display_name.casefold(), model.model_name),
     )
+
+
+async def ensure_key_accepted(provider: CatalogProvider, api_key: str) -> None:
+    """Raise ``provider_rejected_key`` when the provider refuses this key.
+
+    A provider that cannot answer now does not block the caller: the key may be
+    good, and a chat turn reports it if it is not.
+    """
+    try:
+        await list_available_models(provider, api_key)
+    except ProviderModelsError as exc:
+        if exc.code == "provider_rejected_key":
+            raise
 
 
 def _dedupe_names(models) -> None:

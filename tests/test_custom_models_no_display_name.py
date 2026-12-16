@@ -242,8 +242,11 @@ async def test_same_model_name_on_two_providers_is_allowed(async_client, owner):
 
 
 @pytest.mark.asyncio
-async def test_update_ignores_display_name_and_changes_the_model(async_client, owner):
+async def test_update_ignores_display_name_and_changes_the_model(
+    async_client, owner, monkeypatch
+):
     _, headers = owner
+    monkeypatch.setattr("src.routers.custom_model.ensure_key_accepted", AsyncMock())
     created = await async_client.post(
         URL,
         json={"provider_id": "openai", "catalog_model_id": "gpt-5.4-2026-03-05", "api_key": KEY},

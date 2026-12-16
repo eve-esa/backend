@@ -136,6 +136,40 @@ async def test_a_failed_lookup_is_not_repeated(_isolated, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_refused_key_does_not_hide_the_window_from_others(_isolated, monkeypatch):
+    calls: list[str] = []
+
+    async def catalog(*_args):
+        return None
+
+    async def fetch(_base_url, _model_name, api_key):
+        calls.append(api_key)
+        if api_key == "bad":
+            raise ValueError("401")
+        return 200_000
+
+    monkeypatch.setattr(model_limits, "_catalog_window", catalog)
+    monkeypatch.setattr(model_limits, "_fetch_window", fetch)
+    from src.config import AGENT_CONTEXT_WINDOW_TOKENS
+
+    url, name = "https://models.test/v1", "some-model"
+    assert await model_limits.window_for(url, name, "bad") == AGENT_CONTEXT_WINDOW_TOKENS
+    assert await model_limits.window_for(url, name, "bad") == AGENT_CONTEXT_WINDOW_TOKENS
+    assert calls == ["bad"]
+    assert await model_limits.window_for(url, name, "good") == 200_000
+    # The window is the model's, so the first user gets it now too.
+    assert await model_limits.window_for(url, name, "bad") == 200_000
+    assert calls == ["bad", "good"]
+
+
+def test_old_misses_are_dropped():
+    now = datetime.now(timezone.utc)
+    model_limits._note_miss(("u", "m old"), now - model_limits.MISS_TTL)
+    model_limits._note_miss(("u", "m new"), now)
+    assert list(model_limits._misses) == [("u", "m new")]
+
+
+@pytest.mark.asyncio
 async def test_a_stale_window_is_returned_and_refreshed(_isolated, monkeypatch):
     scheduled = []
 

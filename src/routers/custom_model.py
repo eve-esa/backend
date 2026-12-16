@@ -41,6 +41,7 @@ from src.services.provider_catalog import (
 )
 from src.services.provider_models_live import (
     ProviderModelsError,
+    ensure_key_accepted,
     list_available_models,
 )
 from src.services.request_rate_limiter import enforce_request_rate
@@ -132,7 +133,12 @@ async def create_custom_model(
     return await to_custom_model_public(model)
 
 
-@router.patch("/users/custom-models/{model_id}", response_model=CustomModelPublic)
+@router.patch(
+    "/users/custom-models/{model_id}",
+    response_model=CustomModelPublic,
+    # A new key is tested against the provider, as in /available.
+    dependencies=[Depends(enforce_request_rate("credentials"))],
+)
 async def update_custom_model(
     model_id: str,
     request: UpdateCustomModelRequest,
@@ -140,7 +146,8 @@ async def update_custom_model(
 ) -> CustomModelPublic:
     """Point the row at another model of its provider, or rotate the API key.
 
-    A ``display_name`` in the body is ignored: the name follows the model.
+    A ``display_name`` in the body is ignored: the name follows the model. A key
+    the provider refuses is not saved, so the old one keeps working.
     """
     model = await get_owned_custom_model(model_id, requesting_user.id, action="update")
 
@@ -159,6 +166,14 @@ async def update_custom_model(
         apply_model_choice(model, choice)
     if request.api_key is not None:
         ensure_custom_model_has_credentials(model)
+        provider = await get_catalog_provider(model.provider_id)
+        if provider is not None:
+            try:
+                await ensure_key_accepted(provider, request.api_key)
+            except ProviderModelsError as exc:
+                raise HTTPException(
+                    status_code=502, detail={"code": exc.code, "message": exc.message}
+                ) from None
         try:
             model.encrypted_key = await update_custom_model_secret(
                 user_id=requesting_user.id,

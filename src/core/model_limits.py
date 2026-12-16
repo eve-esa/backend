@@ -10,6 +10,7 @@ background. The API key is never logged.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -142,9 +143,21 @@ async def _fetch_window(
     return None
 
 
+def _miss_key(key: tuple[str, str], api_key: str) -> tuple[str, str]:
+    """A miss counts for one API key only: a refused key must not hide the
+    window from everyone else on the model."""
+    digest = hashlib.sha256(api_key.encode()).hexdigest()
+    return key[0], f"{key[1]} {digest}"
+
+
+def _note_miss(miss: tuple[str, str], now: datetime) -> None:
+    for old in [k for k, at in _misses.items() if now - at >= MISS_TTL]:
+        del _misses[old]
+    _misses[miss] = now
+
+
 def _remember(key: tuple[str, str], window: int, fetched_at: datetime) -> None:
     _memory[key] = (window, fetched_at)
-    _misses.pop(key, None)
 
 
 def _schedule_refresh(
@@ -217,7 +230,7 @@ async def window_for(base_url: str, model_name: str, api_key: str = "") -> int:
             _schedule_refresh(base_url, model_name, api_key)
         return stored.context_window
 
-    missed = _misses.get(key)
+    missed = _misses.get(_miss_key(key, api_key))
     if missed is not None and now - _aware(missed) < MISS_TTL:
         return AGENT_CONTEXT_WINDOW_TOKENS
 
@@ -242,10 +255,10 @@ async def window_for(base_url: str, model_name: str, api_key: str = "") -> int:
             model_name,
             _host(base_url),
         )
-        _misses[key] = now
+        _note_miss(_miss_key(key, api_key), now)
         return AGENT_CONTEXT_WINDOW_TOKENS
     if found is None:
-        _misses[key] = now
+        _note_miss(_miss_key(key, api_key), now)
         return AGENT_CONTEXT_WINDOW_TOKENS
     await _store(base_url, model_name, found, "endpoint", now)
     return found

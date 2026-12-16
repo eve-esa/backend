@@ -172,6 +172,16 @@ def artifact_cleanup_storage(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _forget_user_keys():
+    """A key one test saved must not be masked in the next one's logs."""
+    from src.utils.redaction import clear_known_secrets_for_tests
+
+    clear_known_secrets_for_tests()
+    yield
+    clear_known_secrets_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def artifact_uploads_on(monkeypatch):
     """Open POST /artifacts for the suite: it defaults to off in src/config.py.
 

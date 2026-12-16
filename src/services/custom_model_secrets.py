@@ -26,6 +26,7 @@ from botocore.exceptions import ClientError
 from src.config import AWS_ENDPOINT_URL, AWS_REGION
 from src.database.models.user_custom_model import UserCustomModel
 from src.services.custom_model_cipher import SecretCipher
+from src.utils.redaction import remember_secret
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ async def create_custom_model_secret(
     *, user_id: str, provider_id: str, model_id: str, api_key: str
 ) -> str:
     """Encrypt an API key into the blob to store on the model row."""
+    remember_secret(api_key)
     context = _cipher_context(user_id=user_id, provider_id=provider_id, model_id=model_id)
     blob = await asyncio.to_thread(_cipher.encrypt, api_key, context)
     logger.info("Encrypted custom model secret for model_id=%s", model_id)
@@ -71,6 +73,7 @@ async def update_custom_model_secret(
     *, user_id: str, provider_id: str, model_id: str, api_key: str
 ) -> str:
     """Rotate the API key, returning a fresh encrypted blob."""
+    remember_secret(api_key)
     context = _cipher_context(user_id=user_id, provider_id=provider_id, model_id=model_id)
     blob = await asyncio.to_thread(_cipher.encrypt, api_key, context)
     _secret_cache.pop(model_id, None)
@@ -83,6 +86,7 @@ async def get_custom_model_api_key(model: UserCustomModel) -> str:
     now = time.monotonic()
     cached = _secret_cache.get(model.id)
     if cached and now - cached[1] < _SECRET_CACHE_TTL_SECONDS:
+        remember_secret(cached[0])
         return cached[0]
 
     if model.encrypted_key:
@@ -95,6 +99,8 @@ async def get_custom_model_api_key(model: UserCustomModel) -> str:
     else:
         raise ValueError("Custom model has no stored credentials")
 
+    # Before the key is used: a provider error can repeat it.
+    remember_secret(api_key)
     _secret_cache[model.id] = (api_key, now)
     return api_key
 
