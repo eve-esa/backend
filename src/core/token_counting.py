@@ -106,6 +106,16 @@ class TokenizerCounter:
         return total
 
 
+def small_window_counter() -> Optional[Callable]:
+    """Counter for a model with a small window and no tokenizer of its own.
+
+    The graph's estimate is four characters per token. Numbers and code take
+    several times more, which a small window has no room for. EVE-Instruct's
+    tokenizer counts every digit, so it rarely counts too few.
+    """
+    return counter_for("main")
+
+
 def counter_for(llm_type: Optional[str]) -> Optional[Callable]:
     """Tokenizer counter for *llm_type*, or ``None`` when it has none."""
     path = tokenizer_paths().get(llm_type or "")

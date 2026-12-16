@@ -53,6 +53,32 @@ async def test_compile_args_use_the_smaller_window(monkeypatch):
     assert fallback.profile == {"max_input_tokens": 262144}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("window", "counter"),
+    [(32_000, "counter:main"), (AGENT_CONTEXT_WINDOW_TOKENS, None)],
+)
+async def test_only_a_small_custom_model_is_counted_strictly(monkeypatch, window, counter):
+    monkeypatch.setenv("MODEL_LIMITS_LIVE", "1")
+
+    async def window_for(base_url, _model_name, _api_key):
+        return window if base_url == "https://custom.test/v1" else 262144
+
+    monkeypatch.setattr("src.core.model_limits.window_for", window_for)
+    monkeypatch.setattr(
+        "src.core.token_counting.counter_for",
+        lambda llm_type: f"counter:{llm_type}" if llm_type else None,
+    )
+    fallback = _client("https://fallback.test/v1", "mistral")
+    monkeypatch.setattr(
+        "src.services.agents.core.runner.get_shared_llm_manager",
+        lambda: SimpleNamespace(get_client_for_model=lambda _name: fallback),
+    )
+    args = await _context_compile_args(_client("https://custom.test/v1", "small"), None)
+    assert args["context_window"] == window
+    assert args.get("token_counter") == counter
+
+
 def test_compile_receives_the_window_and_counter():
     seen = {}
 

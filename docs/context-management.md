@@ -233,6 +233,18 @@ The model recovers what left the prompt with these tools. `/conversation_history
 
 `ls`, `glob`, `write_file`, `edit_file`, and `delete` are the other file tools. Writes, edits, and deletes under `/large_tool_results/` are refused.
 
+### Window of each model
+
+A turn uses the smaller of the chosen model's window and the fallback model's. The window comes from `context_window` on the model's catalog row (an edit applies within a minute), then the models.dev snapshot, then the provider's `GET /models`, then `AGENT_CONTEXT_WINDOW_TOKENS`.
+
+Under the default window the graph also:
+
+- keeps 8,000 tokens, at most a quarter of the window, free for the answer, so a 32,000 token model summarizes at 24,000;
+- lowers `TOOL_RESULT_MAX_TOKENS` in proportion, to 5,000 at 32,000;
+- counts with EVE-Instruct's tokenizer instead of four characters per token.
+
+An older part too large for one summary call is summarized in chunks. The `react` and `simple` graphs trim to the same window.
+
 At the default window of 128,000 tokens the fractions are:
 
 | Limit | Setting | Default | Tokens at the default window |

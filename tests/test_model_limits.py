@@ -148,3 +148,48 @@ async def test_a_stale_window_is_returned_and_refreshed(_isolated, monkeypatch):
     found = await model_limits.window_for("https://models.test/v1", "alias-eve", "key")
     assert found == 128000
     assert scheduled == [("https://models.test/v1", "alias-eve", "key")]
+
+
+@pytest.mark.asyncio
+async def test_a_limit_edited_in_the_catalog_replaces_a_stored_window(_isolated, monkeypatch):
+    row = {"window": None}
+
+    async def catalog(*_args):
+        return row["window"]
+
+    async def fetch(*_args):
+        return 131072
+
+    monkeypatch.setattr(model_limits, "_catalog_window", catalog)
+    monkeypatch.setattr(model_limits, "_fetch_window", fetch)
+    monkeypatch.setattr(model_limits, "CATALOG_TTL", timedelta(0))
+
+    async def window():
+        return await model_limits.window_for("https://models.test/v1", "custom", "key")
+
+    assert await window() == 131072
+    row["window"] = 32000
+    assert await window() == 32000
+    assert _isolated.rows[0]["source"] == "catalog"
+    # Another worker: nothing in memory, and the stored row is the old limit.
+    row["window"] = None
+    model_limits.clear_window_cache_for_tests()
+    assert await window() == 131072
+    assert _isolated.rows[0]["source"] == "endpoint"
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_catalog_keeps_the_last_limit(_isolated, monkeypatch):
+    state = {"down": False}
+
+    async def catalog(*_args):
+        if state["down"]:
+            raise RuntimeError("mongo down")
+        return 32000
+
+    monkeypatch.setattr(model_limits, "_catalog_window", catalog)
+    monkeypatch.setattr(model_limits, "CATALOG_TTL", timedelta(0))
+    first = await model_limits.window_for("https://models.test/v1", "custom", "key")
+    state["down"] = True
+    second = await model_limits.window_for("https://models.test/v1", "custom", "key")
+    assert first == second == 32000

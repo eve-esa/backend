@@ -1,7 +1,8 @@
 """Context window of a model on an endpoint, looked up once and stored.
 
-Order: the process cache, then Mongo, then a catalog override (the catalog row,
-then the models.dev snapshot for that provider), then ``GET /models``. A
+Order: the catalog (the catalog row, then the models.dev snapshot for that
+provider), then the process cache, then Mongo, then ``GET /models``. The catalog
+comes first so that a limit edited there applies within ``CATALOG_TTL``. A
 lookup that finds nothing is remembered for ten minutes.
 A stored window older than seven days is still used, and refreshed in the
 background. The API key is never logged.
@@ -29,16 +30,19 @@ WINDOW_FIELDS = (
 )
 FETCH_TIMEOUT_S = 3.0
 MISS_TTL = timedelta(minutes=10)
+CATALOG_TTL = timedelta(minutes=1)
 REFRESH_AFTER = timedelta(days=7)
 
 _memory: dict[tuple[str, str], tuple[int, datetime]] = {}
 _misses: dict[tuple[str, str], datetime] = {}
+_catalog: dict[tuple[str, str], tuple[Optional[int], datetime]] = {}
 _refreshing: set[tuple[str, str]] = set()
 
 
 def clear_window_cache_for_tests() -> None:
     _memory.clear()
     _misses.clear()
+    _catalog.clear()
     _refreshing.clear()
 
 
@@ -122,6 +126,32 @@ async def _catalog_window(base_url: str, model_name: str) -> Optional[int]:
     return None
 
 
+async def _catalog_limit(
+    base_url: str, model_name: str, now: datetime
+) -> Optional[int]:
+    """The catalog's window, read at most once per ``CATALOG_TTL``.
+
+    When the catalog cannot be read, the last known value stays.
+    """
+    key = (base_url, model_name)
+    known = _catalog.get(key)
+    if known is not None and now - known[1] < CATALOG_TTL:
+        return known[0]
+    try:
+        window = await _catalog_window(base_url, model_name)
+    except Exception:
+        logger.warning(
+            "context window catalog unreadable model=%s host=%s",
+            model_name,
+            _host(base_url),
+        )
+        return known[0] if known is not None else None
+    _catalog[key] = (window, now)
+    if window and (known is None or known[0] != window):
+        await _store(base_url, model_name, window, "catalog", now)
+    return window
+
+
 async def _fetch_window(
     base_url: str, model_name: str, api_key: str
 ) -> Optional[int]:
@@ -167,11 +197,6 @@ def _schedule_refresh(
 async def _refresh(base_url: str, model_name: str, api_key: str) -> None:
     now = datetime.now(timezone.utc)
     try:
-        override = await _catalog_window(base_url, model_name)
-        if override:
-            await _write_stored(base_url, model_name, override, "catalog", now)
-            _remember((base_url, model_name), override, now)
-            return
         found = await _fetch_window(base_url, model_name, api_key)
     except Exception:
         logger.warning(
@@ -195,6 +220,10 @@ async def window_for(base_url: str, model_name: str, api_key: str = "") -> int:
     base_url, model_name = key
     now = datetime.now(timezone.utc)
 
+    limit = await _catalog_limit(base_url, model_name, now)
+    if limit:
+        return limit
+
     cached = _memory.get(key)
     if cached is not None:
         window, fetched_at = cached
@@ -211,7 +240,8 @@ async def window_for(base_url: str, model_name: str, api_key: str = "") -> int:
             _host(base_url),
         )
         stored = None
-    if stored is not None:
+    # A "catalog" row without a catalog limit: the limit was removed.
+    if stored is not None and stored.source != "catalog":
         _remember(key, stored.context_window, _aware(stored.fetched_at))
         if not _fresh(stored.fetched_at, now):
             _schedule_refresh(base_url, model_name, api_key)
@@ -220,19 +250,6 @@ async def window_for(base_url: str, model_name: str, api_key: str = "") -> int:
     missed = _misses.get(key)
     if missed is not None and now - _aware(missed) < MISS_TTL:
         return AGENT_CONTEXT_WINDOW_TOKENS
-
-    try:
-        override = await _catalog_window(base_url, model_name)
-    except Exception:
-        logger.warning(
-            "context window catalog unreadable model=%s host=%s",
-            model_name,
-            _host(base_url),
-        )
-        override = None
-    if override:
-        await _store(base_url, model_name, override, "catalog", now)
-        return override
 
     try:
         found = await _fetch_window(base_url, model_name, api_key)
@@ -262,7 +279,8 @@ async def _store(
             model_name,
             _host(base_url),
         )
-    _remember((base_url, model_name), window, fetched_at)
+    if source != "catalog":
+        _remember((base_url, model_name), window, fetched_at)
 
 
 def schedule_window_lookup(base_url: str, model_name: str, api_key: str) -> None:

@@ -2300,7 +2300,7 @@ async def _context_compile_args(llm: Any, llm_type: Optional[str]) -> Dict[str, 
     if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("MODEL_LIMITS_LIVE"):
         return {}
     from src.core.model_limits import window_for
-    from src.core.token_counting import counter_for
+    from src.core.token_counting import counter_for, small_window_counter
 
     fallback = None
     try:
@@ -2333,6 +2333,8 @@ async def _context_compile_args(llm: Any, llm_type: Optional[str]) -> Dict[str, 
     )
     try:
         counter = counter_for(llm_type)
+        if counter is None and used < AGENT_CONTEXT_WINDOW_TOKENS:
+            counter = small_window_counter()
     except Exception:
         logger.warning("token counter unavailable")
         counter = None
