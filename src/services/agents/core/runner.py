@@ -2279,10 +2279,15 @@ def _client_endpoint(llm: Any) -> Optional[tuple]:
 
 
 def _stamp_window(llm: Any, window: int) -> None:
+    """Set the window in the model's profile and keep its other fields.
+
+    The fields that say which files the model accepts live there too.
+    """
     if llm is None:
         return
     try:
-        llm.profile = {"max_input_tokens": int(window)}
+        profile = getattr(llm, "profile", None) or {}
+        llm.profile = {**profile, "max_input_tokens": int(window)}
     except Exception:
         logger.warning("could not set the model profile")
 
@@ -2407,7 +2412,7 @@ def _build_react_graph(
     from src.services.agents.core.image_notice import install_image_read_notice
     from src.services.agents.core.tool_args import ensure_tool_args_are_json
 
-    # A model without vision reads what an image file is and how to show it.
+    # A model reads what an image, PDF or other binary file is and what to do.
     install_image_read_notice()
     # The deep graph's built-in tools refuse a call repeated in the turn.
     install_builtin_tool_guard()
@@ -2830,7 +2835,12 @@ def attached_files_block(paths: List[str]) -> Optional[str]:
     artifacts = [path for path in paths if path not in documents]
     sections = []
     if artifacts:
-        sections.append("## Attached files\nThe user attached the following files:\n" + "\n".join(artifacts))
+        sections.append(
+            "## Attached files\n"
+            "The user attached the following files. They are in the sandbox. Before you "
+            "answer about a file's contents, open it yourself with read_file:\n"
+            + "\n".join(artifacts)
+        )
     groups: Dict[str, List[str]] = {}
     for path in paths:
         if path in documents:

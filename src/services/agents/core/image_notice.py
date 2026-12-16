@@ -1,4 +1,4 @@
-"""The text a model without vision reads in place of an image file.
+"""The text a model reads in place of an image, PDF or other binary file.
 
 deepagents' ``read_file`` returns an image as an image block. Its
 ``UnsupportedContentMiddleware`` swaps that block for a text notice when the
@@ -14,8 +14,10 @@ into a link the chat loads (relative to the workspace). An upload or an
 artifact (anything under an ``artifacts`` directory) is never offered back:
 the user already has it, tool images are appended by the answer net, and a
 model told it may show an upload answered with the upload alone (U8, dev,
-2026-11-19). Only image blocks of a ``read_file`` result change; every other block
-keeps the deepagents placeholder. A model whose profile takes images never
+2026-11-19). A PDF or another binary document gets its own notice: no model EVE
+calls accepts the file itself, so the notice says to extract the text in the
+shell. Only image and file blocks of a ``read_file`` result change; every other
+block keeps the deepagents placeholder. A model whose profile takes images never
 reaches this code. The thread keeps the image block, so the notice is built
 again on every model call and nothing is stored.
 
@@ -30,6 +32,7 @@ import inspect
 import logging
 import posixpath
 import re
+import shlex
 import urllib.parse
 from typing import Any, Callable, Optional
 
@@ -55,6 +58,13 @@ _LABEL_DROP = re.compile(r"[`\[\]()<>]")
 _LABEL_SPACE = re.compile(r"[\x00-\x1f\x7f]")
 _LABEL_MAX = 80
 _PATH_MAX = 200
+# Prints the text of the PDF named by its last argument. Ready to run, because
+# a model that wrote its own one-liner often got the shell quoting wrong. It
+# holds no double quote, dollar sign or backslash, so the shell leaves it alone.
+_PDF_TEXT_SCRIPT = (
+    "import sys, pypdf; "
+    "print(*(page.extract_text() for page in pypdf.PdfReader(sys.argv[1]).pages))"
+)
 
 
 def _size_text(size: int) -> str:
@@ -132,6 +142,45 @@ def image_read_notice(path: str, size: Optional[int]) -> str:
     return " ".join(parts)
 
 
+def _pdf_text_command(path: str) -> Optional[str]:
+    """The shell command that prints a PDF's text, or None for an odd path."""
+    if len(path) > _PATH_MAX or "`" in path or _LABEL_SPACE.search(path):
+        return None
+    return (
+        "pip install -q pypdf && "
+        f'python3 -c "{_PDF_TEXT_SCRIPT}" {shlex.quote(path)}'
+    )
+
+
+def _extract_step(path: str, pdf: bool) -> str:
+    """What to do instead of ``read_file`` on a PDF or another binary file."""
+    command = _pdf_text_command(path) if pdf else None
+    how = f"with this command: `{command}`" if command else "with Python"
+    return (
+        f"If execute is available, use it to extract the content {how}. Answer "
+        "from that output. If you cannot extract it, tell the user."
+    )
+
+
+def large_pdf_error(path: str, error: str) -> str:
+    """The refusal of a PDF over the preview size, plus how to read it."""
+    return f"{error}. {_extract_step(str(path or ''), pdf=True)}"
+
+
+def file_read_notice(path: str, size: Optional[int], mime_type: Any = None) -> str:
+    """What the model reads after ``read_file`` on a PDF or another binary file."""
+    raw = str(path or "")
+    name = _plain(posixpath.basename(raw.rstrip("/")), _LABEL_MAX) or "file"
+    about = f"{name}, {_size_text(size)}" if size is not None else name
+    pdf = mime_type == "application/pdf"
+    kind = "a PDF file" if pdf else "a binary file"
+    return (
+        f"[read_file: {_plain(raw, _PATH_MAX)}] This is {kind} ({about}). "
+        "read_file cannot show its content, so do not call it again on this file "
+        f"and do not guess what the file says. {_extract_step(raw, pdf)}"
+    )
+
+
 def _base64_size(data: Any) -> Optional[int]:
     """Decoded size of a base64 string, without decoding or copying it."""
     if not isinstance(data, str):
@@ -146,16 +195,18 @@ def _notice_block(block: Any, message: Any) -> Optional[dict]:
     kwargs = getattr(message, "additional_kwargs", None) or {}
     path = kwargs.get("read_file_path")
     if (
-        isinstance(block, dict)
-        and block.get("type") == "image"
-        and getattr(message, "type", None) == "tool"
-        and isinstance(path, str)
-        and path
+        not isinstance(block, dict)
+        or getattr(message, "type", None) != "tool"
+        or not isinstance(path, str)
+        or not path
     ):
-        return {
-            "type": "text",
-            "text": image_read_notice(path, _base64_size(block.get("base64"))),
-        }
+        return None
+    size = _base64_size(block.get("base64"))
+    if block.get("type") == "image":
+        return {"type": "text", "text": image_read_notice(path, size)}
+    if block.get("type") == "file":
+        text = file_read_notice(path, size, block.get("mime_type"))
+        return {"type": "text", "text": text}
     return None
 
 

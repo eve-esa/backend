@@ -19,7 +19,7 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from src.core import llm_manager as llm_manager_module
-from src.core.llm_manager import LLMManager, platform_model_profile
+from src.core.llm_manager import NO_FILE_PARTS, LLMManager, platform_model_profile
 
 pytestmark = pytest.mark.no_db
 
@@ -153,10 +153,12 @@ def test_platform_models_are_text_only_unless_listed(monkeypatch):
     assert platform_model_profile("20 - EVE-Instruct") == {
         "image_inputs": False,
         "image_tool_message": False,
+        **NO_FILE_PARTS,
     }
     assert platform_model_profile("mistral-small-latest") == {
         "image_inputs": True,
         "image_tool_message": True,
+        **NO_FILE_PARTS,
     }
     assert platform_model_profile(None)["image_inputs"] is False
 
