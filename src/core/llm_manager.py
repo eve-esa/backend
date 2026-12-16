@@ -58,8 +58,19 @@ from src.utils.template_loader import format_template, get_template
 logger = logging.getLogger(__name__)
 
 
+# No chat completions endpoint EVE calls takes a PDF, audio or video part in a
+# tool message: Mistral answers 422 and EVE-Instruct 501, which ends the turn.
+# With these fields deepagents sends a text notice in place of the file.
+NO_FILE_PARTS = {
+    "pdf_inputs": False,
+    "pdf_tool_message": False,
+    "audio_inputs": False,
+    "video_inputs": False,
+}
+
+
 def platform_model_profile(model_name: Optional[str]) -> Dict[str, bool]:
-    """The image fields of a platform client's LangChain ``profile``.
+    """The input fields of a platform client's LangChain ``profile``.
 
     deepagents' ``UnsupportedContentMiddleware`` reads them: when they are
     False, an image that ``read_file`` returns reaches the model as a text
@@ -67,11 +78,12 @@ def platform_model_profile(model_name: Optional[str]) -> Dict[str, bool]:
     the model as an ``image_url`` part, which EVE-Instruct refuses with a 400,
     and the retry after it says only "Unsupported content", which the model
     answered with an invented description. A model listed in
-    ``IMAGE_INPUT_MODEL_NAMES`` keeps the image.
+    ``IMAGE_INPUT_MODEL_NAMES`` keeps the image. No model gets a PDF, audio or
+    video file (``NO_FILE_PARTS``).
     """
     listed = {name.strip() for name in IMAGE_INPUT_MODEL_NAMES.split(",") if name.strip()}
     accepts = bool(model_name) and model_name in listed
-    return {"image_inputs": accepts, "image_tool_message": accepts}
+    return {"image_inputs": accepts, "image_tool_message": accepts, **NO_FILE_PARTS}
 
 
 class LLMType(Enum):
@@ -779,7 +791,7 @@ class LLMManager:
         ``temperature`` is ``CUSTOM_MODEL_TEMPERATURE``, except for the
         providers that refuse it (``custom_model_temperature``).
         """
-        return ReasoningChatOpenAI(
+        client = ReasoningChatOpenAI(
             api_key=api_key,
             base_url=base_url.rstrip("/"),
             model=model_name,
@@ -787,6 +799,8 @@ class LLMManager:
             timeout=MODEL_TIMEOUT,
             max_retries=0,
         )
+        client.profile = {**(client.profile or {}), **NO_FILE_PARTS}
+        return client
 
     def _is_configured(self, llm_type: str) -> bool:
         """True when this endpoint has both a base URL and a key.
