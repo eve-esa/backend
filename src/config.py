@@ -174,6 +174,14 @@ MAIN_MODEL_TIMEOUT = int(os.getenv("MAIN_MODEL_TIMEOUT", "120"))
 # first entry as its default. A blank EVE_JSC_BASE_URL wins over the flag: an
 # endpoint that is not configured must not be offered, whatever the flag says.
 FEATURE_JSC_MODEL = getenv_or("FEATURE_JSC_MODEL").lower() == "true"
+# Active health check of the Blablador models (src/services/model_health.py):
+# one probe per interval for the whole deployment, with the EVE_JSC_API_KEY.
+# A model the last probe found DOWN leaves the endpoint chain and shows as
+# unavailable in /models until a probe succeeds. Default off: only "true".
+FEATURE_MODEL_HEALTH = getenv_or("FEATURE_MODEL_HEALTH").lower() == "true"
+MODEL_HEALTH_INTERVAL_S = max(60, int(getenv_or("MODEL_HEALTH_INTERVAL_S", "900")))
+MODEL_HEALTH_TIMEOUT_S = float(getenv_or("MODEL_HEALTH_TIMEOUT_S", "20"))
+MODEL_HEALTH_RETENTION_DAYS = int(getenv_or("MODEL_HEALTH_RETENTION_DAYS", "90"))
 
 # Off: POST /mcp-servers and PATCH /mcp-servers/{id} answer 404, as if the routes
 # did not exist. Reading and deleting stay open, so a user can still see and drop

@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from src import config
 from src.config import EVE_JSC_BASE_URL, FEATURE_JSC_MODEL, IS_PROD
 from src.database.models.catalog_platform_model import CatalogPlatformModelDoc
+from src.services import model_health
 from src.database.models.catalog_provider import (
     CatalogProviderDoc,
 )
@@ -362,6 +363,9 @@ async def list_platform_models() -> List[PlatformModel]:
     checked = _configured_platform_rows(
         [m for m in catalog.platform if m not in remapped]
     )
+    # The transparent default keeps answering through the rest of its chain when
+    # JSC is DOWN, so only entries whose own endpoint is the whole answer can be
+    # unavailable.
     models = [
         PlatformModel(
             id=model.id,
@@ -372,6 +376,7 @@ async def list_platform_models() -> List[PlatformModel]:
             ),
             display_name=model.display_name,
             description=model.description,
+            available=model in remapped or not model_health.is_down(model.llm_type),
         )
         for model in catalog.platform
         if model in remapped or model in checked
@@ -387,6 +392,7 @@ async def list_platform_models() -> List[PlatformModel]:
                     "EVE instruction-tuned model served by the "
                     "Jülich Supercomputing Centre"
                 ),
+                available=not model_health.is_down(JSC_LLM_TYPE),
             ),
         )
     return models

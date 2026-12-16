@@ -48,6 +48,7 @@ from src.core.llm_health import (
     is_endpoint_failure,
     retry_after_header,
 )
+from src.services import model_health
 from src.services.image_catalog import append_image_context
 from src.utils.helpers import (
     str_token_counter,
@@ -838,7 +839,9 @@ class LLMManager:
         chain with nothing but open circuits still answers. An endpoint a 429
         keeps out (``is_rate_limited``) drops out instead, explicit requests
         included, whenever something else can answer: calling it inside its
-        window would lengthen the block.
+        window would lengthen the block. So does one the latest model health
+        probe found DOWN (``model_health.is_down``), so a user does not wait
+        out its timeout before the fallback answers.
         """
         candidates: list[str] = []
         for name in self._requested_names(llm_type):
@@ -861,7 +864,7 @@ class LLMManager:
             name
             for name in candidates
             if name != LLMType.Fallback.value
-            and not (fallback_configured and self._health.is_rate_limited(name))
+            and not (fallback_configured and self._kept_out(name))
         ]
         # Stable sort: closed circuits keep their configured order and open ones
         # sink to the back. When every candidate is open they all compare equal
@@ -894,13 +897,17 @@ class LLMManager:
         raw = EVE_ENDPOINT_ORDER.split(",") if requested is None else [requested]
         return [name for name in (canonical_llm_type(n.strip()) for n in raw) if name]
 
+    def _kept_out(self, name: str) -> bool:
+        """True when a rate limit window holds *name* (calling it would lengthen
+        the block) or the latest model health probe found it DOWN."""
+        return self._health.is_rate_limited(name) or model_health.is_down(name)
+
     def _skips_rate_limited(self, name: str) -> bool:
-        """True when *name* must leave the chain: a rate limit window keeps it
-        out and the fallback model can answer instead. Calling it inside its
-        window would lengthen the block."""
+        """True when *name* must leave the chain: it is kept out
+        (:meth:`_kept_out`) and the fallback model can answer instead."""
         return (
             name != LLMType.Fallback.value
-            and self._health.is_rate_limited(name)
+            and self._kept_out(name)
             and self._is_configured(LLMType.Fallback.value)
         )
 

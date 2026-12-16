@@ -4,6 +4,7 @@ import logging
 from motor.motor_asyncio import AsyncIOMotorCollection
 from pymongo.errors import OperationFailure
 
+from src.config import MODEL_HEALTH_RETENTION_DAYS
 from src.database.mongo import get_collection
 
 logger = logging.getLogger(__name__)
@@ -309,6 +310,21 @@ async def ensure_indexes() -> None:
         messages,
         [("attachments.image_id", 1)],
         name="messages_attachments_image_id",
+    )
+
+    # Model health history (src/services/model_health.py): the back office
+    # reads one model over a time range; rows expire after the retention.
+    model_health_checks = get_collection("model_health_checks")
+    await _create_index(
+        model_health_checks,
+        [("llm_type", 1), ("timestamp", 1)],
+        name="model_health_checks_type_timestamp",
+    )
+    await _create_index(
+        model_health_checks,
+        [("timestamp", 1)],
+        name="model_health_checks_ttl",
+        expireAfterSeconds=MODEL_HEALTH_RETENTION_DAYS * 24 * 3600,
     )
 
     logger.info(
