@@ -12,8 +12,9 @@ RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
 
 # Own layer so a new agents ref does not rebuild the requirements above it.
 # The ARG has to be a commit SHA or a tag. Docker caches this RUN on the ARG
-# text, so a branch name would keep serving a stale install. The default is
-# a commit on agents main. deploy-dev passes the same SHA.
+# text, so a branch name would keep serving a stale install. deploy-dev always
+# passes one: the current agents main SHA for dev, the agents.ref tag for a
+# release. The default below serves local builds only.
 ARG AGENTS_REF=e50e253ad2523e294b8c4dc4a1ad1709b40ea628
 RUN pip install --no-cache-dir "eve-esa-agents[deep] @ git+https://github.com/eve-esa/agents.git@${AGENTS_REF}"
 
