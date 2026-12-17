@@ -85,8 +85,14 @@ jobs:
           if [ -n "${AGENTS_REF}" ]; then
             REF="${AGENTS_REF}"
           else
-            # Same commit CI installs. See .github/workflows/ci.yml.
-            REF=e50e253ad2523e294b8c4dc4a1ad1709b40ea628
+            # Dev tracks agents main. Look up its current SHA on every build, so a
+            # backend push cannot put dev back on an old agents commit. CI does the
+            # same lookup. See .github/workflows/ci.yml.
+            REF="$(git ls-remote https://github.com/eve-esa/agents.git refs/heads/main | cut -f1)"
+            if ! [[ "${REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: could not resolve agents main to a SHA (got '${REF}')"
+              exit 1
+            fi
           fi
           if [ -z "${REF}" ]; then
             echo "ERROR: could not resolve an agents ref"
