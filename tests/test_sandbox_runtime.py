@@ -9,6 +9,7 @@ end on files under ``tmp_path``.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -33,6 +34,7 @@ pytestmark = pytest.mark.no_db
 
 ARN = "arn:aws:bedrock-agentcore:eu-west-1:123456789012:runtime/eve_sandbox-abc"
 FILEIO = Path(__file__).resolve().parents[1] / "infra/sandbox-runtime/sandboxd/eve_fileio.py"
+SANDBOXD = FILEIO.with_name("eve_sandboxd.py")
 
 
 def _client_error(code: str) -> ClientError:
@@ -494,3 +496,28 @@ def test_the_deep_graph_prompt_still_has_the_lines_the_runtime_replaces():
 
     assert "Amazon Linux" not in out
     assert "## Sandbox system" not in out, "a prompt line changed; update _CODE_INTERPRETER_LINES"
+
+
+# -- eve-sandboxd apt helper (image code, imported without running it) ---------
+
+
+def _sandboxd_module() -> Any:
+    spec = importlib.util.spec_from_file_location("eve_sandboxd_under_test", SANDBOXD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("name", ["cowsay", "gdal-bin", "g++", "libstdc++6", "python3.13", "r"])
+def test_the_apt_helper_accepts_package_names(name):
+    assert _sandboxd_module().PKG.match(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["-o", "--reinstall", "foo;id", "foo/bar", "foo=1.0", "foo:arm64", "./x.deb", "Foo", "python3-", "x-"],
+)
+def test_the_apt_helper_refuses_options_paths_and_removals(name):
+    # `apt-get install python3-` removes python3: a trailing hyphen is a removal.
+    assert not _sandboxd_module().PKG.match(name)
+

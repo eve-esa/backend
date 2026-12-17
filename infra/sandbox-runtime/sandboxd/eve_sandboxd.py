@@ -55,7 +55,8 @@ JAIL_ENV = {
     **{k: "http://127.0.0.1:3128" for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY")},
     "no_proxy": "localhost,127.0.0.1", "NO_PROXY": "localhost,127.0.0.1",
 }
-PKG = re.compile(r"^[a-z0-9][a-z0-9.+-]{0,99}$")
+# A Debian package name. Not ending in "-": `apt-get install foo-` removes foo.
+PKG = re.compile(r"^[a-z0-9](?:[a-z0-9.+-]{0,98}[a-z0-9.+])?$")
 _jail_lock = threading.Lock()
 _apt_lock = threading.Lock()
 _jail_pid = None
