@@ -4,6 +4,7 @@ import logging
 from motor.motor_asyncio import AsyncIOMotorCollection
 from pymongo.errors import OperationFailure
 
+from src.config import MODEL_HEALTH_RETENTION_DAYS
 from src.database.mongo import get_collection
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,9 @@ async def _create_index(collection: AsyncIOMotorCollection, keys, **kwargs) -> N
 
 
 _INDEX_NOT_FOUND = 27
+# create_index with a name that exists under other options (a changed TTL).
+_INDEX_OPTIONS_CONFLICT = 85
+MODEL_HEALTH_TTL_INDEX = "model_health_checks_ttl"
 _DUPLICATE_KEY_CODES = (11000, 11001)
 CUSTOM_MODEL_UNIQUE_INDEX = "user_custom_models_user_provider_model"
 LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX = "user_custom_models_user_display_name"
@@ -85,6 +89,66 @@ async def ensure_custom_model_unique_index(collection: AsyncIOMotorCollection) -
                 LEGACY_CUSTOM_MODEL_DISPLAY_NAME_INDEX,
                 exc.code,
             )
+
+
+async def ensure_ttl_index(
+    collection: AsyncIOMotorCollection, field: str, name: str, expire_after_s: int
+) -> None:
+    """A TTL index on *field* that follows *expire_after_s* when it changes.
+
+    create_index refuses a new expiry for an index that exists (code 85), and
+    that refusal must not stop startup: every worker would fail its boot. The
+    expiry is changed in place with collMod; if the server refuses that, the
+    index is dropped and built again. If that fails too, one WARNING and the
+    old expiry stays until the next startup.
+    """
+    try:
+        await _create_index(
+            collection, [(field, 1)], name=name, expireAfterSeconds=expire_after_s
+        )
+        return
+    except OperationFailure as exc:
+        # The text too: DocumentDB does not always answer with MongoDB's codes.
+        if (
+            exc.code != _INDEX_OPTIONS_CONFLICT
+            and "different options" not in str(exc).lower()
+        ):
+            logger.warning(
+                "ttl_index.build_failed index=%s code=%s action=startup goes on",
+                name,
+                exc.code,
+            )
+            return
+    try:
+        await collection.database.command(
+            "collMod",
+            collection.name,
+            index={"name": name, "expireAfterSeconds": expire_after_s},
+        )
+        logger.info("TTL index %s now expires after %ss", name, expire_after_s)
+        return
+    except OperationFailure as exc:
+        logger.info(
+            "TTL index %s: collMod refused (code=%s), rebuilding it", name, exc.code
+        )
+    try:
+        try:
+            await collection.drop_index(name)
+        except OperationFailure as exc:
+            # Another worker dropped it first.
+            if exc.code != _INDEX_NOT_FOUND and "not found" not in str(exc).lower():
+                raise
+        await _create_index(
+            collection, [(field, 1)], name=name, expireAfterSeconds=expire_after_s
+        )
+        logger.info("TTL index %s rebuilt, expires after %ss", name, expire_after_s)
+    except OperationFailure as exc:
+        logger.warning(
+            "ttl_index.update_failed index=%s code=%s "
+            "action=the old expiry stays, the next startup retries",
+            name,
+            exc.code,
+        )
 
 
 async def ensure_indexes() -> None:
@@ -309,6 +373,21 @@ async def ensure_indexes() -> None:
         messages,
         [("attachments.image_id", 1)],
         name="messages_attachments_image_id",
+    )
+
+    # Model health history (src/services/model_health.py): the back office
+    # reads one model over a time range; rows expire after the retention.
+    model_health_checks = get_collection("model_health_checks")
+    await _create_index(
+        model_health_checks,
+        [("llm_type", 1), ("timestamp", 1)],
+        name="model_health_checks_type_timestamp",
+    )
+    await ensure_ttl_index(
+        model_health_checks,
+        "timestamp",
+        MODEL_HEALTH_TTL_INDEX,
+        MODEL_HEALTH_RETENTION_DAYS * 24 * 3600,
     )
 
     logger.info(

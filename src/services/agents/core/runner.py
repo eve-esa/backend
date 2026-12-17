@@ -680,7 +680,8 @@ def _usage_row(
 
 def _endpoint_switch_frame(endpoint: Optional[Dict[str, Any]]) -> Optional[str]:
     """``model_fallback`` frame when the chain skipped the requested endpoint
-    because its circuit is open; None otherwise."""
+    because its circuit is open, or a model health probe found it DOWN
+    (``LLMManager.open_circuits`` lists both); None otherwise."""
     if not endpoint:
         return None
     requested = endpoint.get("requested")
@@ -1562,7 +1563,7 @@ async def _resolve_agentic_llm_client(
     circuit_open = manager.open_circuits(effective_type, chain)
     # resolve_chain has already sunk open circuits to the back, kept the
     # configured order when every one of them is open, and dropped an endpoint
-    # a 429 keeps out, so the head is the pick.
+    # a 429 keeps out or a model health probe found DOWN, so the head is the pick.
     candidate = chain[0]
     # client_for_candidate raises instead of quietly substituting Mistral, so
     # agentic_llm_resolved reports the endpoint that will actually be called.

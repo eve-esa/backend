@@ -353,6 +353,24 @@ def _configured_platform_rows(rows: list) -> list:
         return rows
 
 
+def _skipped_as_down(llm_type: str) -> bool:
+    """True when the chain would leave *llm_type* out as DOWN, so its entry is
+    unavailable. Asks the manager, so /models and routing agree: with no
+    fallback configured a DOWN model still answers. Listing models must not
+    fail over this: on any error the entry stays available.
+    """
+    # Late: generate_answer pulls in the whole pipeline.
+    from src.services.generate_answer import get_shared_llm_manager
+
+    try:
+        return get_shared_llm_manager().skips_down(llm_type)
+    except Exception:
+        logger.warning(
+            "Could not check model health, listing as available", exc_info=True
+        )
+        return False
+
+
 async def list_platform_models() -> List[PlatformModel]:
     catalog = await _load_catalog()
     transparent_jsc = _transparent_jsc_default()
@@ -362,6 +380,9 @@ async def list_platform_models() -> List[PlatformModel]:
     checked = _configured_platform_rows(
         [m for m in catalog.platform if m not in remapped]
     )
+    # The transparent default keeps answering through the rest of its chain when
+    # JSC is DOWN, so only entries whose own endpoint is the whole answer can be
+    # unavailable.
     models = [
         PlatformModel(
             id=model.id,
@@ -372,6 +393,7 @@ async def list_platform_models() -> List[PlatformModel]:
             ),
             display_name=model.display_name,
             description=model.description,
+            available=model in remapped or not _skipped_as_down(model.llm_type),
         )
         for model in catalog.platform
         if model in remapped or model in checked
@@ -387,6 +409,7 @@ async def list_platform_models() -> List[PlatformModel]:
                     "EVE instruction-tuned model served by the "
                     "Jülich Supercomputing Centre"
                 ),
+                available=not _skipped_as_down(JSC_LLM_TYPE),
             ),
         )
     return models

@@ -1,0 +1,402 @@
+"""Active health check of the models served by Blablador (flag FEATURE_MODEL_HEALTH).
+
+Every MODEL_HEALTH_INTERVAL_S (default 15 minutes) one worker of the whole
+deployment probes each configured Blablador model and stores the result:
+
+- ``model_health_checks``: one row per model and probe, the history the back
+  office charts. Rows expire after MODEL_HEALTH_RETENTION_DAYS.
+- ``model_status``: the latest result per model, ``_id`` the llm_type.
+
+One worker, not one per worker: the probe is claimed through a lease document
+in ``model_health_lease``, so N tasks with 2 workers each still send one probe
+per interval. Every worker re-reads ``model_status`` each minute into memory,
+which is what the synchronous chain resolution and ``/models`` read.
+
+A probe is two requests with the normal Blablador key (EVE_JSC_API_KEY):
+``GET /v1/models`` once, then a 1-token chat completion for each model the list
+contains. A model missing from the list is DOWN without being called. Each
+ping asks the breaker first (``EndpointHealth.admit``), like a user request: a
+model in a rate limit window is not probed (calling it would lengthen the
+block), and right after a window the ping goes out only if it wins the one
+fleet-wide probe lease, then closes the window when the model answers. A 429
+is recorded in the breaker and gives no result, and so does Blablador's
+``200 text/plain`` throttling answer. A DOWN stays until the next probe succeeds; a status older
+than two intervals plus five minutes is ignored, so a monitor that stopped
+never keeps a model out.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import time
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Set
+
+import httpx
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+from src import config
+from src.core.llm_health import EndpointRateLimited
+
+logger = logging.getLogger(__name__)
+
+CHECKS_COLLECTION = "model_health_checks"
+STATUS_COLLECTION = "model_status"
+LEASE_COLLECTION = "model_health_lease"
+_LEASE_ID = "probe"
+# How often each worker re-reads the status and tries the lease.
+REFRESH_S = 60.0
+# The lease ends this much before the next interval, so the next claim is not
+# lost to clock jitter between workers.
+_LEASE_SLACK_S = 30.0
+
+_PING_MESSAGES = [
+    {"role": "system", "content": "Answer with one word."},
+    {"role": "user", "content": "ping"},
+]
+
+
+@dataclass(frozen=True)
+class ModelStatus:
+    llm_type: str
+    model_name: str
+    ok: bool
+    checked_at: datetime
+    error: str = ""
+
+
+# llm_type -> latest status this worker has read or written.
+_status: Dict[str, ModelStatus] = {}
+_task: Optional[asyncio.Task] = None
+_worker_id = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def enabled() -> bool:
+    return bool(
+        config.FEATURE_MODEL_HEALTH
+        and config.EVE_JSC_BASE_URL
+        and config.EVE_JSC_API_KEY
+        and monitored_models()
+    )
+
+
+def monitored_models() -> Dict[str, str]:
+    """llm_type -> Blablador model name, for every configured Blablador model."""
+    models: Dict[str, str] = {}
+    if config.EVE_JSC_MODEL_NAME:
+        models["eve_jsc"] = config.EVE_JSC_MODEL_NAME
+    if config.JSC_LARGE_MODEL_NAME:
+        models["jsc_large"] = config.JSC_LARGE_MODEL_NAME
+    return models
+
+
+def stale_after() -> timedelta:
+    return timedelta(seconds=2 * config.MODEL_HEALTH_INTERVAL_S + 300)
+
+
+def is_down(llm_type: Optional[str], now: Optional[datetime] = None) -> bool:
+    """True when the latest probe of *llm_type* failed and is still current.
+
+    Synchronous and in memory: called from chain resolution on every request.
+    Unknown types, the flag off, and stale results all answer False. So does a
+    status about another model name: the configured alias changed since that
+    probe, and the new model must not inherit its verdict.
+    """
+    if not llm_type or not config.FEATURE_MODEL_HEALTH:
+        return False
+    status = _status.get(llm_type)
+    if status is None or status.ok:
+        return False
+    if status.model_name != monitored_models().get(llm_type):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - status.checked_at <= stale_after()
+
+
+def status_snapshot() -> Dict[str, ModelStatus]:
+    return dict(_status)
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _root() -> str:
+    root = config.EVE_JSC_BASE_URL.strip().rstrip("/")
+    if root.endswith("/chat/completions"):
+        root = root[: -len("/chat/completions")]
+    return root.rstrip("/")
+
+
+def _sanitize(exc: BaseException) -> str:
+    text = str(exc).replace("\n", " ") or type(exc).__name__
+    if config.EVE_JSC_API_KEY:
+        text = text.replace(config.EVE_JSC_API_KEY, "***")
+    return text[:300]
+
+
+async def _listed(client: httpx.AsyncClient, headers: Dict[str, str]) -> Optional[Set[str]]:
+    """Model ids Blablador lists now, or None when the list could not be read."""
+    try:
+        response = await client.get(f"{_root()}/models", headers=headers)
+        response.raise_for_status()
+        data = response.json().get("data")
+        if not isinstance(data, list):
+            return None
+        return {str(item.get("id")) for item in data if isinstance(item, dict)}
+    except Exception as exc:
+        logger.warning("Model health: /models failed: %s", _sanitize(exc))
+        return None
+
+
+def _row(llm_type: str, model_name: str, started: datetime, **fields: Any) -> Dict[str, Any]:
+    return {
+        "llm_type": llm_type,
+        "model_name": model_name,
+        "timestamp": started,
+        "ok": False,
+        "latency_ms": 0,
+        "status_code": None,
+        "error": "",
+        **fields,
+    }
+
+
+async def _probe_one(
+    client: httpx.AsyncClient,
+    headers: Dict[str, str],
+    llm_type: str,
+    model_name: str,
+    listed: Optional[Set[str]],
+    health: Any,
+) -> Optional[Dict[str, Any]]:
+    started = datetime.now(timezone.utc)
+    # Ask the breaker like any user request: inside a rate limit window it
+    # refuses, and right after one only the single fleet-wide probe may send.
+    # Sending beside that probe would be a second request into a block that
+    # Blablador lengthens for every request it receives.
+    permit = None
+    if health is not None:
+        try:
+            permit = health.admit(llm_type)
+        except EndpointRateLimited:
+            return None
+    if listed is not None and model_name not in listed:
+        if permit is not None:
+            # Nothing is sent: free the probe lease for the next request now.
+            health.release_probe(llm_type, permit)
+        return _row(
+            llm_type, model_name, started, error=f"'{model_name}' is not listed in /v1/models"
+        )
+    t0 = time.monotonic()
+    try:
+        response = await client.post(
+            f"{_root()}/chat/completions",
+            headers=headers,
+            json={
+                "model": model_name,
+                "messages": _PING_MESSAGES,
+                "temperature": 0,
+                "max_tokens": 1,
+            },
+        )
+    except Exception as exc:
+        latency = int(round((time.monotonic() - t0) * 1000))
+        return _row(llm_type, model_name, started, latency_ms=latency, error=_sanitize(exc))
+    latency = int(round((time.monotonic() - t0) * 1000))
+    if response.status_code == 429:
+        # The key is shared with user traffic: tell the breaker, so neither
+        # users nor the next probe send anything into the block.
+        if health is not None:
+            health.record_rate_limit(llm_type, response.headers.get("retry-after"))
+        logger.warning("Model health: %s rate limited, no result", llm_type)
+        return None
+    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if response.is_success and content_type == "text/plain":
+        # Blablador's throttling answer is a 200 text/plain body: the model is
+        # reachable but the key is held back, which says nothing about health.
+        logger.warning("Model health: %s throttled (200 text/plain), no result", llm_type)
+        return None
+    ok = False
+    error = f"HTTP {response.status_code}"
+    if response.is_success:
+        try:
+            body = response.json()
+            # The same test as the proxy's probe: a JSON object without "error".
+            ok = isinstance(body, dict) and "error" not in body
+            error = "" if ok else "unexpected response shape"
+        except ValueError:
+            error = "response is not JSON"
+    if ok and permit is not None and permit.probe:
+        # This ping was the one probe after a window, and the model answered.
+        health.close_rate_limit_window(llm_type, permit.started_at)
+    return _row(
+        llm_type,
+        model_name,
+        started,
+        ok=ok,
+        latency_ms=latency,
+        status_code=response.status_code,
+        error=error,
+    )
+
+
+async def probe_models(health: Any = None) -> List[Dict[str, Any]]:
+    """Probe every monitored model once. A row per model that got a verdict."""
+    models = monitored_models()
+    if not (config.EVE_JSC_BASE_URL and config.EVE_JSC_API_KEY and models):
+        return []
+    headers = {
+        "Authorization": f"Bearer {config.EVE_JSC_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    timeout = httpx.Timeout(config.MODEL_HEALTH_TIMEOUT_S)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        listed = await _listed(client, headers)
+        rows = await asyncio.gather(
+            *[
+                _probe_one(client, headers, llm_type, name, listed, health)
+                for llm_type, name in models.items()
+            ]
+        )
+    return [row for row in rows if row is not None]
+
+
+async def claim_probe(db: Any, now: Optional[datetime] = None) -> bool:
+    """Take the deployment-wide probe lease. True for exactly one worker per interval."""
+    now = now or datetime.now(timezone.utc)
+    until = now + timedelta(seconds=max(config.MODEL_HEALTH_INTERVAL_S - _LEASE_SLACK_S, 30))
+    try:
+        doc = await db[LEASE_COLLECTION].find_one_and_update(
+            {"_id": _LEASE_ID, "until": {"$lte": now}},
+            {"$set": {"until": until, "holder": _worker_id}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        # The lease exists and is still held: the upsert collided with it.
+        return False
+    return bool(doc and doc.get("holder") == _worker_id)
+
+
+async def store(db: Any, rows: List[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    await db[CHECKS_COLLECTION].insert_many([dict(row) for row in rows])
+    for row in rows:
+        update: Dict[str, Any] = {
+            "model_name": row["model_name"],
+            "ok": row["ok"],
+            "checked_at": row["timestamp"],
+            "latency_ms": row["latency_ms"],
+            "status_code": row["status_code"],
+            "error": row["error"],
+        }
+        if row["ok"]:
+            update["last_ok_at"] = row["timestamp"]
+        await db[STATUS_COLLECTION].update_one(
+            {"_id": row["llm_type"]}, {"$set": update}, upsert=True
+        )
+        _remember(row["llm_type"], row["model_name"], row["ok"], row["timestamp"], row["error"])
+
+
+def _remember(
+    llm_type: str,
+    model_name: str,
+    ok: bool,
+    checked_at: Any,
+    error: str,
+    into: Optional[Dict[str, ModelStatus]] = None,
+) -> None:
+    if not isinstance(checked_at, datetime):
+        return
+    (_status if into is None else into)[llm_type] = ModelStatus(
+        llm_type=llm_type,
+        model_name=model_name,
+        ok=ok,
+        checked_at=_as_utc(checked_at),
+        error=error,
+    )
+
+
+async def refresh(db: Any) -> None:
+    """Replace this worker's memory with ``model_status``.
+
+    Replace, not merge: a status deleted from the collection must stop
+    keeping its model out here too. Swapped in one step after the whole read,
+    so a read that fails half way leaves the previous statuses in place.
+    """
+    fresh: Dict[str, ModelStatus] = {}
+    async for doc in db[STATUS_COLLECTION].find({}):
+        _remember(
+            str(doc.get("_id")),
+            str(doc.get("model_name") or ""),
+            bool(doc.get("ok")),
+            doc.get("checked_at"),
+            str(doc.get("error") or ""),
+            into=fresh,
+        )
+    _status.clear()
+    _status.update(fresh)
+
+
+async def tick(db: Any, health: Any = None) -> None:
+    await refresh(db)
+    if await claim_probe(db):
+        rows = await probe_models(health)
+        await store(db, rows)
+        for row in rows:
+            if not row["ok"]:
+                logger.warning(
+                    "Model health: %s (%s) is DOWN: %s",
+                    row["llm_type"],
+                    row["model_name"],
+                    row["error"],
+                )
+
+
+async def _loop() -> None:
+    from src.database.mongo import get_database
+    from src.services.generate_answer import get_shared_llm_manager
+
+    while True:
+        try:
+            db = await get_database()
+            try:
+                health = get_shared_llm_manager()._health
+            except Exception:
+                health = None
+            await tick(db, health)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # the loop must outlive any one tick
+            logger.warning("Model health tick failed: %s", _sanitize(exc))
+        await asyncio.sleep(REFRESH_S)
+
+
+def start() -> None:
+    """Start this worker's loop when the flag is on. A second call does nothing."""
+    global _task
+    if not enabled():
+        return
+    if _task is not None and not _task.done():
+        return
+    _task = asyncio.create_task(_loop(), name="model-health")
+
+
+async def stop() -> None:
+    global _task
+    task, _task = _task, None
+    if task is None:
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
