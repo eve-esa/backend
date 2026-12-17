@@ -42,6 +42,11 @@ on:
         required: false
         type: string
         default: ""
+      deploy:
+        description: "Deploy the image to dev after the build. release.yml passes false: its image is for staging, and dev keeps tracking agents main."
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: deploy-dev
@@ -92,6 +97,11 @@ jobs:
             echo "ERROR: could not resolve an agents ref"
             exit 1
           fi
+          # The ref goes into an image tag below, and ECR tags allow only these characters.
+          if ! [[ "${REF}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: agents ref '${REF}' cannot be part of an image tag"
+            exit 1
+          fi
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
           echo "Installing eve-esa-agents @ ${REF}"
 
@@ -116,8 +126,13 @@ jobs:
           build-args: |
             GIT_SHA=${{ steps.meta.outputs.short-sha }}
             AGENTS_REF=${{ steps.agents.outputs.ref }}
+          # sha-<short>-agents-<ref> names the backend commit AND the agents code in the image.
+          # promote-staging.yml reads only that tag, with the agents.ref of the release, so a later
+          # build of the same commit with agents main cannot replace what staging receives. The
+          # plain sha-<short> tag moves to whichever build of the commit ran last.
           tags: |
             ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:sha-${{ steps.meta.outputs.short-sha }}
+            ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:sha-${{ steps.meta.outputs.short-sha }}-agents-${{ steps.agents.outputs.ref }}
             ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:latest
           provenance: false
           cache-from: type=gha
@@ -126,6 +141,8 @@ jobs:
   deploy:
     name: Deploy
     needs: build
+    # A push or a dispatch has no deploy input, which reads as null here, so it deploys.
+    if: ${{ inputs.deploy != false }}
     # The called workflow's job requests id-token; a caller job must grant at least that.
     permissions:
       id-token: write
