@@ -2,6 +2,10 @@
 # and deployed by digest: built once, never rebuilt. Same single-job shape as the production
 # promotion.
 #
+# Staging runs only released agents code. The source image is sha-<short>-agents-<agents.ref>,
+# with agents.ref read at the tag, and release.yml checked that it names an agents release. A
+# dev build of the same commit with agents main carries another tag, so it cannot be promoted.
+#
 # Dispatch only, and it must be dispatched at the tag. release.yml fires it automatically after
 # a release is cut; running it by hand is the break-glass path. The v* tag no longer triggers it
 # on push: release-please owns the tags now, and a tag pushed by hand would both desync
@@ -38,6 +42,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       short-sha: ${{ steps.sha.outputs.short }}
+      agents-ref: ${{ steps.agents.outputs.ref }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,6 +62,20 @@ jobs:
           echo "short=${SHA:0:7}" >> "$GITHUB_OUTPUT"
           echo "$VERSION is commit ${SHA:0:7}"
 
+      - name: Read the agents release at the tag
+        id: agents
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          REF=$(git show "${VERSION}:agents.ref" | tr -d '[:space:]')
+          if ! [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: agents.ref at $VERSION is '$REF', not an agents release tag"
+            exit 1
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "$VERSION installs agents $REF"
+
   promote:
     name: Promote and deploy
     needs: resolve
@@ -69,5 +88,5 @@ jobs:
       version: ${{ inputs.version }}
       promote: true
       promote-from-repository: esa-eve-dev-app-backend
-      promote-from-tag: sha-${{ needs.resolve.outputs.short-sha }}
+      promote-from-tag: sha-${{ needs.resolve.outputs.short-sha }}-agents-${{ needs.resolve.outputs.agents-ref }}
     secrets: inherit
