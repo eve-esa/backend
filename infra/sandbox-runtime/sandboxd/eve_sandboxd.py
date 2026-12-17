@@ -23,6 +23,7 @@ See jail/PLAN.md.
 """
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -183,12 +184,26 @@ def read_frames(stream):
             pass
 
 
+# S3 endpoints only: bucket.s3.<region>.amazonaws.com, s3.<region>.amazonaws.com,
+# bucket.s3.amazonaws.com, s3-accelerate and dualstack forms. Other AWS hosts
+# (EC2 public names included) are refused.
+_S3_HOST = re.compile(r"^(?:[a-z0-9][a-z0-9.-]{0,62}\.)?s3(?:[.-][a-z0-9-]+){0,3}\.amazonaws\.com$")
+
+
 def s3_target(url):
-    """(host, path?query) of a presigned S3 URL. Anything else is refused."""
+    """(host, path?query) of a presigned S3 URL. Anything else is refused.
+
+    The URL comes from the backend (only it can call eve-sandboxd), but this
+    process runs as root on the network that reaches the metadata service, so
+    the host must be an S3 endpoint and resolve to public addresses only.
+    """
     u = urllib.parse.urlsplit(str(url))
-    host = u.hostname or ""
-    if u.scheme != "https" or not host.endswith(".amazonaws.com") or u.port not in (None, 443) or u.username:
+    host = (u.hostname or "").lower()
+    if u.scheme != "https" or not _S3_HOST.match(host) or u.port not in (None, 443) or u.username or u.password:
         raise ValueError("not an https S3 URL")
+    addrs = {info[4][0] for info in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)}
+    if not addrs or not all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs):
+        raise ValueError("S3 host does not resolve to public addresses")
     return host, (u.path or "/") + ("?" + u.query if u.query else "")
 
 
