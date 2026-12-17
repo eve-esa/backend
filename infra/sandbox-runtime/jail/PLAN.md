@@ -123,7 +123,7 @@ Image `jailtest-3`. `eve-sandboxd` gained four file operations, modelled on Code
 - `fetch`: `eve-sandboxd` downloads presigned S3 GET URLs itself and writes the files as `sandbox`.
 - `push`: `eve-sandboxd` reads files as `sandbox` and uploads them to presigned S3 PUT URLs. It returns size and sha256.
 
-Reads and writes run in `eve_fileio.py` as user `sandbox`, with `O_NOFOLLOW` and regular files only. The S3 URL stays in `eve-sandboxd`'s memory: it is never in a command line, a log line or a file. Only `https://*.amazonaws.com` URLs are accepted.
+Reads and writes run in `eve_fileio.py` as user `sandbox`, with `O_NOFOLLOW` and regular files only. It runs inside the jail like a command: the jail has no PID namespace, so on the main network a process with the agent's uid could be taken over with `ptrace` or `/proc/<pid>/mem` wherever Yama does not forbid it. The S3 URL stays in `eve-sandboxd`'s memory: it is never in a command line, a log line or a file. Only `https://*.amazonaws.com` URLs are accepted.
 
 | Check | Result |
 |---|---|

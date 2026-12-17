@@ -9,7 +9,7 @@ The image's PID 1 is `eve-sandboxd`. The backend talks only to it, with `InvokeA
 | `Dockerfile` | The sandbox image (Ubuntu 26.04, linux/arm64) |
 | `requirements.txt` | Python packages in `/opt/venv` |
 | `sandboxd/eve_sandboxd.py` | PID 1: `/ping`, and the `exec`, `write_batch`, `read_batch`, `fetch`, `push`, `mark` and `token` operations on `/invocations`. Starts the jail, the proxy and the apt helper |
-| `sandboxd/eve_fileio.py` | File reads and writes, run as user `sandbox` with `O_NOFOLLOW` |
+| `sandboxd/eve_fileio.py` | File reads and writes, run as user `sandbox` inside the jail, with `O_NOFOLLOW` |
 | `sandboxd/eve_proxy.py` | Egress proxy (user `eveproxy`): public addresses only |
 | `sandboxd/eve_forwarder.py` | Inside the jail: `127.0.0.1:3128` to the proxy's unix socket |
 | `sandboxd/jailbin/` | `sudo`, `apt`, `apt-get` stand-ins and `eve-apt-install` |

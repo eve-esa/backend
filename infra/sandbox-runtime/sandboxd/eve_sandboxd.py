@@ -155,8 +155,16 @@ CHUNK = 1 << 20
 
 
 def fileio(mode):
-    """eve_fileio.py as user sandbox. Its argv holds only the mode."""
-    return subprocess.Popen(["runuser", "-u", USER, "--", "/usr/bin/python3", "-I", FILEIO, mode],
+    """eve_fileio.py as user sandbox, inside the session jail. Its argv holds only the mode.
+
+    The jail has no PID namespace, so the agent's code sees every process. On
+    the main network a process of user sandbox (same uid as the agent) could be
+    taken over with ptrace or /proc/<pid>/mem where the kernel allows it, and
+    reach the metadata service. In the jail it has no more reach than the agent.
+    """
+    pid = jail_pid()
+    return subprocess.Popen(["runuser", "-u", USER, "--", "nsenter", "-t", str(pid), "--user", "--net",
+                             "--preserve-credentials", "--", "/usr/bin/python3", "-I", FILEIO, mode],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 

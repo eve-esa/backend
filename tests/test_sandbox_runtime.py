@@ -565,3 +565,19 @@ def test_the_apt_helper_lets_apt_finish_when_the_caller_leaves(tmp_path, monkeyp
 
     assert started[0].returncode == 0, "apt was cut off by a closed pipe"
     assert marker.read_text() == "ok"
+
+
+def test_file_io_runs_inside_the_session_jail(monkeypatch):
+    # The agent shares eve_fileio's uid and sees every process: on the main
+    # network that process could be taken over to reach the metadata service.
+    sandboxd = _sandboxd_module()
+    argv: list[Any] = []
+    monkeypatch.setattr(sandboxd, "jail_pid", lambda: 4242)
+    monkeypatch.setattr(sandboxd.subprocess, "Popen", lambda args, **_kw: argv.append(args))
+
+    sandboxd.fileio("read")
+
+    jail = ["nsenter", "-t", "4242", "--user", "--net", "--preserve-credentials", "--"]
+    assert argv[0][:4] == ["runuser", "-u", "sandbox", "--"]
+    assert argv[0][4:11] == jail
+    assert argv[0][11:] == ["/usr/bin/python3", "-I", sandboxd.FILEIO, "read"]
