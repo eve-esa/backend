@@ -25,7 +25,8 @@ def test_human_message_lists_the_attached_paths():
     assert messages[-1].content == (
         "What is in this image?\n\n"
         "## Attached files\n"
-        "The user attached the following files:\n"
+        "The user attached the following files. They are in the sandbox. Before you "
+        "answer about a file's contents, open it yourself with read_file:\n"
         "/artifacts/a1/scoring.png\n"
         "/artifacts/a2/notes.csv"
     )

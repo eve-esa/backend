@@ -1398,6 +1398,41 @@ def _wrap_leading_path(
     return wrapped
 
 
+def _explain_large_pdfs(backend: Any) -> None:
+    """Add how to extract the text when a PDF is refused for its size.
+
+    Both forms are wrapped: the agent reads with ``aread``, which does not go
+    through ``read``.
+    """
+
+    def explained(file_path: Any, result: Any) -> Any:
+        error = getattr(result, "error", None)
+        if (
+            isinstance(error, str)
+            and "exceeds maximum preview size" in error
+            and str(file_path).lower().endswith(".pdf")
+        ):
+            from src.services.agents.core.image_notice import large_pdf_error
+
+            result.error = large_pdf_error(file_path, error)
+        return result
+
+    read = getattr(backend, "read", None)
+    if read is not None:
+
+        def read_file(file_path: str, *args: Any, **kwargs: Any):
+            return explained(file_path, read(file_path, *args, **kwargs))
+
+        backend.read = read_file
+    aread = getattr(backend, "aread", None)
+    if aread is not None:
+
+        async def aread_file(file_path: str, *args: Any, **kwargs: Any):
+            return explained(file_path, await aread(file_path, *args, **kwargs))
+
+        backend.aread = aread_file
+
+
 def workspace_shell_command(command: str, workspace_dir: Optional[str]) -> str:
     """Run a model command in its own shell from the workspace directory.
 
@@ -1523,6 +1558,7 @@ def prepare_workspace_layout(backend: Any) -> Any:
                 name,
                 _wrap_leading_path(method, session_cwd, index, keyword),
             )
+    _explain_large_pdfs(backend)
     if workspace_dir and workspace_dir != _VIRTUAL_WORKSPACE:
         _wrap_text_paths(backend, workspace_dir)
         _mark_tool_commands(backend)

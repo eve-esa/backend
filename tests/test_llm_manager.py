@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from src.config import EVE_JSC_TIMEOUT, MAIN_MODEL_TIMEOUT
@@ -36,7 +38,7 @@ def test_build_custom_client_does_not_change_selected_llm_type(monkeypatch):
 
     monkeypatch.setattr(
         "src.core.llm_manager.ReasoningChatOpenAI",
-        lambda **kwargs: object(),
+        lambda **kwargs: SimpleNamespace(profile=None),
     )
 
     manager.build_custom_client(

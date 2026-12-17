@@ -48,6 +48,7 @@ from src.core.llm_health import (
     is_endpoint_failure,
     retry_after_header,
 )
+from src.services import model_health
 from src.services.image_catalog import append_image_context
 from src.utils.helpers import (
     str_token_counter,
@@ -58,8 +59,19 @@ from src.utils.template_loader import format_template, get_template
 logger = logging.getLogger(__name__)
 
 
+# No chat completions endpoint EVE calls takes a PDF, audio or video part in a
+# tool message: Mistral answers 422 and EVE-Instruct 501, which ends the turn.
+# With these fields deepagents sends a text notice in place of the file.
+NO_FILE_PARTS = {
+    "pdf_inputs": False,
+    "pdf_tool_message": False,
+    "audio_inputs": False,
+    "video_inputs": False,
+}
+
+
 def platform_model_profile(model_name: Optional[str]) -> Dict[str, bool]:
-    """The image fields of a platform client's LangChain ``profile``.
+    """The input fields of a platform client's LangChain ``profile``.
 
     deepagents' ``UnsupportedContentMiddleware`` reads them: when they are
     False, an image that ``read_file`` returns reaches the model as a text
@@ -67,11 +79,12 @@ def platform_model_profile(model_name: Optional[str]) -> Dict[str, bool]:
     the model as an ``image_url`` part, which EVE-Instruct refuses with a 400,
     and the retry after it says only "Unsupported content", which the model
     answered with an invented description. A model listed in
-    ``IMAGE_INPUT_MODEL_NAMES`` keeps the image.
+    ``IMAGE_INPUT_MODEL_NAMES`` keeps the image. No model gets a PDF, audio or
+    video file (``NO_FILE_PARTS``).
     """
     listed = {name.strip() for name in IMAGE_INPUT_MODEL_NAMES.split(",") if name.strip()}
     accepts = bool(model_name) and model_name in listed
-    return {"image_inputs": accepts, "image_tool_message": accepts}
+    return {"image_inputs": accepts, "image_tool_message": accepts, **NO_FILE_PARTS}
 
 
 class LLMType(Enum):
@@ -779,7 +792,7 @@ class LLMManager:
         ``temperature`` is ``CUSTOM_MODEL_TEMPERATURE``, except for the
         providers that refuse it (``custom_model_temperature``).
         """
-        return ReasoningChatOpenAI(
+        client = ReasoningChatOpenAI(
             api_key=api_key,
             base_url=base_url.rstrip("/"),
             model=model_name,
@@ -787,6 +800,8 @@ class LLMManager:
             timeout=MODEL_TIMEOUT,
             max_retries=0,
         )
+        client.profile = {**(client.profile or {}), **NO_FILE_PARTS}
+        return client
 
     def _is_configured(self, llm_type: str) -> bool:
         """True when this endpoint has both a base URL and a key.
@@ -824,7 +839,9 @@ class LLMManager:
         chain with nothing but open circuits still answers. An endpoint a 429
         keeps out (``is_rate_limited``) drops out instead, explicit requests
         included, whenever something else can answer: calling it inside its
-        window would lengthen the block.
+        window would lengthen the block. So does one the latest model health
+        probe found DOWN (``model_health.is_down``), so a user does not wait
+        out its timeout before the fallback answers.
         """
         candidates: list[str] = []
         for name in self._requested_names(llm_type):
@@ -847,7 +864,7 @@ class LLMManager:
             name
             for name in candidates
             if name != LLMType.Fallback.value
-            and not (fallback_configured and self._health.is_rate_limited(name))
+            and not (fallback_configured and self._kept_out(name))
         ]
         # Stable sort: closed circuits keep their configured order and open ones
         # sink to the back. When every candidate is open they all compare equal
@@ -864,13 +881,21 @@ class LLMManager:
     def open_circuits(self, llm_type: Optional[str], chain: list[str]) -> list[str]:
         """Endpoints of this request whose circuit is open, for metadata.
 
-        The chain's own, then the requested ones a 429 took out of it.
+        The chain's own, then the requested ones :meth:`_kept_out` took out of
+        it: a 429 window, or a model health probe that found the model DOWN.
+        A DOWN model has no open circuit, but the user still has to be told
+        the answer comes from another model (the ``model_fallback`` frame).
         """
-        names = list(chain)
+        names = [name for name in chain if self._health.is_open(name)]
         for name in self._requested_names(llm_type):
-            if name not in names and self._health.is_rate_limited(name):
+            if (
+                name not in chain
+                and name not in names
+                and self._is_configured(name)
+                and self._skips_rate_limited(name)
+            ):
                 names.append(name)
-        return [name for name in names if self._health.is_open(name)]
+        return names
 
     def _requested_names(self, llm_type: Optional[str]) -> list[str]:
         """The endpoints a request names, canonical, in order: the explicit one,
@@ -880,13 +905,29 @@ class LLMManager:
         raw = EVE_ENDPOINT_ORDER.split(",") if requested is None else [requested]
         return [name for name in (canonical_llm_type(n.strip()) for n in raw) if name]
 
+    def _kept_out(self, name: str) -> bool:
+        """True when a rate limit window holds *name* (calling it would lengthen
+        the block) or the latest model health probe found it DOWN."""
+        return self._health.is_rate_limited(name) or model_health.is_down(name)
+
     def _skips_rate_limited(self, name: str) -> bool:
-        """True when *name* must leave the chain: a rate limit window keeps it
-        out and the fallback model can answer instead. Calling it inside its
-        window would lengthen the block."""
+        """True when *name* must leave the chain: it is kept out
+        (:meth:`_kept_out`) and the fallback model can answer instead."""
         return (
             name != LLMType.Fallback.value
-            and self._health.is_rate_limited(name)
+            and self._kept_out(name)
+            and self._is_configured(LLMType.Fallback.value)
+        )
+
+    def skips_down(self, llm_type: str) -> bool:
+        """True when the chain leaves *llm_type* out because the latest model
+        health probe found it DOWN. With no fallback configured a DOWN model
+        stays in the chain and still answers, so this is False."""
+        name = canonical_llm_type(llm_type) or ""
+        return (
+            bool(name)
+            and name != LLMType.Fallback.value
+            and model_health.is_down(name)
             and self._is_configured(LLMType.Fallback.value)
         )
 

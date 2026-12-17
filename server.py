@@ -42,6 +42,7 @@ from src.routers import (
 )
 from src.routers.mcp_proxy import MCPProxyDispatcher, shutdown_mcp_proxy_lifespans
 from src.services.rerank import aclose_rerank_clients
+from src.services import model_health
 from src.services.account_notifications import mail_template_store
 from src.core.vector_store_manager import aclose_qdrant_read_clients
 from src.services.request_rate_limiter import (
@@ -159,6 +160,10 @@ def create_app(debug=False, **kwargs):
         except Exception:
             logging.exception("Sandbox reaper failed to start")
         try:
+            model_health.start()
+        except Exception:
+            logging.exception("Model health check failed to start")
+        try:
             # Waits for the first pack at most 5 s; mail uses the bundled copy until then.
             await mail_template_store.start()
         except Exception:
@@ -175,6 +180,10 @@ def create_app(debug=False, **kwargs):
                 await stop_sandbox_reaper()
             except Exception:
                 logging.exception("Sandbox reaper shutdown failed")
+            try:
+                await model_health.stop()
+            except Exception:
+                logging.exception("Model health check shutdown failed")
             try:
                 await stop_request_rate_limiter_warm_up(app.state.rate_limit_warm_up)
             except Exception as exc:

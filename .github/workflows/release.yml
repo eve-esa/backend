@@ -61,6 +61,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Staging runs only released agents code: agents.ref must name an agents release tag.
       - name: Read agents.ref
         id: pin
         run: |
@@ -68,6 +69,14 @@ jobs:
           REF=$(tr -d '[:space:]' < agents.ref)
           if [ -z "$REF" ]; then
             echo "ERROR: agents.ref is empty"
+            exit 1
+          fi
+          if ! [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: agents.ref is '$REF', not an agents release tag such as v0.5.7"
+            exit 1
+          fi
+          if [ -z "$(git ls-remote --tags https://github.com/eve-esa/agents.git "refs/tags/$REF")" ]; then
+            echo "ERROR: eve-esa/agents has no tag $REF"
             exit 1
           fi
           echo "ref=${REF}" >> "$GITHUB_OUTPUT"
@@ -78,6 +87,8 @@ jobs:
   # tagged commit's short SHA, so that image has to exist first. Calling the build here rather
   # than widening the path filter keeps the ordering deterministic: widening it would start the
   # build and this workflow on the same push, racing each other.
+  # deploy: false. The image is for staging. Dev keeps tracking agents main, so it is not put
+  # back on the agents release.
   deploy-dev:
     name: Build the release commit
     needs: [release-please, agents-ref]
@@ -88,6 +99,7 @@ jobs:
     uses: ./.github/workflows/deploy-dev.yml
     with:
       agents-ref: ${{ needs.agents-ref.outputs.ref }}
+      deploy: false
     secrets: inherit
 
   # Dispatched rather than called. A reusable-workflow call would run under this workflow's ref,

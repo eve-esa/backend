@@ -126,13 +126,16 @@ jobs:
           pip install -r requirements-dev.txt
 
       # eve-esa-agents is not in requirements.txt. The image installs it from
-      # AGENTS_REF. The suite imports it at collection, so CI installs the same
-      # commit the image defaults to.
+      # AGENTS_REF. The suite imports it at collection, so CI installs the
+      # current agents main, the same lookup deploy-dev makes for the dev image.
       - name: Install eve-esa-agents
         run: |
           set -euo pipefail
-          # A commit on agents main (summarization, structured tool history).
-          REF=e50e253ad2523e294b8c4dc4a1ad1709b40ea628
+          REF="$(git ls-remote https://github.com/eve-esa/agents.git refs/heads/main | cut -f1)"
+          if ! [[ "${REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: could not resolve agents main to a SHA (got '${REF}')"
+            exit 1
+          fi
           echo "Installing eve-esa-agents @ ${REF}"
           pip install "eve-esa-agents[deep] @ git+https://github.com/eve-esa/agents.git@${REF}"
 

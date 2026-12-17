@@ -9,6 +9,9 @@ class PlatformModel(BaseModel):
     llm_type: str
     display_name: str
     description: Optional[str] = None
+    # False while the latest model health probe found the only endpoint of this
+    # entry DOWN (flag FEATURE_MODEL_HEALTH). Clients treat a missing field as True.
+    available: bool = True
 
 
 class ProviderCatalogModelPublic(BaseModel):
