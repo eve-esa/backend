@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from src.core.llm_health import EndpointHealth
 from src.core.llm_manager import LLMManager
@@ -157,6 +157,196 @@ async def test_one_probe_per_interval_across_workers(monkeypatch):
     assert await model_health.claim_probe(db, now=NOW + timedelta(minutes=15))
 
 
+def test_a_status_about_another_model_name_is_ignored(monkeypatch):
+    _down(at=datetime.now(timezone.utc))
+    monkeypatch.setattr("src.config.EVE_JSC_MODEL_NAME", "alias-eve-v2")
+    assert not model_health.is_down("eve_jsc")
+
+
+def test_a_down_explicit_request_is_reported_for_the_fallback_frame(monkeypatch):
+    manager = _chain_manager(monkeypatch, {"eve_jsc", "main", "fallback"})
+    _down(at=datetime.now(timezone.utc))
+    assert manager.open_circuits("eve_jsc", ["fallback"]) == ["eve_jsc"]
+    assert manager.open_circuits(None, ["main", "fallback"]) == ["eve_jsc"]
+
+
+def test_a_down_model_that_still_answers_is_not_reported(monkeypatch):
+    manager = _chain_manager(monkeypatch, {"eve_jsc"})
+    _down(at=datetime.now(timezone.utc))
+    chain = manager.resolve_chain("eve_jsc")
+    assert chain == ["eve_jsc"]
+    assert manager.open_circuits("eve_jsc", chain) == []
+
+
+async def test_a_down_explicit_request_sends_the_model_fallback_frame(monkeypatch):
+    import json
+
+    from src.schemas.generation_request import GenerationRequest
+    from src.services.agents.core import runner as runner_module
+
+    manager = _chain_manager(monkeypatch, {"eve_jsc", "main", "fallback"})
+    monkeypatch.setattr(manager, "_get_fallback_llm", lambda: "fallback-client")
+    monkeypatch.setattr(
+        manager, "_get_eve_jsc_llm", lambda: pytest.fail("DOWN model client built")
+    )
+    monkeypatch.setattr(runner_module, "get_shared_llm_manager", lambda: manager)
+    _down(at=datetime.now(timezone.utc))
+
+    llm, meta = await runner_module._resolve_agentic_llm_client(
+        GenerationRequest(query="q", llm_type="eve_jsc"), user_id="u1"
+    )
+
+    assert llm == "fallback-client"
+    frame = runner_module._endpoint_switch_frame(meta["endpoint"])
+    assert frame is not None
+    assert json.loads(frame.removeprefix("data: ")) == {
+        "type": "model_fallback",
+        "from": "eve_jsc",
+        "to": "fallback",
+        "reason": "circuit_open",
+    }
+
+
+class _Collection:
+    def __init__(self):
+        self.docs = {}
+        self.rows = []
+
+    async def insert_many(self, rows):
+        self.rows.extend(rows)
+
+    async def update_one(self, flt, update, upsert=False):
+        doc = self.docs.setdefault(flt["_id"], {"_id": flt["_id"]})
+        doc.update(update["$set"])
+
+    def find(self, flt):
+        docs = list(self.docs.values())
+
+        async def iterate():
+            for doc in docs:
+                yield dict(doc)
+
+        return iterate()
+
+
+class _Db(dict):
+    def __init__(self):
+        super().__init__(
+            {
+                model_health.LEASE_COLLECTION: _Lease(),
+                model_health.CHECKS_COLLECTION: _Collection(),
+                model_health.STATUS_COLLECTION: _Collection(),
+            }
+        )
+
+
+async def test_a_probe_reaches_a_second_worker_through_the_database(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200, json={"data": [{"id": "alias-eve"}, {"id": "alias-mistral-large"}]}
+            )
+        if b"alias-eve" in request.content and b"large" not in request.content:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, json={"choices": [{}]})
+
+    _mock_http(monkeypatch, handler)
+    db = _Db()
+
+    monkeypatch.setattr(model_health, "_worker_id", "worker-a")
+    await model_health.tick(db)
+    assert model_health.is_down("eve_jsc") and not model_health.is_down("jsc_large")
+    status = db[model_health.STATUS_COLLECTION].docs
+    assert "last_ok_at" in status["jsc_large"] and "last_ok_at" not in status["eve_jsc"]
+    assert len(db[model_health.CHECKS_COLLECTION].rows) == 2
+
+    # Another worker: nothing in memory, the lease held, so it only reads.
+    model_health._status.clear()
+    monkeypatch.setattr(model_health, "_worker_id", "worker-b")
+    probes = len(calls)
+    await model_health.tick(db)
+    assert len(calls) == probes
+    assert model_health.is_down("eve_jsc") and not model_health.is_down("jsc_large")
+    assert model_health.status_snapshot()["eve_jsc"].error == "HTTP 503"
+
+    # A status deleted from the database stops keeping the model out.
+    del db[model_health.STATUS_COLLECTION].docs["eve_jsc"]
+    await model_health.tick(db)
+    assert not model_health.is_down("eve_jsc")
+
+
+class _IndexedCollection:
+    name = "model_health_checks"
+
+    def __init__(self, create_errors=(), coll_mod_error=None):
+        self.create_errors = list(create_errors)
+        self.coll_mod_error = coll_mod_error
+        self.calls = []
+        collection = self
+
+        class _Database:
+            async def command(self, *args, **kwargs):
+                collection.calls.append(("collMod", args, kwargs))
+                if collection.coll_mod_error is not None:
+                    raise collection.coll_mod_error
+
+        self.database = _Database()
+
+    async def create_index(self, keys, **kwargs):
+        self.calls.append(("create_index", kwargs["expireAfterSeconds"]))
+        if self.create_errors:
+            raise self.create_errors.pop(0)
+
+    async def drop_index(self, name):
+        self.calls.append(("drop_index", name))
+
+
+def _conflict():
+    return OperationFailure("Index already exists with different options", code=85)
+
+
+async def test_a_changed_ttl_is_updated_in_place():
+    from src.database.indexes import ensure_ttl_index
+
+    collection = _IndexedCollection(create_errors=[_conflict()])
+    await ensure_ttl_index(collection, "timestamp", "model_health_checks_ttl", 86400)
+    assert collection.calls[-1] == (
+        "collMod",
+        ("collMod", "model_health_checks"),
+        {"index": {"name": "model_health_checks_ttl", "expireAfterSeconds": 86400}},
+    )
+
+
+async def test_a_changed_ttl_is_rebuilt_when_coll_mod_is_refused():
+    from src.database.indexes import ensure_ttl_index
+
+    collection = _IndexedCollection(
+        create_errors=[_conflict()],
+        coll_mod_error=OperationFailure("not supported", code=303),
+    )
+    await ensure_ttl_index(collection, "timestamp", "model_health_checks_ttl", 86400)
+    assert [call[0] for call in collection.calls] == [
+        "create_index",
+        "collMod",
+        "drop_index",
+        "create_index",
+    ]
+
+
+async def test_a_ttl_that_cannot_change_never_stops_startup():
+    from src.database.indexes import ensure_ttl_index
+
+    collection = _IndexedCollection(
+        create_errors=[_conflict(), OperationFailure("still conflicting", code=85)],
+        coll_mod_error=OperationFailure("not supported", code=303),
+    )
+    await ensure_ttl_index(collection, "timestamp", "model_health_checks_ttl", 86400)
+    assert [call[0] for call in collection.calls][-1] == "create_index"
+
+
 async def test_platform_models_mark_only_jsc_only_entries(monkeypatch):
     from src.services import provider_catalog
     from src.services.provider_catalog import CatalogPlatformModel, LoadedCatalog
@@ -178,11 +368,141 @@ async def test_platform_models_mark_only_jsc_only_entries(monkeypatch):
     monkeypatch.setattr(provider_catalog, "_transparent_jsc_default", lambda: True)
     monkeypatch.setattr(provider_catalog, "_should_inject_jsc", lambda _: False)
     monkeypatch.setattr(provider_catalog, "_configured_platform_rows", lambda rows: rows)
+    configured = {"eve_jsc", "jsc_large", "main", "fallback"}
+    manager = _chain_manager(monkeypatch, configured)
+    monkeypatch.setattr(
+        "src.services.generate_answer.get_shared_llm_manager", lambda: manager
+    )
     now = datetime.now(timezone.utc)
     _down("eve_jsc", at=now)
-    _down("jsc_large", at=now)
+    model_health._remember("jsc_large", "alias-mistral-large", False, now, "HTTP 503")
 
     models = {m.id: m for m in await provider_catalog.list_platform_models()}
     # The default answers through the rest of its chain, so it stays.
     assert models["eve"].available and models["eve"].llm_type == "eve_jsc"
     assert not models["large"].available
+
+    # Without a fallback the chain keeps a DOWN model, and it still answers.
+    configured.discard("fallback")
+    models = {m.id: m for m in await provider_catalog.list_platform_models()}
+    assert models["large"].available
+
+
+async def test_listing_models_survives_a_broken_manager(monkeypatch):
+    from src.services import provider_catalog
+
+    def broken():
+        raise RuntimeError("no manager")
+
+    monkeypatch.setattr("src.services.generate_answer.get_shared_llm_manager", broken)
+    model_health._remember(
+        "jsc_large", "alias-mistral-large", False, datetime.now(timezone.utc), "x"
+    )
+    assert provider_catalog._skipped_as_down("jsc_large") is False
+
+
+class _Wall:
+    """A wall clock the test moves by hand."""
+
+    def __init__(self, now: float = 1_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _health_after_a_window(wall: _Wall) -> EndpointHealth:
+    """A breaker whose 60 s rate limit window on eve_jsc has just ended."""
+    health = EndpointHealth(120, wall_clock=wall)
+    health.record_rate_limit("eve_jsc", "60")
+    wall.now += 61
+    return health
+
+
+def _only_eve(monkeypatch):
+    monkeypatch.setattr("src.config.JSC_LARGE_MODEL_NAME", "")
+
+
+async def test_after_a_window_the_ping_is_the_one_probe_and_closes_it(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "alias-eve"}]})
+        return httpx.Response(200, json={"choices": [{}]})
+
+    _mock_http(monkeypatch, handler)
+    _only_eve(monkeypatch)
+    wall = _Wall()
+    health = _health_after_a_window(wall)
+
+    (row,) = await model_health.probe_models(health)
+
+    assert row["ok"]
+    # The window is closed: the next request is an ordinary one, not a probe.
+    assert not health.admit("eve_jsc").probe
+
+
+async def test_no_ping_while_another_request_holds_the_probe_lease(monkeypatch):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "alias-eve"}]})
+        return httpx.Response(200, json={"choices": [{}]})
+
+    _mock_http(monkeypatch, handler)
+    _only_eve(monkeypatch)
+    wall = _Wall()
+    health = _health_after_a_window(wall)
+    # A user request took the one probe after the window.
+    assert health.admit("eve_jsc").probe
+
+    assert await model_health.probe_models(health) == []
+    assert calls == ["/v1/models"]
+
+
+async def test_an_unlisted_model_gives_the_probe_lease_back(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": []})
+
+    _mock_http(monkeypatch, handler)
+    _only_eve(monkeypatch)
+    wall = _Wall()
+    health = _health_after_a_window(wall)
+
+    (row,) = await model_health.probe_models(health)
+
+    assert not row["ok"] and "not listed" in row["error"]
+    # Nothing was sent, so the lease is free: the next request may probe now.
+    assert health.admit("eve_jsc").probe
+
+
+async def test_a_throttling_answer_gives_no_verdict_and_keeps_the_window(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "alias-eve"}]})
+        return httpx.Response(
+            200, text="Too many requests", headers={"content-type": "text/plain"}
+        )
+
+    _mock_http(monkeypatch, handler)
+    _only_eve(monkeypatch)
+    wall = _Wall()
+    health = _health_after_a_window(wall)
+
+    assert await model_health.probe_models(health) == []
+    # Not closed: the lease this ping took is still held.
+    with pytest.raises(model_health.EndpointRateLimited):
+        health.admit("eve_jsc")
+
+
+async def test_a_json_error_body_is_down(monkeypatch):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "alias-eve"}]})
+        return httpx.Response(200, json={"error": {"message": "model not loaded"}})
+
+    _mock_http(monkeypatch, handler)
+    _only_eve(monkeypatch)
+    (row,) = await model_health.probe_models(EndpointHealth(120))
+    assert not row["ok"] and row["status_code"] == 200

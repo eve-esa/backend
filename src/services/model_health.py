@@ -14,10 +14,13 @@ which is what the synchronous chain resolution and ``/models`` read.
 
 A probe is two requests with the normal Blablador key (EVE_JSC_API_KEY):
 ``GET /v1/models`` once, then a 1-token chat completion for each model the list
-contains. A model missing from the list is DOWN without being called. A model
-the breaker holds in a rate limit window is not probed at all (calling it
-would lengthen the block), and a 429 on the probe is recorded in the breaker
-and gives no result. A DOWN stays until the next probe succeeds; a status older
+contains. A model missing from the list is DOWN without being called. Each
+ping asks the breaker first (``EndpointHealth.admit``), like a user request: a
+model in a rate limit window is not probed (calling it would lengthen the
+block), and right after a window the ping goes out only if it wins the one
+fleet-wide probe lease, then closes the window when the model answers. A 429
+is recorded in the breaker and gives no result, and so does Blablador's
+``200 text/plain`` throttling answer. A DOWN stays until the next probe succeeds; a status older
 than two intervals plus five minutes is ignored, so a monitor that stopped
 never keeps a model out.
 """
@@ -39,6 +42,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from src import config
+from src.core.llm_health import EndpointRateLimited
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +104,16 @@ def is_down(llm_type: Optional[str], now: Optional[datetime] = None) -> bool:
     """True when the latest probe of *llm_type* failed and is still current.
 
     Synchronous and in memory: called from chain resolution on every request.
-    Unknown types, the flag off, and stale results all answer False.
+    Unknown types, the flag off, and stale results all answer False. So does a
+    status about another model name: the configured alias changed since that
+    probe, and the new model must not inherit its verdict.
     """
     if not llm_type or not config.FEATURE_MODEL_HEALTH:
         return False
     status = _status.get(llm_type)
     if status is None or status.ok:
+        return False
+    if status.model_name != monitored_models().get(llm_type):
         return False
     now = now or datetime.now(timezone.utc)
     return now - status.checked_at <= stale_after()
@@ -171,9 +179,20 @@ async def _probe_one(
     health: Any,
 ) -> Optional[Dict[str, Any]]:
     started = datetime.now(timezone.utc)
-    if health is not None and health.is_rate_limited(llm_type):
-        return None
+    # Ask the breaker like any user request: inside a rate limit window it
+    # refuses, and right after one only the single fleet-wide probe may send.
+    # Sending beside that probe would be a second request into a block that
+    # Blablador lengthens for every request it receives.
+    permit = None
+    if health is not None:
+        try:
+            permit = health.admit(llm_type)
+        except EndpointRateLimited:
+            return None
     if listed is not None and model_name not in listed:
+        if permit is not None:
+            # Nothing is sent: free the probe lease for the next request now.
+            health.release_probe(llm_type, permit)
         return _row(
             llm_type, model_name, started, error=f"'{model_name}' is not listed in /v1/models"
         )
@@ -200,14 +219,25 @@ async def _probe_one(
             health.record_rate_limit(llm_type, response.headers.get("retry-after"))
         logger.warning("Model health: %s rate limited, no result", llm_type)
         return None
+    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if response.is_success and content_type == "text/plain":
+        # Blablador's throttling answer is a 200 text/plain body: the model is
+        # reachable but the key is held back, which says nothing about health.
+        logger.warning("Model health: %s throttled (200 text/plain), no result", llm_type)
+        return None
     ok = False
     error = f"HTTP {response.status_code}"
     if response.is_success:
         try:
-            ok = isinstance(response.json(), dict)
+            body = response.json()
+            # The same test as the proxy's probe: a JSON object without "error".
+            ok = isinstance(body, dict) and "error" not in body
             error = "" if ok else "unexpected response shape"
         except ValueError:
             error = "response is not JSON"
+    if ok and permit is not None and permit.probe:
+        # This ping was the one probe after a window, and the model answered.
+        health.close_rate_limit_window(llm_type, permit.started_at)
     return _row(
         llm_type,
         model_name,
@@ -278,10 +308,17 @@ async def store(db: Any, rows: List[Dict[str, Any]]) -> None:
         _remember(row["llm_type"], row["model_name"], row["ok"], row["timestamp"], row["error"])
 
 
-def _remember(llm_type: str, model_name: str, ok: bool, checked_at: Any, error: str) -> None:
+def _remember(
+    llm_type: str,
+    model_name: str,
+    ok: bool,
+    checked_at: Any,
+    error: str,
+    into: Optional[Dict[str, ModelStatus]] = None,
+) -> None:
     if not isinstance(checked_at, datetime):
         return
-    _status[llm_type] = ModelStatus(
+    (_status if into is None else into)[llm_type] = ModelStatus(
         llm_type=llm_type,
         model_name=model_name,
         ok=ok,
@@ -291,7 +328,13 @@ def _remember(llm_type: str, model_name: str, ok: bool, checked_at: Any, error: 
 
 
 async def refresh(db: Any) -> None:
-    """Load ``model_status`` into this worker's memory."""
+    """Replace this worker's memory with ``model_status``.
+
+    Replace, not merge: a status deleted from the collection must stop
+    keeping its model out here too. Swapped in one step after the whole read,
+    so a read that fails half way leaves the previous statuses in place.
+    """
+    fresh: Dict[str, ModelStatus] = {}
     async for doc in db[STATUS_COLLECTION].find({}):
         _remember(
             str(doc.get("_id")),
@@ -299,7 +342,10 @@ async def refresh(db: Any) -> None:
             bool(doc.get("ok")),
             doc.get("checked_at"),
             str(doc.get("error") or ""),
+            into=fresh,
         )
+    _status.clear()
+    _status.update(fresh)
 
 
 async def tick(db: Any, health: Any = None) -> None:
