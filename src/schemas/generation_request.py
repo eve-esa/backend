@@ -141,6 +141,7 @@ class GenerationRequest(BaseModel):
     _skill_configs: List[Any] = PrivateAttr(default_factory=list)
     _mcp_proxy_bearer_token: Optional[str] = PrivateAttr(default=None)
     _resolved_custom_model: Any = PrivateAttr(default=None)
+    _platform_fallback_allowed: bool = PrivateAttr(default=True)
     _mcp_user_id: Optional[str] = PrivateAttr(default=None)
     _user_id: Optional[str] = PrivateAttr(default=None)
 
@@ -220,6 +221,15 @@ class GenerationRequest(BaseModel):
     @resolved_custom_model.setter
     def resolved_custom_model(self, value: Any) -> None:
         self._resolved_custom_model = value
+
+    @property
+    def platform_fallback_allowed(self) -> bool:
+        """False when the EVE fallback model must not answer for a custom model."""
+        return self._platform_fallback_allowed
+
+    @platform_fallback_allowed.setter
+    def platform_fallback_allowed(self, value: bool) -> None:
+        self._platform_fallback_allowed = value
 
     @property
     def mcp_user_id(self) -> Optional[str]:
