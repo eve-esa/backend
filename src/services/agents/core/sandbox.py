@@ -773,9 +773,10 @@ def _attach_runtime(record: dict[str, str]) -> SandboxSession:
     """Reconnect, and treat a replaced microVM as gone.
 
     A stopped session does not fail the next call: the service boots a new
-    microVM for the same id, with none of the files. eve-sandboxd draws a new
-    boot token there, and a different token is how that shows (the kernel
-    ``boot_id`` repeats across microVMs).
+    microVM for the same id, with none of the files. That microVM has no
+    token file, so its token is empty, and a token that differs from the one
+    start wrote is how that shows (the kernel ``boot_id`` repeats across
+    microVMs).
     The new microVM is stopped, and the pool starts over and restores the
     workspace from S3.
     """

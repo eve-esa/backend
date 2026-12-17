@@ -82,7 +82,7 @@ def main() -> int:
     try:
         started = time.monotonic()
         token = box.op(op="token")["token"]
-        print(f"cold start + first call: {time.monotonic() - started:.1f}s (boot token {token[:8]}...)")
+        print(f"cold start + first call: {time.monotonic() - started:.1f}s (token {token!r}, empty until marked)")
         for name, command, want in CHECKS:
             started = time.monotonic()
             reply = box.op(op="exec", command=command, timeout=240)
