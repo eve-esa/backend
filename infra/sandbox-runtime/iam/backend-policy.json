@@ -1,0 +1,14 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TalkToSandboxd",
+      "Effect": "Allow",
+      "Action": ["bedrock-agentcore:InvokeAgentRuntime", "bedrock-agentcore:StopRuntimeSession"],
+      "Resource": [
+        "<RUNTIME_ARN>",
+        "<RUNTIME_ARN>/runtime-endpoint/*"
+      ]
+    }
+  ]
+}

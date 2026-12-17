@@ -1,0 +1,12 @@
+#!/bin/bash
+# Stand-in for sudo. There are no extra privileges here: run the command as this user.
+# apt and apt-get resolve to the stand-ins, which install through the system helper.
+while [[ $# -gt 0 && "$1" == -* ]]; do
+  case "$1" in
+    -u|-g|-C|-D|-h|-p|-r|-t|-U|--user|--group) shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+[[ $# -gt 0 ]] || { echo "usage: sudo command" >&2; exit 1; }
+exec "$@"
