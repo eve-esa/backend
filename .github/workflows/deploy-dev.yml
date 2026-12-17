@@ -147,8 +147,10 @@ jobs:
   deploy:
     name: Deploy
     needs: build
-    # A push or a dispatch has no deploy input, which reads as null here, so it deploys.
-    if: ${{ inputs.deploy != false }}
+    # A push or a dispatch has no deploy input, so it deploys. Compare as JSON text:
+    # GitHub's != coerces null and false both to 0, so "inputs.deploy != false" skipped
+    # every push.
+    if: ${{ toJSON(inputs.deploy) != 'false' }}
     # The called workflow's job requests id-token; a caller job must grant at least that.
     permissions:
       id-token: write
