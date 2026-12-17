@@ -344,9 +344,22 @@ class AptHandler(socketserver.StreamRequestHandler):
         with _apt_lock:
             proc = subprocess.Popen(["/bin/bash", "-c", script, "eve-apt", *pkgs], stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env=env, cwd="/")
+            # The caller can go away mid-install (its command timed out). Keep reading
+            # so apt and dpkg finish: a closed pipe would kill dpkg with SIGPIPE and
+            # leave it half-configured, and every later install in the session fail.
+            caller = True
             for line in proc.stdout:
-                self.wfile.write(line)
-            self.wfile.write(f"exit={proc.wait()}\n".encode())
+                if caller:
+                    try:
+                        self.wfile.write(line)
+                    except OSError:
+                        caller = False
+            code = proc.wait()
+            if caller:
+                try:
+                    self.wfile.write(f"exit={code}\n".encode())
+                except OSError:
+                    pass
 
 
 def start_apt_helper():

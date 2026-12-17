@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -521,3 +522,46 @@ def test_the_apt_helper_refuses_options_paths_and_removals(name):
     # `apt-get install python3-` removes python3: a trailing hyphen is a removal.
     assert not _sandboxd_module().PKG.match(name)
 
+
+class _GoneCaller:
+    """A socket writer whose reader left after the first line."""
+
+    def __init__(self) -> None:
+        self.lines: list[bytes] = []
+
+    def write(self, data: bytes) -> None:
+        if self.lines:
+            raise BrokenPipeError(32, "Broken pipe")
+        self.lines.append(data)
+
+
+def test_the_apt_helper_lets_apt_finish_when_the_caller_leaves(tmp_path, monkeypatch):
+    sandboxd = _sandboxd_module()
+    marker = tmp_path / "finished"
+    script = (
+        "import sys\n"
+        "for i in range(5000): print('Setting up package', i, flush=True)\n"
+        f"open({str(marker)!r}, 'w').write('ok')\n"
+    )
+    real_popen = subprocess.Popen
+    started: list[Any] = []
+
+    def fake_popen(_argv: Any, **kwargs: Any) -> Any:
+        kwargs.pop("env", None)
+        proc = real_popen([sys.executable, "-c", script], **kwargs)
+        started.append(proc)
+        return proc
+
+    monkeypatch.setattr(sandboxd.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(sandboxd.socket, "SO_PEERCRED", 17, raising=False)
+    handler = object.__new__(sandboxd.AptHandler)
+    handler.request = type(
+        "Peer", (), {"getsockopt": lambda *_a: struct.pack("3i", 1, sandboxd.UID, sandboxd.UID)}
+    )()
+    handler.rfile = io.BytesIO(b'["cowsay"]\n')
+    handler.wfile = _GoneCaller()
+
+    handler.handle()
+
+    assert started[0].returncode == 0, "apt was cut off by a closed pipe"
+    assert marker.read_text() == "ok"
