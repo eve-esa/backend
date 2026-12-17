@@ -8,6 +8,7 @@ from openai import AsyncOpenAI
 from tests.utils.utils import create_test_user_and_token
 from tests.utils.cleaner import cleanup_models
 from src.database.models.mcp_server import MCPServer, ToolConfig, ToolTransport
+from src.database.models.skill import Skill
 from src.database.models.message import Message
 from src.core.llm_manager import LLMType
 from server import app
@@ -785,3 +786,99 @@ async def test_create_agentic_message_only_resolves_owned_or_global_mcp_servers(
         assert "global-server" in resolved_names
     finally:
         await cleanup_models([owner_only_server, global_server, owner, caller])
+
+
+@pytest.mark.asyncio
+async def test_create_agentic_message_auto_select_attaches_every_usable_server_and_skill(
+    async_client, monkeypatch
+):
+    """`auto_select` attaches every enabled server and skill the caller may use.
+
+    It ignores `public_mcp_servers` and `skills`, keeps the ownership clause,
+    skips disabled rows, and leaves out a server whose required user
+    credentials the caller has not saved. Optional credentials do not block.
+    """
+    monkeypatch.setattr("src.config.FEATURE_TOOLKIT_CREDENTIALS", True)
+    captured = {}
+
+    async def _capture_generate_answer_agentic(
+        request, user_id=None, conversation_id=None, message_id=None
+    ):
+        captured["mcp_server_configs"] = list(request.mcp_server_configs)
+        captured["skill_configs"] = list(request.skill_configs)
+        return "Agentic answer", [], False, {}, {}, [], []
+
+    monkeypatch.setattr(
+        "src.routers.message.generate_answer_agentic",
+        _capture_generate_answer_agentic,
+    )
+
+    owner, _ = await create_test_user_and_token()
+    caller, caller_token = await create_test_user_and_token()
+
+    def server(name, user_id=None, enabled=True, user_credentials=None):
+        return MCPServer(
+            user_id=user_id,
+            name=name,
+            enabled=enabled,
+            config=ToolConfig(
+                url=f"https://example.com/{name}",
+                transport=ToolTransport.STREAMABLE_HTTP,
+            ),
+            user_credentials=user_credentials,
+        )
+
+    def creds(required):
+        return {
+            "fields": [{"name": "api_key", "label": "API key", "header": "X-Api-Key"}],
+            "required": required,
+        }
+
+    servers = [
+        server("auto-global"),
+        server("auto-mine", user_id=caller.id),
+        server("auto-other-user", user_id=owner.id),
+        server("auto-disabled", enabled=False),
+        server("auto-needs-key", user_credentials=creds(required=True)),
+        server("auto-optional-key", user_credentials=creds(required=False)),
+    ]
+    skills = [
+        Skill(user_id=None, name="auto-skill-global", description="d", enabled=True),
+        Skill(user_id=owner.id, name="auto-skill-other", description="d", enabled=True),
+        Skill(user_id=None, name="auto-skill-disabled", description="d", enabled=False),
+    ]
+    for s in [*servers, *skills]:
+        await s.save()
+    try:
+        conv_resp = await async_client.post(
+            "/conversations",
+            json={"name": "MCP Auto Conversation"},
+            headers={"Authorization": f"Bearer {caller_token}"},
+        )
+        assert conv_resp.status_code == 200
+        conv_id = conv_resp.json()["id"]
+
+        resp = await async_client.post(
+            f"/conversations/{conv_id}/generate-agentic",
+            json={
+                "query": "hello",
+                "auto_select": True,
+                "public_mcp_servers": ["auto-other-user"],
+                "skills": ["auto-skill-other"],
+            },
+            headers={"Authorization": f"Bearer {caller_token}"},
+        )
+        assert resp.status_code == 200
+
+        resolved = {s.name for s in captured["mcp_server_configs"]}
+        assert {"auto-global", "auto-mine", "auto-optional-key"} <= resolved
+        assert "auto-other-user" not in resolved
+        assert "auto-disabled" not in resolved
+        assert "auto-needs-key" not in resolved
+
+        skill_names = {s.name for s in captured["skill_configs"]}
+        assert "auto-skill-global" in skill_names
+        assert "auto-skill-other" not in skill_names
+        assert "auto-skill-disabled" not in skill_names
+    finally:
+        await cleanup_models([*servers, *skills, owner, caller])

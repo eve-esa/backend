@@ -23,6 +23,7 @@ from src.database.models.co2eq_comparison import CO2EQComparison
 from src.database.models.collection import Collection as CollectionModel
 from src.database.models.conversation import Conversation
 from src.database.models.mcp_server import MCPServer
+from src.services.mcp import user_credentials
 from src.database.models.skill import Skill
 from src.database.models.message import Message
 from src.database.models.user import User
@@ -2140,6 +2141,35 @@ async def retrieve(
 # ─── Agentic endpoints ────────────────────────────────────────────────────────
 
 
+async def _auto_mcp_servers(user_id: str) -> list[MCPServer]:
+    """Every enabled MCP server the user may use, for auto mode.
+
+    Same ownership clause as a named request. A server that declares user
+    credentials the user has not saved (or saved before a field was added) is
+    left out when the spec marks them required: the agent could only call it
+    into an authentication error. Optional credentials do not block, as in the
+    Toolkits panel.
+    """
+    mcp_docs = await MCPServer.find_all(
+        filter_dict={
+            "enabled": True,
+            "$or": [{"user_id": user_id}, {"user_id": None}],
+        }
+    )
+    specs = {s.id: user_credentials.effective_spec(s) for s in mcp_docs}
+    needs = [sid for sid, spec in specs.items() if spec is not None and spec.required]
+    saved = await user_credentials.status_for(user_id=user_id, server_ids=needs)
+    usable = []
+    for server in mcp_docs:
+        spec = specs[server.id]
+        if spec is not None and spec.required:
+            row = saved.get(server.id)
+            if row is None or not user_credentials.is_complete(row, spec):
+                continue
+        usable.append(server)
+    return usable
+
+
 async def _prepare_agentic_request(
     request: GenerationRequest,
     requesting_user: User,
@@ -2186,7 +2216,14 @@ async def _prepare_agentic_request(
     # authenticated user could name another user's enabled server and have it
     # attached to their own run. user_id None means a globally managed server and
     # stays available to everybody.
-    if request.public_mcp_servers:
+    if request.auto_select:
+        request.mcp_server_configs = await _auto_mcp_servers(requesting_user.id)
+        logger.info(
+            "Auto mode: resolved %d MCP server(s): %s",
+            len(request.mcp_server_configs),
+            [s.name for s in request.mcp_server_configs],
+        )
+    elif request.public_mcp_servers:
         mcp_docs = await MCPServer.find_all(
             filter_dict={
                 "name": {"$in": request.public_mcp_servers},
@@ -2207,7 +2244,21 @@ async def _prepare_agentic_request(
 
     # Same ownership rule as MCP servers. An empty list loads no Mongo skills.
     # Packaged skills are not filtered here; the loader always adds them.
-    if request.skills:
+    if request.auto_select:
+        skill_docs = await Skill.find_all(
+            filter_dict={
+                "enabled": True,
+                "deleted_at": None,
+                "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
+            }
+        )
+        request.skill_configs = list(skill_docs)
+        logger.info(
+            "Auto mode: resolved %d skill(s): %s",
+            len(skill_docs),
+            [skill.name for skill in skill_docs],
+        )
+    elif request.skills:
         skill_docs = await Skill.find_all(
             filter_dict={
                 "name": {"$in": request.skills},
