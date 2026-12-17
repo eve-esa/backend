@@ -89,7 +89,11 @@ class SandboxdClient(ScriptedClient):
 
     def _fileio(self, mode: str, data: bytes) -> bytes:
         done = subprocess.run(
-            [sys.executable, "-I", str(FILEIO), mode], input=data, capture_output=True, check=True
+            [sys.executable, "-I", str(FILEIO), mode],
+            input=data,
+            capture_output=True,
+            check=True,
+            timeout=20,
         )
         return done.stdout
 
@@ -240,6 +244,21 @@ def test_download_maps_missing_directory_symlink_and_relative(tmp_path):
     got = _sandbox(SandboxdClient()).download_files(paths)
 
     assert [r.error for r in got] == ["file_not_found", "is_directory", "invalid_path", "invalid_path"]
+
+
+def test_a_fifo_is_refused_instead_of_blocking_the_call(tmp_path):
+    # The agent can leave a FIFO where the backend reads or writes a file.
+    # Opening one blocks until the other end opens, which would hang the call.
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    box = _sandbox(SandboxdClient())
+
+    uploaded = box.upload_files([(str(fifo), b"data"), (str(tmp_path / "ok"), b"fine")])
+    downloaded = box.download_files([str(fifo)])
+
+    assert [r.error for r in uploaded] == ["invalid_path", None]
+    assert (tmp_path / "ok").read_bytes() == b"fine"
+    assert downloaded[0].error == "invalid_path"
 
 
 def test_a_file_that_changed_mid_read_is_reported_as_an_error():

@@ -30,6 +30,8 @@ def _error(exc):
         return "permission_denied"
     if isinstance(exc, OSError) and exc.errno == errno.ELOOP:
         return "invalid_path"  # last component is a symlink: refused
+    if isinstance(exc, OSError) and exc.errno == errno.ENXIO:
+        return "invalid_path"  # a FIFO with no reader
     if isinstance(exc, ValueError):
         return "invalid_path"
     return "permission_denied"
@@ -53,7 +55,12 @@ def write():
         try:
             _check(path)
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            # O_NONBLOCK: a FIFO the agent left at this path would block open() forever.
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise ValueError(path)  # fifo, device, socket
+            os.set_blocking(fd, True)
             fh = os.fdopen(fd, "wb")
         except Exception as exc:  # keep reading so the next frame stays aligned
             err = _error(exc)
@@ -80,12 +87,14 @@ def read():
         fd = None
         try:
             _check(path)
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            # O_NONBLOCK: a FIFO at this path would block open() until a writer came.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             info = os.fstat(fd)
             if stat.S_ISDIR(info.st_mode):
                 raise IsADirectoryError(path)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(path)  # fifo, device, socket
+            os.set_blocking(fd, True)
         except Exception as exc:
             if fd is not None:
                 os.close(fd)
