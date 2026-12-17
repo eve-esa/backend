@@ -581,3 +581,26 @@ def test_file_io_runs_inside_the_session_jail(monkeypatch):
     assert argv[0][:4] == ["runuser", "-u", "sandbox", "--"]
     assert argv[0][4:11] == jail
     assert argv[0][11:] == ["/usr/bin/python3", "-I", sandboxd.FILEIO, "read"]
+
+
+@pytest.mark.parametrize(
+    ("ip", "allowed"),
+    [
+        ("93.184.215.14", True),
+        ("2606:2800:21f:cb07:6820:80da:af6b:8b2c", True),
+        ("64:ff9b::5db8:d70e", True),  # NAT64 of a public address
+        ("169.254.169.254", False),
+        ("fd00:ec2::254", False),
+        ("10.0.0.1", False),
+        ("::ffff:169.254.169.254", False),
+        ("64:ff9b::a9fe:a9fe", False),  # NAT64 of the metadata service
+        ("::a9fe:a9fe", False),  # IPv4-compatible form of it
+        ("64:ff9b::a00:1", False),
+    ],
+)
+def test_the_egress_proxy_refuses_addresses_that_hide_a_private_ipv4(ip, allowed):
+    spec = importlib.util.spec_from_file_location("eve_proxy_under_test", FILEIO.with_name("eve_proxy.py"))
+    proxy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(proxy)
+
+    assert proxy.public(ip) is allowed

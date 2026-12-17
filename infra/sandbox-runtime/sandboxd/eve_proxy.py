@@ -14,10 +14,28 @@ def log(msg):
         f.write(msg + "\n")
 
 
+# IPv6 prefixes that carry an IPv4 address in their last 32 bits: NAT64
+# (64:ff9b::a9fe:a9fe is 169.254.169.254) and IPv4-compatible. is_global says
+# yes to both whatever IPv4 address they hold.
+_EMBEDS_IPV4 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("::/96"))
+
+
+def public(ip):
+    """True for a global address. An IPv6 address that holds an IPv4 one must hold a global one."""
+    addr = ipaddress.ip_address(ip)
+    if addr.version == 6:
+        embedded = addr.ipv4_mapped
+        if embedded is None and any(addr in net for net in _EMBEDS_IPV4):
+            embedded = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if embedded is not None and not embedded.is_global:
+            return False
+    return addr.is_global
+
+
 async def resolve(host, port):
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips = sorted({i[4][0] for i in infos})
-    bad = [ip for ip in ips if not ipaddress.ip_address(ip).is_global]
+    bad = [ip for ip in ips if not public(ip)]
     return ips, bad
 
 
@@ -87,4 +105,5 @@ async def main():
     await server.serve_forever()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
