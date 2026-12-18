@@ -960,7 +960,7 @@ def test_sync_skills_skips_an_unchanged_tree_and_clears_a_changed_one(tmp_path):
         detach=lambda: None,
     )
     first = sync_skills(session, tree)
-    assert commands == ["rm -rf /skills"]
+    assert commands == ["rm -rf /skills/* /skills/.[!.]* /skills/..?*"]
     assert uploads[0][0] == ("/skills/roll/SKILL.md", b"one")
 
     commands.clear()
@@ -972,7 +972,7 @@ def test_sync_skills_skips_an_unchanged_tree_and_clears_a_changed_one(tmp_path):
     skill.write_bytes(b"two")
     second = sync_skills(session, tree)
     assert second != first
-    assert commands == ["rm -rf /skills"]
+    assert commands == ["rm -rf /skills/* /skills/.[!.]* /skills/..?*"]
     assert uploads[0][0][1] == b"two"
     assert session.skills_digest == second
 

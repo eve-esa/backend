@@ -680,19 +680,180 @@ def _kill_opensandbox(record: dict[str, str]) -> None:
     session.destroy()
 
 
+def _runtime_settings() -> Any:
+    from src.services.agents.core.sandbox_runtime import RuntimeSettings
+
+    try:
+        return RuntimeSettings.from_env(_require)
+    except ValueError as exc:
+        raise SandboxError(str(exc)) from exc
+
+
+def _runtime_handle(
+    sandbox: Any,
+    *,
+    region: str,
+    qualifier: str,
+    vm_token: str,
+    lifetime: int,
+    created_at: Optional[str],
+) -> SandboxSession:
+    from src.services.agents.core.sandbox_runtime import PROVIDER
+
+    # The image creates /workspace, /skills, /artifacts and /large_tool_results
+    # owned by the jail's user and runs commands from "/", so they are real
+    # paths, as on OpenSandbox. No shell rewrite.
+    return SandboxSession(
+        prepare_workspace_layout(_cap_command_timeout(sandbox)),
+        provider=PROVIDER,
+        sandbox_id=sandbox.id,
+        destroy=sandbox.stop,
+        detach=_noop,
+        metadata={
+            "runtime_arn": sandbox.runtime_arn,
+            "region": region,
+            "qualifier": qualifier,
+            "vm_token": vm_token,
+            "created_at": created_at or str(int(time.time())),
+            "max_lifetime_s": str(lifetime),
+        },
+    )
+
+
+def _start_runtime() -> SandboxSession:
+    """Start a runtime session: the first command provisions its microVM."""
+    settings = _runtime_settings()
+    from src.services.agents.core.sandbox_runtime import (
+        AgentCoreRuntimeSandbox,
+        new_session_id,
+        runtime_client,
+    )
+
+    sandbox = AgentCoreRuntimeSandbox(
+        client=runtime_client(settings.region),
+        runtime_arn=settings.runtime_arn,
+        session_id=new_session_id(),
+        qualifier=settings.qualifier,
+    )
+    try:
+        vm_token = sandbox.mark()
+    except Exception as exc:
+        logger.warning(
+            "sandbox.create_failed provider=agentcore-runtime error=%s",
+            type(exc).__name__,
+        )
+        with contextlib.suppress(Exception):
+            sandbox.stop()
+        raise SandboxError("agentcore runtime session did not start") from exc
+    return _runtime_handle(
+        sandbox,
+        region=settings.region,
+        qualifier=settings.qualifier,
+        vm_token=vm_token,
+        lifetime=settings.lifetime,
+        created_at=None,
+    )
+
+
+def _runtime_from_record(record: dict[str, str]) -> Any:
+    from src.services.agents.core.sandbox_runtime import (
+        AgentCoreRuntimeSandbox,
+        runtime_client,
+    )
+
+    return AgentCoreRuntimeSandbox(
+        client=runtime_client(record["region"]),
+        runtime_arn=record["runtime_arn"],
+        session_id=record["sandbox_id"],
+        qualifier=record.get("qualifier") or "DEFAULT",
+    )
+
+
+def _attach_runtime(record: dict[str, str]) -> SandboxSession:
+    """Reconnect, and treat a replaced microVM as gone.
+
+    A stopped session does not fail the next call: the service boots a new
+    microVM for the same id, with none of the files. That microVM has no
+    token file, so its token is empty, and a token that differs from the one
+    start wrote is how that shows (the kernel ``boot_id`` repeats across
+    microVMs).
+    The new microVM is stopped, and the pool starts over and restores the
+    workspace from S3.
+    """
+    from src.services.agents.core.sandbox_runtime import session_ended
+
+    sandbox = _runtime_from_record(record)
+    sandbox_id = record["sandbox_id"]
+    # A record from another runtime (SANDBOX_RUNTIME_ARN changed, or an older
+    # image without eve-sandboxd) cannot be driven by this one: start over.
+    if record.get("runtime_arn") != _runtime_settings().runtime_arn:
+        with contextlib.suppress(Exception):
+            sandbox.stop()
+        raise SandboxGone(f"agentcore runtime session {sandbox_id} is on another runtime")
+    try:
+        vm_token = sandbox.token()
+    except Exception as exc:
+        if session_ended(exc):
+            raise SandboxGone(f"agentcore runtime session {sandbox_id} is gone") from exc
+        raise
+    if not vm_token or vm_token != record.get("vm_token"):
+        with contextlib.suppress(Exception):
+            sandbox.stop()
+        raise SandboxGone(f"agentcore runtime session {sandbox_id} was replaced")
+    lifetime = int(record.get("max_lifetime_s") or _runtime_settings().lifetime)
+    session = _runtime_handle(
+        sandbox,
+        region=record["region"],
+        qualifier=record.get("qualifier") or "DEFAULT",
+        vm_token=vm_token,
+        lifetime=lifetime,
+        created_at=record.get("created_at"),
+    )
+    session.skills_digest = record.get("skills_digest", "")
+    return session
+
+
+def _kill_runtime(record: dict[str, str]) -> None:
+    _runtime_from_record(record).stop()
+
+
 # New providers are new rows. Each starter reads only its own SANDBOX_* keys.
 _PROVIDERS: dict[str, Callable[[], SandboxSession]] = {
     "agentcore": _start_agentcore,
+    "agentcore-runtime": _start_runtime,
     "opensandbox": _start_opensandbox,
 }
 _ATTACH: dict[str, Callable[[dict[str, str]], SandboxSession]] = {
     "agentcore": _attach_agentcore,
+    "agentcore-runtime": _attach_runtime,
     "opensandbox": _attach_opensandbox,
 }
 _KILL: dict[str, Callable[[dict[str, str]], None]] = {
     "agentcore": _kill_agentcore,
+    "agentcore-runtime": _kill_runtime,
     "opensandbox": _kill_opensandbox,
 }
+
+
+def _runtime_system_prompt(prompt: str) -> str:
+    from src.services.agents.core.sandbox_runtime import system_prompt
+
+    return system_prompt(prompt)
+
+
+# A provider whose sandbox differs from what the graph's prompt describes
+# rewrites those lines. A provider not listed keeps the prompt as it is.
+_SYSTEM_PROMPT: dict[str, Callable[[str], str]] = {
+    "agentcore-runtime": _runtime_system_prompt,
+}
+
+
+def provider_system_prompt(prompt: str) -> str:
+    """*prompt* fitted to the sandbox of the configured provider."""
+    rewrite = _SYSTEM_PROMPT.get(sandbox_provider())
+    if rewrite is None or not prompt:
+        return prompt
+    return rewrite(prompt)
 
 
 def attach_session(record: dict[str, str]) -> SandboxSession:
@@ -791,17 +952,23 @@ def _upload_skills(backend: Any, skills_root: Optional[Path] = None) -> str:
     return digest
 
 
+_CLEAR_SKILLS = "rm -rf /skills/* /skills/.[!.]* /skills/..?*"
+
+
 def _clear_skills(backend: Any) -> None:
     """Remove ``/skills`` so a changed tree does not leave files behind.
 
     The AgentCore shell rewrite points ``/skills`` at the directory the upload
     used. A backend without ``execute`` cannot drop stale files, so the caller
-    replaces the sandbox instead of guessing.
+    replaces the sandbox instead of guessing. Only the contents go: on the
+    AgentCore Runtime the agent's user owns ``/skills`` but not ``/``, so it
+    cannot remove the directory itself. A pattern that matches nothing stays
+    literal and ``rm -f`` ignores it, so a missing ``/skills`` is fine.
     """
     execute = getattr(backend, "execute", None)
     if execute is None:
         raise SandboxError("sandbox cannot clear /skills/")
-    result = execute("rm -rf /skills")
+    result = execute(_CLEAR_SKILLS)
     exit_code = getattr(result, "exit_code", None)
     if exit_code not in (0, None):
         raise SandboxError(f"failed to clear /skills/: exit {exit_code}")

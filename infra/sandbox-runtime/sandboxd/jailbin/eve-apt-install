@@ -1,0 +1,18 @@
+#!/usr/bin/python3
+"""Install Ubuntu packages through the system helper. Usage: eve-apt-install <package>..."""
+import json, socket, sys
+if len(sys.argv) < 2:
+    sys.exit("usage: eve-apt-install <package>...")
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/eve/apt.sock")
+s.sendall((json.dumps(sys.argv[1:]) + "\n").encode())
+last = ""
+f = s.makefile("rb")
+for raw in f:
+    line = raw.decode(errors="replace")
+    if line.startswith("exit="):
+        last = line
+        continue
+    sys.stdout.write(line)
+sys.stdout.flush()
+sys.exit(int(last.strip().split("=", 1)[1]) if last else 1)

@@ -1,0 +1,33 @@
+#!/usr/bin/python3
+"""Stand-in for apt and apt-get. Installs go through the system helper; queries run as this user."""
+import os, sys
+name = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+sub, words, skip = None, [], False
+for a in args:
+    if skip:
+        skip = False
+        continue
+    if a in ("-o", "-c", "-t", "--option", "--target-release", "--config-file"):
+        skip = True
+        continue
+    if a.startswith("-"):
+        continue
+    if sub is None:
+        sub = a
+    else:
+        words.append(a)
+if sub == "update":
+    print("Package lists are refreshed automatically on install.")
+    sys.exit(0)
+if sub in ("install", "reinstall"):
+    if not words:
+        print(f"{name}: nothing to install", file=sys.stderr)
+        sys.exit(1)
+    pkgs = [w.split("=", 1)[0].split(":", 1)[0] for w in words]
+    os.execv("/opt/eve/jailbin/eve-apt-install", ["eve-apt-install", *pkgs])
+if sub in ("search", "show", "list", "policy", "showpkg", "depends", "rdepends"):
+    real = "/usr/bin/apt" if name == "apt" else "/usr/bin/apt-cache"
+    os.execv(real, [real, *args])
+print(f"{name} {sub or ''}: only install, update, search, show, list and policy are available here", file=sys.stderr)
+sys.exit(1)

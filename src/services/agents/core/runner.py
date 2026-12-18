@@ -83,6 +83,7 @@ from src.services.agents.core.sandbox import (
     close_sandbox,
     large_tool_result_permissions,
     open_sandbox,
+    provider_system_prompt,
 )
 from src.services.agents.core.sandbox_pool import acquire_sandbox, release_sandbox
 from src.services.agents.core.skills import (
@@ -2444,6 +2445,14 @@ def _build_react_graph(
     if _compile_declares_backend(agent):
         offload = _offload_backend(user_id, conversation_id, sandbox_backend)
         if sandbox_backend is not None:
+            # The graph's prompt describes one sandbox. A copy keeps the
+            # caller's agent unchanged when the provider rewrites it.
+            prompts = getattr(agent, "prompts", None)
+            if isinstance(prompts, dict) and isinstance(prompts.get("system"), str):
+                fitted = provider_system_prompt(prompts["system"])
+                if fitted != prompts["system"]:
+                    agent = copy.copy(agent)
+                    agent.prompts = {**prompts, "system": fitted}
             compile_kwargs["backend"] = backend_for_compile(
                 sandbox_backend, tool_results=offload
             )
