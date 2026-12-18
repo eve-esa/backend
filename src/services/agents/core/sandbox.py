@@ -835,27 +835,6 @@ _KILL: dict[str, Callable[[dict[str, str]], None]] = {
 }
 
 
-def _runtime_system_prompt(prompt: str) -> str:
-    from src.services.agents.core.sandbox_runtime import system_prompt
-
-    return system_prompt(prompt)
-
-
-# A provider whose sandbox differs from what the graph's prompt describes
-# rewrites those lines. A provider not listed keeps the prompt as it is.
-_SYSTEM_PROMPT: dict[str, Callable[[str], str]] = {
-    "agentcore-runtime": _runtime_system_prompt,
-}
-
-
-def provider_system_prompt(prompt: str) -> str:
-    """*prompt* fitted to the sandbox of the configured provider."""
-    rewrite = _SYSTEM_PROMPT.get(sandbox_provider())
-    if rewrite is None or not prompt:
-        return prompt
-    return rewrite(prompt)
-
-
 def attach_session(record: dict[str, str]) -> SandboxSession:
     """Reconnect to the sandbox *record* names. Raise when it is not usable."""
     provider = record.get("provider", "")
