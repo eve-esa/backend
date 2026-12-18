@@ -71,7 +71,7 @@ from src.services.generate_answer import (
 from src.services.generate_answer_agentic import run_agentic_generation_to_bus
 from src.services.load_shedding import acquire_generation_slot_or_raise
 from src.services.stream_bus import get_stream_bus
-from src.services.token_rate_limiter import enforce_token_budget_or_raise
+from src.services.token_rate_limiter import enforce_turn_budget_or_raise
 from src.utils.error_logger import (
     get_error_logger,
     set_conversation_context,
@@ -305,9 +305,9 @@ def _log_ignored_input(body: RunAgentInput) -> None:
         logger.warning("agui.resume_ignored count=%d", len(body.resume))
 
 
-async def _enforce_budget(user: User) -> None:
+async def _enforce_budget(user: User, custom_model_id: Optional[str]) -> None:
     try:
-        await enforce_token_budget_or_raise(user)
+        await enforce_turn_budget_or_raise(user, custom_model_id)
     except HTTPException as exc:
         if exc.status_code != 429:
             raise
@@ -495,7 +495,7 @@ async def create_agui_run(
         # A conversation of someone else answers 404 too (contract 1.2).
         if not conversation or conversation.user_id != requesting_user.id:
             raise agui_http_error("not_found")
-        await _enforce_budget(requesting_user)
+        await _enforce_budget(requesting_user, request.custom_model_id)
         await _assert_collections_owned(request, requesting_user.id)
 
         claim = await _claim_run_id(conversation_id, run_id)

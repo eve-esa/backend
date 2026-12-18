@@ -270,6 +270,34 @@ async def enforce_token_budget_or_raise(user: User) -> None:
     )
 
 
+async def enforce_turn_budget_or_raise(
+    user: User, custom_model_id: Optional[str]
+) -> None:
+    """Budget check of an agentic turn.
+
+    A turn on the user's own model is paid with their key, so the budget does
+    not apply. Routes that ignore ``custom_model_id`` answer with an EVE model
+    and must keep ``enforce_token_budget_or_raise``.
+    """
+    if custom_model_id:
+        return
+    await enforce_token_budget_or_raise(user)
+
+
+def turn_spends_budget(
+    custom_model_id: Optional[str], prompts: Optional[Dict[str, Any]]
+) -> bool:
+    """Whether a finished agentic turn is charged to the token budget.
+
+    Always, except when the user's own model did the work. ``prompts`` are the
+    stored ones: they say when the EVE fallback model answered instead.
+    """
+    if not custom_model_id:
+        return True
+    prompts = prompts or {}
+    return bool(prompts.get("used_fallback_llm") or prompts.get("fallback_reason"))
+
+
 async def consume_tokens_for_user(user: User, token_count: int) -> None:
     """Charge tokens with an atomic ``$inc``, never a full-document ``save()``.
 

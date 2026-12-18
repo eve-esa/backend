@@ -74,7 +74,9 @@ from src.services.stream_bus import get_stream_bus
 from src.services.token_rate_limiter import (
     consume_tokens_for_user,
     count_tokens_for_texts,
+    check_token_budget,
     enforce_token_budget_or_raise,
+    enforce_turn_budget_or_raise,
 )
 from src.observability.context import current_trace_id
 from src.utils.error_logger import (
@@ -902,7 +904,10 @@ async def retry(
                 detail="This message cannot be retried",
             )
         ownership_validated = True
-        await enforce_token_budget_or_raise(requesting_user)
+        # A stored custom model always retries on the agentic pipeline.
+        await enforce_turn_budget_or_raise(
+            requesting_user, message.request_input.custom_model_id
+        )
         await _preempt_active_generation(conversation_id)
 
         if is_agentic_generation_request(message.request_input, message):
@@ -2228,6 +2233,11 @@ async def _prepare_agentic_request(
             requesting_user.id,
             action="use",
         )
+        # The EVE fallback model costs EVE tokens. With the budget spent, a
+        # broken key must not turn into free EVE answers.
+        request.platform_fallback_allowed = (
+            await check_token_budget(requesting_user) is None
+        )
 
     return request
 
@@ -2287,7 +2297,7 @@ async def create_agentic_message(
                 status_code=403,
                 detail="You are not allowed to add a message to this conversation",
             )
-        await enforce_token_budget_or_raise(requesting_user)
+        await enforce_turn_budget_or_raise(requesting_user, request.custom_model_id)
 
         other_users_collections = await CollectionModel.find_all(
             filter_dict={
@@ -2471,7 +2481,7 @@ async def create_agentic_message_stream(
                 status_code=403,
                 detail="You are not allowed to add a message to this conversation",
             )
-        await enforce_token_budget_or_raise(requesting_user)
+        await enforce_turn_budget_or_raise(requesting_user, request.custom_model_id)
 
         other_users_collections = await CollectionModel.find_all(
             filter_dict={

@@ -138,6 +138,7 @@ from src.services.stream_bus import get_stream_bus
 from src.services.token_rate_limiter import (
     consume_tokens_for_user,
     count_tokens_for_texts,
+    turn_spends_budget,
 )
 from src.utils.error_logger import persist_policy_event
 from src.utils.redaction import redact_secrets
@@ -2360,6 +2361,7 @@ def _build_react_graph(
     summary: Optional[str] = None,
     llm_type_override: Optional[str] = None,
     fallback_llm: Any = None,
+    allow_fallback: bool = True,
     llm: Any = None,
     llm_run_timeout: Optional[int] = None,
     llm_idle_timeout: Optional[int] = None,
@@ -2378,7 +2380,8 @@ def _build_react_graph(
     ``agent.compile()`` for in-graph node-level fallback.
     ``llm`` is the primary graph model (platform or user custom).  When
     ``fallback_llm`` is not passed, the platform fallback model is wired
-    automatically.
+    automatically. ``allow_fallback=False`` compiles without any fallback, so
+    the primary's failure ends the turn.
 
     The two node budgets measure different things and must not be confused.
     ``llm_idle_timeout`` is the no-progress cap: its clock resets on every
@@ -2390,7 +2393,9 @@ def _build_react_graph(
     if llm is None:
         effective_type = _resolve_agentic_llm_type(llm_type, override=llm_type_override)
         llm = get_shared_llm_manager().get_client_for_model(effective_type)
-    if fallback_llm is None:
+    if not allow_fallback:
+        fallback_llm = None
+    elif fallback_llm is None:
         fallback_llm = get_shared_llm_manager().get_client_for_model(
             LLMType.Fallback.value
         )
@@ -3616,6 +3621,7 @@ async def generate_answer_agentic(
             summary=summary,
             llm=llm,
             **context_args,
+            allow_fallback=request.platform_fallback_allowed,
             llm_idle_timeout=endpoint_timeout(
                 (endpoint_metadata or {}).get("answered")
             ),
@@ -4297,6 +4303,7 @@ async def generate_answer_agentic_stream_helper(
             summary=summary,
             llm=llm,
             **context_args,
+            allow_fallback=request.platform_fallback_allowed,
             llm_idle_timeout=endpoint_timeout(
                 (endpoint_metadata or {}).get("answered")
             ),
@@ -5296,7 +5303,14 @@ async def run_agentic_generation_to_bus(
         try:
             user = await User.find_by_id(user_id)
             message = await Message.find_by_id(message_id)
-            if user and message:
+            if (
+                user
+                and message
+                and turn_spends_budget(
+                    request.custom_model_id,
+                    (message.metadata or {}).get("prompts"),
+                )
+            ):
                 token_count = count_tokens_for_texts(message.input, message.output)
                 await consume_tokens_for_user(user, token_count)
         except Exception as consume_error:
