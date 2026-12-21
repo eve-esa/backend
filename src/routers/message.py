@@ -67,7 +67,6 @@ from src.services.hallucination_detector import (
     load_new_turn_history_prefix,
 )
 from src.services.langfuse_scores import schedule_feedback_scores
-from src.services.llm_inference import invoke_llm_and_consume_tokens
 from src.services.load_shedding import acquire_generation_slot_or_raise
 from src.services.request_rate_limiter import enforce_request_rate
 from src.services.stream_bus import get_stream_bus
@@ -470,12 +469,6 @@ class HallucinationDetectResponse(BaseModel):
     rewritten_question: Optional[str] = None
     final_answer: Optional[str] = None
     latencies: Optional[Dict[str, Optional[float]]] = None
-
-
-class GenerateLLMRequest(BaseModel):
-    """Request body for LLM-only generation (EVE-Instruct v5, no RAG, no conversation)."""
-
-    query: str = Field(..., description="User prompt to send to the LLM")
 
 
 @router.get("/conversations/messages/average-latencies")
@@ -1472,7 +1465,7 @@ async def get_source_logs(
         raise HTTPException(status_code=500, detail="Server error")
 
 
-# Not load shed yet: the hallucination routes below, /generate and /generate-llm
+# Not load shed yet: the hallucination routes below and /generate
 # call models without a generation slot, as does the /v1 OpenAI proxy
 # (routers/openai_proxy.py). Follow-up, logged in the backlog.
 @router.post(
@@ -1897,35 +1890,6 @@ async def stream_hallucination(
     response.headers["Connection"] = "keep-alive"
     response.headers["X-Accel-Buffering"] = "no"
     return response
-
-
-# Not load shed yet, with /generate: see the note above hallucination_detect.
-@router.post(
-    "/generate-llm",
-    dependencies=[CHAT_RATE_LIMIT],
-)
-async def generate_llm(
-    request: GenerateLLMRequest,
-    requesting_user: User = Depends(get_current_user),
-) -> dict:
-    """
-    Call EVE-Instruct (v5) (Main model) with a single query. No RAG, no conversation context.
-
-    Body: query. Returns the model reply only.
-    """
-    try:
-        content = await invoke_llm_and_consume_tokens(
-            user=requesting_user,
-            model=LLMType.Main.value,
-            messages=[HumanMessage(content=request.query)],
-            prompt_for_token_count=request.query,
-        )
-        return {"answer": content}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("generate_llm failed: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post(

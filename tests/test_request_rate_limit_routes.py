@@ -104,7 +104,6 @@ COVERED = [
     (f"{MSG}/hallucination", "chat", {"json": {}}),
     (f"{MSG}/stream-hallucination", "chat", {"json": {}}),
     ("/generate", "chat", {"json": []}),
-    ("/generate-llm", "chat", {"json": []}),
     ("/retrieve", "retrieve", {"json": []}),
     (f"/collections/{MISSING_ID}/documents", "upload", {}),
     ("/artifacts", "upload", {}),

@@ -66,8 +66,8 @@ On `/v1` the `rate_limited` and `endpoint_rate_limited` 429s also carry the
 OpenAI envelope (`error.type` `rate_limit_error`, `error.code` the same as
 `detail.code`) and `x-should-retry: true`, so the OpenAI SDK waits for
 `Retry-After` and retries.
-Route classes: `chat` (the nine generation and hallucination routes, `/generate`
-and `/generate-llm` included), `retrieve`, `proxy` (`/v1`), `mcp` (`tools/call`
+Route classes: `chat` (the eight generation and hallucination routes, `/generate`
+included), `retrieve`, `proxy` (`/v1`), `mcp` (`tools/call`
 only), `upload` (documents and artifacts), `errlog` (`POST /log-error`).
 
 The check runs before the request body is validated, so a request that ends in
