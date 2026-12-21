@@ -6,8 +6,7 @@ from typing import Any, AsyncIterator, Dict, Iterable, Optional, Tuple
 from langchain_core.output_parsers import PydanticOutputParser
 from pydantic import BaseModel, Field
 
-from src.config import MODEL_TIMEOUT
-from src.core.llm_manager import LLMManager
+from src.core.llm_manager import LLMManager, endpoint_timeout
 from src.services.llm_usage import llm_purpose
 from src.utils.redaction import redact_secrets
 from src.utils.template_loader import get_template
@@ -214,7 +213,7 @@ async def stream_answer(
     llm_manager: Any,
     prompt: str,
     llm_type: Optional[str] = None,
-    first_token_timeout: float = MODEL_TIMEOUT,
+    first_token_timeout: Optional[float] = None,
 ) -> AsyncIterator[str]:
     """Stream the alternative answer to *prompt* from *llm_type*, else the fallback model.
 
@@ -222,6 +221,10 @@ async def stream_answer(
     yields no text: it failed, timed out before its first text, or ended
     empty. A failure after text was streamed is raised, so the client never
     gets two answers joined.
+
+    The first text must arrive within *first_token_timeout*, by default the
+    endpoint's own budget (``endpoint_timeout``): RunPod cold-starts and the
+    JSC models reason before they answer.
     """
     stream = None
     first = ""
@@ -229,7 +232,8 @@ async def stream_answer(
         stream = llm_manager.get_client_for_model(llm_type).astream(
             prompt, config=llm_purpose("hallucination_answer")
         ).__aiter__()
-        async with asyncio.timeout(first_token_timeout):
+        budget = first_token_timeout if first_token_timeout is not None else endpoint_timeout(llm_type)
+        async with asyncio.timeout(budget):
             while not first:
                 first = _chunk_text(await stream.__anext__())
     except StopAsyncIteration:

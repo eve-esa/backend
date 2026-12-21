@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, AIMessageChunk
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
 from src.schemas.generation_request import GenerationRequest
+from src.services import hallucination_detector
 from src.services.hallucination_detector import stream_answer
 from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
@@ -94,6 +95,17 @@ async def test_the_fallback_answers_when_the_first_text_is_late():
     manager = _Manager(_Model(["slow answer"], delay=0.2), fallback)
 
     assert await _collect(manager, first_token_timeout=0.05) == ["fast answer"]
+
+
+async def test_the_first_text_budget_is_the_endpoints_own(monkeypatch):
+    budgets = []
+    monkeypatch.setattr(
+        hallucination_detector, "endpoint_timeout", lambda llm_type: budgets.append(llm_type) or 0.05
+    )
+    manager = _Manager(_Model(["late"], delay=0.2), _Model(["fast answer"]))
+
+    assert await _collect(manager) == ["fast answer"]
+    assert budgets == ["main"]
 
 
 async def test_a_failure_after_text_is_raised_not_joined_to_a_second_answer():
