@@ -6,8 +6,10 @@ per-server ``get_tools()`` round-trips. Mirrors the locking/TTL pattern in
 
 A server whose discovery fails is skipped for ``MCP_TOOLS_DISCOVERY_FAILURE_TTL``
 by every turn in the process, whatever the user: a down server would otherwise
-cost its full timeout on each turn. The loader decides which failures count
-(``tool_loader._is_shared_failure``).
+cost its full timeout on each turn. When the window ends, one turn probes the
+server while the others keep skipping it. The loader decides which failures
+count (``tool_loader._is_shared_failure``) and what a key is
+(``tool_loader.discovery_key``).
 """
 
 from __future__ import annotations
@@ -22,9 +24,11 @@ from src.config import MCP_TOOLS_CACHE_TTL, MCP_TOOLS_DISCOVERY_FAILURE_TTL
 _mcp_tools_cache: dict[str, McpToolsCacheEntry] = {}
 _mcp_tools_locks: dict[str, asyncio.Lock] = {}
 _registry_lock = asyncio.Lock()
-# Keyed by ``server_identity``. An entry stays until the server answers again,
-# so a server that is still down when its window ends does not log a new outage.
+# Keyed by ``tool_loader.discovery_key``. An entry stays until the server answers
+# again, so a server still down when its window ends does not log a new outage,
+# or until nobody tried it for ``_FORGET_AFTER_WINDOWS`` windows.
 _discovery_failures: dict[str, DiscoveryFailure] = {}
+_FORGET_AFTER_WINDOWS = 10
 
 
 @dataclass
@@ -39,10 +43,11 @@ class McpToolsCacheEntry:
 class DiscoveryFailure:
     since: float  # monotonic time of the first failure of this outage
     retry_at: float  # monotonic time before which discovery skips the server
+    probing: bool = False  # one turn is trying the server; the others skip it
 
 
 def server_identity(srv: Any) -> str:
-    """The server as discovery reaches it: name, URL and transport.
+    """The server row as discovery reaches it: name, URL and transport.
 
     A changed URL is a new identity, so an edited row is tried at once.
     """
@@ -58,45 +63,83 @@ def build_mcp_tools_cache_key(user_id: str, configs: list) -> str:
     return f"{user_id}|" + "|".join(parts)
 
 
-def discovery_retry_at(identity: str) -> Optional[float]:
-    """When a failed server may be tried again, or None if it is not skipped."""
-    failure = _discovery_failures.get(identity)
-    if failure is None or time.monotonic() >= failure.retry_at:
+def _forget_after() -> float:
+    return _FORGET_AFTER_WINDOWS * MCP_TOOLS_DISCOVERY_FAILURE_TTL
+
+
+def discovery_skip_until(key: str) -> Optional[float]:
+    """Until when discovery skips the server, or None when a turn may try it.
+
+    While another turn probes the server, the answer is one window from now:
+    a list built without the server is then rebuilt soon after the probe ends.
+    """
+    failure = _discovery_failures.get(key)
+    if failure is None:
         return None
-    return failure.retry_at
+    now = time.monotonic()
+    if failure.probing:
+        return now + MCP_TOOLS_DISCOVERY_FAILURE_TTL
+    if now < failure.retry_at:
+        return failure.retry_at
+    return None
 
 
-def record_discovery_failure(identity: str) -> bool:
+def claim_discovery_probe(key: str) -> bool:
+    """Make this turn the one that probes a server whose window ended.
+
+    Call it when ``discovery_skip_until`` is None, with no ``await`` between. True
+    means the caller holds the probe and must end it: ``record_discovery_success``,
+    ``record_discovery_failure`` or ``release_discovery_probe``. An outage nobody
+    tried for ``_FORGET_AFTER_WINDOWS`` windows is dropped instead, so a failure
+    now starts a new one.
+    """
+    failure = _discovery_failures.get(key)
+    if failure is None or failure.probing:
+        return False
+    if time.monotonic() - failure.retry_at > _forget_after():
+        _discovery_failures.pop(key, None)
+        return False
+    failure.probing = True
+    return True
+
+
+def release_discovery_probe(key: str) -> None:
+    """End a probe that recorded nothing (cancelled turn, setup error)."""
+    failure = _discovery_failures.get(key)
+    if failure is not None:
+        failure.probing = False
+
+
+def _forget_stale(now: float) -> None:
+    stale = [
+        key
+        for key, failure in _discovery_failures.items()
+        if not failure.probing and now - failure.retry_at > _forget_after()
+    ]
+    for key in stale:
+        del _discovery_failures[key]
+
+
+def record_discovery_failure(key: str) -> bool:
     """Skip the server for the failure window. True when an outage starts."""
     now = time.monotonic()
+    _forget_stale(now)
     retry_at = now + MCP_TOOLS_DISCOVERY_FAILURE_TTL
-    failure = _discovery_failures.get(identity)
+    failure = _discovery_failures.get(key)
     if failure is None:
-        _discovery_failures[identity] = DiscoveryFailure(since=now, retry_at=retry_at)
+        _discovery_failures[key] = DiscoveryFailure(since=now, retry_at=retry_at)
         return True
     failure.retry_at = retry_at
+    failure.probing = False
     return False
 
 
-def record_discovery_success(identity: str) -> Optional[float]:
+def record_discovery_success(key: str) -> Optional[float]:
     """End the server's outage: the seconds it lasted, or None if there was none."""
-    failure = _discovery_failures.pop(identity, None)
+    failure = _discovery_failures.pop(key, None)
     if failure is None:
         return None
     return time.monotonic() - failure.since
-
-
-def unavailable_servers(configs: list) -> list[str]:
-    """Names of the servers in ``configs`` inside a discovery failure window."""
-    return sorted(
-        srv.name for srv in configs if discovery_retry_at(server_identity(srv)) is not None
-    )
-
-
-def _earliest_retry_at(configs: list) -> Optional[float]:
-    retries = [discovery_retry_at(server_identity(srv)) for srv in configs]
-    pending = [retry_at for retry_at in retries if retry_at is not None]
-    return min(pending) if pending else None
 
 
 def refresh_proxy_bearer_token(client: Any, bearer_token: str) -> None:
@@ -168,17 +211,18 @@ async def get_or_load_mcp_tools(
     user_id: Optional[str],
     configs: list,
     mcp_proxy_bearer_token: Optional[str],
-    loader: Callable[[], Awaitable[tuple[Any, list, bool]]],
+    loader: Callable[[], Awaitable[tuple[Any, list, bool, Optional[float]]]],
 ) -> List[Any]:
     """Return cached tools or invoke ``loader`` to discover and cache them.
 
-    ``loader`` must return ``(client, tools, uses_proxy)``. Empty tool lists
-    are not cached so transient failures can be retried on the next request.
-    A list that lacks a failed server expires when that server's failure window
-    ends, so its tools come back then rather than after ``MCP_TOOLS_CACHE_TTL``.
+    ``loader`` must return ``(client, tools, uses_proxy, expires_by)``. Empty
+    tool lists are not cached so transient failures can be retried on the next
+    request. ``expires_by`` (monotonic, or None) ends a list early: one that
+    lacks a skipped server expires with that server's failure window, so its
+    tools come back then rather than after ``MCP_TOOLS_CACHE_TTL``.
     """
     if not user_id or not configs:
-        _client, tools, _uses_proxy = await loader()
+        _client, tools, _uses_proxy, _expires_by = await loader()
         return tools
 
     cache_key = build_mcp_tools_cache_key(user_id, configs)
@@ -192,13 +236,9 @@ async def get_or_load_mcp_tools(
         if entry is not None:
             return _return_cached_tools(entry, mcp_proxy_bearer_token)
 
-        client, tools, uses_proxy = await loader()
+        client, tools, uses_proxy, expires_by = await loader()
         if tools:
             _store_entry(
-                cache_key,
-                client,
-                tools,
-                uses_proxy=uses_proxy,
-                expires_by=_earliest_retry_at(configs),
+                cache_key, client, tools, uses_proxy=uses_proxy, expires_by=expires_by
             )
         return tools

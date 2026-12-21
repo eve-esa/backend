@@ -5,8 +5,12 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import asyncio
+
 import httpx
 import pytest
+from mcp.shared.exceptions import McpError
+from mcp.types import ErrorData
 
 from src.database.models.mcp_server import MCPServer, ToolConfig, ToolTransport
 from src.schemas.generation_request import GenerationRequest
@@ -489,10 +493,16 @@ def _http_error(status: int) -> httpx.HTTPStatusError:
     )
 
 
-def _caused_by(cause: BaseException) -> RuntimeError:
-    error = RuntimeError("wrapped")
-    error.__cause__ = cause
-    return error
+def _in_task_groups(error: BaseException) -> BaseExceptionGroup:
+    """The shape MultiServerMCPClient raises: the error inside two task groups."""
+    return BaseExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [BaseExceptionGroup("unhandled errors in a TaskGroup", [error])],
+    )
+
+
+def _mcp_error(message: str) -> McpError:
+    return McpError(ErrorData(code=-32600, message=message))
 
 
 class _Clock:
@@ -516,11 +526,18 @@ class TestDiscoveryFailureCache:
 
     @pytest.fixture
     def servers(self):
-        """``down`` names the servers whose discovery raises ``error``."""
-        state = SimpleNamespace(down=set(), error=RuntimeError("down"), tools={})
+        """``down`` names the servers whose discovery raises ``error``.
+
+        Set ``gate`` to an asyncio.Event to hold a down server's discovery open.
+        """
+        state = SimpleNamespace(
+            down=set(), error=httpx.ConnectError("refused"), tools={}, gate=None
+        )
 
         async def get_tools(*, server_name=None):
             if server_name in state.down:
+                if state.gate is not None:
+                    await state.gate.wait()
                 raise state.error
             return state.tools.setdefault(server_name, [SimpleNamespace(name=f"{server_name}_tool", metadata=None)])
 
@@ -635,14 +652,21 @@ class TestDiscoveryFailureCache:
         ("error", "skipped"),
         [
             (TimeoutError(), True),
-            (httpx.ConnectError("refused"), True),
-            (_http_error(503), True),
-            (BaseExceptionGroup("task group", [_http_error(502)]), True),
-            (_http_error(401), False),
-            (BaseExceptionGroup("task group", [_http_error(403)]), False),
-            (_caused_by(_http_error(404)), False),
+            (_in_task_groups(httpx.ReadTimeout("read")), True),
+            (_in_task_groups(httpx.ConnectError("refused")), True),
+            (ConnectionResetError(), True),
+            (_in_task_groups(_http_error(503)), True),
+            (_in_task_groups(_http_error(401)), False),
+            (_in_task_groups(_http_error(429)), False),
+            # A 404 reaches the caller as this, with no HTTP status in it.
+            (_in_task_groups(_mcp_error("Session terminated")), False),
+            (_in_task_groups(_mcp_error("Invalid request")), False),
+            (RuntimeError("unexpected"), False),
         ],
-        ids=["timeout", "connect", "503", "502-in-group", "401", "403-in-group", "404-as-cause"],
+        ids=[
+            "timeout", "read-timeout", "connect", "reset", "503",
+            "401", "429", "404", "json-rpc-error", "unknown",
+        ],
     )
     @pytest.mark.asyncio
     async def test_only_failures_shared_by_every_caller_are_cached(
@@ -656,6 +680,107 @@ class TestDiscoveryFailureCache:
         await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
 
         assert self._calls_for(servers.client, "effis") == (1 if skipped else 2)
+
+    @pytest.mark.asyncio
+    async def test_one_turn_probes_when_the_window_ends(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-0")
+
+        clock.now += 30
+        servers.gate = asyncio.Event()
+        probe = asyncio.create_task(_load_mcp_tools_for_servers(effis, mcp_user_id="user-1"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # The other turns must not wait for the probe: a second probe would block.
+        others = await asyncio.wait_for(
+            asyncio.gather(
+                *[_load_mcp_tools_for_servers(effis, mcp_user_id=f"user-{n}") for n in range(2, 6)]
+            ),
+            timeout=1,
+        )
+
+        assert others == [[], [], [], []]
+        assert self._calls_for(servers.client, "effis") == 2
+        servers.gate.set()
+        assert await probe == []
+        assert self._calls_for(servers.client, "effis") == 2
+
+    @pytest.mark.asyncio
+    async def test_a_list_built_during_a_probe_expires_within_a_window(self, clock, servers):
+        servers.down = {"dummy"}
+        both = [
+            _mcp_server("effis", "https://effis.example/mcp"),
+            _mcp_server("dummy", "https://dummy.example/mcp"),
+        ]
+        await _load_mcp_tools_for_servers(both[1:], mcp_user_id="user-0")
+
+        clock.now += 30
+        servers.gate = asyncio.Event()
+        probe = asyncio.create_task(_load_mcp_tools_for_servers(both[1:], mcp_user_id="user-1"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await _load_mcp_tools_for_servers(both, mcp_user_id="user-2")
+        servers.gate.set()
+        servers.down = set()
+        await probe
+
+        clock.now += 30
+        tools = await _load_mcp_tools_for_servers(both, mcp_user_id="user-2")
+
+        assert sorted(tool.name for tool in tools) == ["dummy_tool", "effis_tool"]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_probe_frees_the_server(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        clock.now += 30
+        servers.gate = asyncio.Event()
+        probe = asyncio.create_task(_load_mcp_tools_for_servers(effis, mcp_user_id="user-1"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+
+        servers.gate = None
+        servers.down = set()
+        tools = await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        assert [tool.name for tool in tools] == ["effis_tool"]
+
+    @pytest.mark.asyncio
+    async def test_an_old_outage_is_logged_as_a_new_one(self, clock, servers, _policy_log):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        clock.now += 30 + 10 * 30 + 1
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        assert self._calls_for(servers.client, "effis") == 2
+        assert _policy_log.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_the_proxy_route_fails_on_its_own(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        with patch(
+            f"{_LOADER}.backend_mcp_proxy_url", return_value="http://127.0.0.1:8000/mcp/effis"
+        ):
+            await _load_mcp_tools_for_servers(
+                effis, mcp_proxy_bearer_token="user-jwt", mcp_user_id="user-1"
+            )
+            servers.down = set()
+            direct = await _load_mcp_tools_for_servers(effis, mcp_user_id="user-2")
+            proxied = await _load_mcp_tools_for_servers(
+                effis, mcp_proxy_bearer_token="user-jwt", mcp_user_id="user-3"
+            )
+
+        assert [tool.name for tool in direct] == ["effis_tool"]
+        assert proxied == []
 
     @pytest.mark.asyncio
     async def test_a_new_url_is_tried_at_once(self, clock, servers):
@@ -688,6 +813,12 @@ class TestDiscoveryFailureCache:
             "eve.setup.mcp_tool_loading_s": 0.0,
             "eve.mcp.servers_unavailable": ("dummy",),
         }
+        request.mcp_proxy_bearer_token = "user-jwt"
+        with patch(
+            f"{_LOADER}.backend_mcp_proxy_url", return_value="http://127.0.0.1:8000/mcp/x"
+        ):
+            assert _mcp_setup_attributes(request, {}) == {}
+        request.mcp_proxy_bearer_token = None
 
         clock.now += 30
         assert _mcp_setup_attributes(request, {}) == {}
