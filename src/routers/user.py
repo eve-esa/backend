@@ -8,7 +8,13 @@ from pymongo import ReturnDocument
 from src.config import API_KEY_MAX_ACTIVE_PER_USER
 from src.database.models.user import User
 from src.middlewares.auth import AuthContext, get_auth_context, get_current_user
-from src.schemas.auth import ApiKeyItem, CreateApiKeyRequest, CreateApiKeyResponse
+from src.schemas.auth import (
+    ApiKeyItem,
+    ApiKeyUsageItem,
+    ApiKeyUsageResponse,
+    CreateApiKeyRequest,
+    CreateApiKeyResponse,
+)
 from src.schemas.user import (
     StorageUsageResponse,
     TokenUsageResponse,
@@ -17,6 +23,7 @@ from src.schemas.user import (
     to_user_public,
 )
 from src.services import api_keys
+from src.services.api_key_usage import get_usage_by_key
 from src.services.storage_quota import (
     apply_storage_listing_delta,
     get_storage_usage_summary,
@@ -183,6 +190,37 @@ async def list_api_keys(
     """
     response.headers["X-API-Key-Limit"] = str(API_KEY_MAX_ACTIVE_PER_USER)
     return await api_keys.list_api_keys(auth, include_revoked=include_revoked)
+
+
+@router.get("/api-keys/usage", response_model=ApiKeyUsageResponse)
+async def get_api_key_usage(user: User = Depends(get_current_user)) -> ApiKeyUsageResponse:
+    """
+    Requests and tokens of each of the user's API keys in the current budget period.
+
+    Keys without any call are left out. An account without a budget period gets
+    the last 30 days, with ``period_end`` null.
+
+    Args:
+        user (User): Authenticated caller, key or session.
+
+    Returns:
+        The period, and per key its totals and the split by kind of call.
+    """
+    budget = await get_token_usage_summary(user)
+    since, usage = await get_usage_by_key(user, budget["period_start"])
+    return ApiKeyUsageResponse(
+        period_start=since,
+        period_end=budget["period_end"] if budget["period_start"] else None,
+        keys=[
+            ApiKeyUsageItem(
+                id=key_id,
+                requests=sum(count["requests"] for count in kinds.values()),
+                tokens=sum(count["tokens"] for count in kinds.values()),
+                by_kind=kinds,
+            )
+            for key_id, kinds in usage.items()
+        ],
+    )
 
 
 @router.delete("/api-keys/{key_id}", status_code=204)

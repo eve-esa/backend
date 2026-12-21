@@ -104,3 +104,25 @@ class ApiKeyItem(BaseModel):
 
 class CreateApiKeyResponse(ApiKeyItem):
     token: str
+
+
+# models: /v1, retrieve: document search, toolkits: /mcp.
+ApiKeyUsageKind = Literal["models", "chat", "retrieve", "toolkits", "upload"]
+
+
+class ApiKeyUsageCount(BaseModel):
+    requests: int = 0
+    tokens: int = 0
+
+
+class ApiKeyUsageItem(ApiKeyUsageCount):
+    """One key's usage in the period: the totals, and the same split by kind of call."""
+
+    id: str
+    by_kind: dict[ApiKeyUsageKind, ApiKeyUsageCount] = Field(default_factory=dict)
+
+
+class ApiKeyUsageResponse(BaseModel):
+    period_start: UtcDatetime
+    period_end: Optional[UtcDatetime] = None
+    keys: list[ApiKeyUsageItem]

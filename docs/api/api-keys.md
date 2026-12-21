@@ -77,6 +77,45 @@ passed. Response header `X-API-Key-Limit` carries the active-key cap. Each item:
 false for a session-authenticated call). `token_suffix` and the raw token are never the
 same thing: the suffix is the last 6 hex characters, kept only for display as `eve_…a1b2c3`.
 
+## Usage
+
+`GET /users/api-keys/usage`
+
+Requests and tokens of each key in the current budget period, the same period as
+`GET /users/me/token-usage`. An account without a budget period gets the last 30 days and
+a null `period_end`. A key without calls in the period is left out.
+
+```json
+{
+  "period_start": "2026-12-01T09:30:12Z",
+  "period_end": "2027-01-01T09:30:12Z",
+  "keys": [
+    {
+      "id": "...",
+      "requests": 12,
+      "tokens": 5400,
+      "by_kind": {
+        "models": {"requests": 10, "tokens": 5200},
+        "retrieve": {"requests": 2, "tokens": 200}
+      }
+    }
+  ]
+}
+```
+
+| Kind | Calls |
+| --- | --- |
+| `models` | `/v1/*` |
+| `chat` | Conversation messages and generation |
+| `retrieve` | `POST /retrieve` |
+| `toolkits` | Tool calls on `/mcp/*`; they spend no tokens |
+| `upload` | File uploads; they spend no tokens |
+
+`tokens` is what was charged to the budget. A chat turn made with a key can also add
+`retrieve` and `toolkits` calls, because its tools call EVE with the same key. A call that
+failed still counts as a request; one refused by the request rate limit does not. `chat`, `retrieve` and `upload` are counted from
+the release that added this route; `models` and `toolkits` calls were recorded before it.
+
 ## Revoke
 
 `DELETE /users/api-keys/{id}`

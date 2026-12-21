@@ -236,6 +236,13 @@ async def ensure_indexes() -> None:
         name="openai_usage_by_api_key_time",
     )
 
+    # Usage of a user's keys in one period (GET /users/api-keys/usage).
+    await _create_index(
+        get_collection("api_key_usage"),
+        [("user_id", 1), ("timestamp", -1)],
+        name="api_key_usage_by_user_time",
+    )
+
     await _create_index(
         api_keys,
         [("key_hash", 1)],

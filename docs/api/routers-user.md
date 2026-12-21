@@ -115,6 +115,7 @@ curl walkthrough live in [API keys](api-keys.md); this page only links the endpo
 
 - `POST /users/api-keys`: create a key. Body optional, every field optional.
 - `GET /users/api-keys[?include_revoked=true]`: list this user's keys.
+- `GET /users/api-keys/usage`: requests and tokens per key in the current budget period.
 - `DELETE /users/api-keys/{id}`: revoke a key, cascading to its children.
 
 ## Full API reference
