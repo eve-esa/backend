@@ -52,8 +52,11 @@ from src.services import model_health
 from src.services.image_catalog import append_image_context
 from src.services.llm_usage import (
     LlmUsageCallback,
+    end_open_runs,
     llm_purpose,
     note_provider_usage,
+    stop_tracking_runs,
+    track_started_runs,
 )
 from src.utils.helpers import (
     str_token_counter,
@@ -328,14 +331,16 @@ def _with_delta_content(chunk: dict, content: Any) -> dict:
     return patched
 
 
-def _usage_tracking(endpoint: str) -> Dict[str, Any]:
+def _usage_tracking(endpoint: str, *, stream_usage: bool = True) -> Dict[str, Any]:
     """Client kwargs that write one llm_usage row per call.
 
     ``stream_usage``: with a custom ``base_url`` langchain-openai leaves it off,
     and vLLM and JSC then send no ``usage`` on a stream. Each call answers
-    with a final ``usage`` chunk once it is on.
+    with a final ``usage`` chunk once it is on. It stays off for a user's own
+    model: a server that rejects ``stream_options`` would fail every streamed
+    turn, and those calls are paid with the user's key.
     """
-    return {"stream_usage": True, "callbacks": [LlmUsageCallback(endpoint)]}
+    return {"stream_usage": stream_usage, "callbacks": [LlmUsageCallback(endpoint)]}
 
 
 class ReasoningChatOpenAI(ChatOpenAI):
@@ -373,9 +378,23 @@ class ReasoningChatOpenAI(ChatOpenAI):
         )
         if generation is not None and reasoning:
             generation.message.additional_kwargs["reasoning_content"] = reasoning
-        if chunk.get("usage"):
-            note_provider_usage(chunk.get("model"), chunk["usage"])
+        # beta.chat.completions.stream (structured output) nests the
+        # provider chunk under "chunk".
+        source = chunk if chunk.get("usage") else (chunk.get("chunk") or {})
+        if source.get("usage"):
+            note_provider_usage(source.get("model"), source["usage"])
         return generation
+
+    async def agenerate(self, *args: Any, **kwargs: Any) -> Any:
+        """``agenerate`` that writes the usage row of a call cancelled mid-flight."""
+        started, token = track_started_runs()
+        try:
+            return await super().agenerate(*args, **kwargs)
+        except BaseException as exc:
+            end_open_runs(started, exc)
+            raise
+        finally:
+            stop_tracking_runs(token)
 
     def _create_chat_result(
         self,
@@ -822,7 +841,7 @@ class LLMManager:
             temperature=custom_model_temperature(base_url),
             timeout=MODEL_TIMEOUT,
             max_retries=0,
-            **_usage_tracking("custom"),
+            **_usage_tracking("custom", stream_usage=False),
         )
         client.profile = {**(client.profile or {}), **NO_FILE_PARTS}
         return client

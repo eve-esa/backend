@@ -1,12 +1,15 @@
 """llm_usage: one row per model call, with the provider's usage unchanged."""
 
+import asyncio
 import json
 from typing import Any, Dict, List
 
 import httpx
 import pytest
+from langchain_core.messages import AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 
+from src.core import llm_manager as llm_manager_module
 from src.core.llm_manager import LLMManager, ReasoningChatOpenAI, _usage_tracking
 from src.routers.openai_proxy import _parse_sse_chunks
 from src.services import llm_usage, openai_usage
@@ -235,14 +238,71 @@ def test_a_sync_call_is_recorded(rows):
     assert rows[0]["purpose"] == "classic_answer"
 
 
-def test_every_client_the_manager_builds_records_usage():
+_PLATFORM_BUILDERS = {
+    "main": "_get_main_llm",
+    "fallback": "_get_fallback_llm",
+    "satcom_small": "_get_satcom_small_llm",
+    "satcom_large": "_get_satcom_large_llm",
+    "eve_jsc": "_get_eve_jsc_llm",
+    "jsc_large": "_get_jsc_large_llm",
+}
+
+
+def _configured_manager(monkeypatch) -> LLMManager:
+    for name in ("MAIN_MODEL_API_KEY", "FALLBACK_MODEL_API_KEY", "SATCOM_RUNPOD_API_KEY", "EVE_JSC_API_KEY"):
+        monkeypatch.setattr(llm_manager_module, name, "k")
+    manager = LLMManager()
+    for attr in ("main", "fallback", "satcom_small", "satcom_large", "eve_jsc"):
+        setattr(manager, f"_{attr}_base_url", "http://upstream.test/v1")
+        setattr(manager, f"_{attr}_model_name", "m")
+    manager._jsc_large_model_name = "m"
+    return manager
+
+
+@pytest.mark.parametrize("endpoint, builder", sorted(_PLATFORM_BUILDERS.items()))
+def test_every_platform_client_records_usage(monkeypatch, endpoint, builder):
+    client = getattr(_configured_manager(monkeypatch), builder)()
+
+    assert client.stream_usage is True
+    assert [type(cb) for cb in client.callbacks] == [LlmUsageCallback]
+    assert client.callbacks[0].endpoint == endpoint
+
+
+def test_a_users_own_model_records_usage_without_stream_options():
     client = LLMManager().build_custom_client(
         base_url="http://custom.test/v1", model_name="m", api_key="k"
     )
 
-    assert client.stream_usage is True
+    # A server that rejects stream_options would fail every streamed turn.
+    assert client.stream_usage is False
     assert [type(cb) for cb in client.callbacks] == [LlmUsageCallback]
     assert client.callbacks[0].endpoint == "custom"
+
+
+async def test_a_cancelled_call_writes_a_cancelled_row_and_frees_its_run(rows):
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(10)
+        return httpx.Response(200, json=_completion(MISTRAL_USAGE))
+
+    llm = _client(slow)
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(llm.ainvoke("hi", config=llm_purpose("rag_decision")), 0.1)
+
+    assert [(r["purpose"], r["status"], r["response"]) for r in rows] == [
+        ("rag_decision", "cancelled", None)
+    ]
+    assert llm.callbacks[0]._runs == {}
+
+
+def test_a_structured_output_stream_keeps_the_nested_usage():
+    # beta.chat.completions.stream wraps the provider chunk under "chunk".
+    llm = _client(_json_handler({}))
+    event = {"type": "chunk", "chunk": {**_chunk("", usage=VLLM_USAGE, choices=False)}}
+
+    llm._convert_chunk_to_generation_chunk(event, AIMessageChunk, {})
+
+    assert llm_usage._take_provider_usage() == {"model": "eve-esa/EVE-Instruct", "usage": VLLM_USAGE}
 
 
 # ── the gateway ────────────────────────────────────────────────────────────

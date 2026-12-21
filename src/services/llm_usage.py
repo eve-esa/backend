@@ -33,7 +33,7 @@ import asyncio
 import logging
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from uuid import UUID
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -75,6 +75,13 @@ STATUS_CANCELLED = "cancelled"
 # streams in a gathered task of its own when a graph streams messages.
 _provider_usage: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
     "llm_provider_usage", default=None
+)
+
+
+# Runs started inside one ``agenerate`` call, so the client can end the ones
+# LangChain leaves open. See :func:`end_open_runs`.
+_started_runs: ContextVar[Optional[List[Tuple["LlmUsageCallback", UUID]]]] = ContextVar(
+    "llm_started_runs", default=None
 )
 
 
@@ -132,6 +139,30 @@ def note_provider_usage(model: Any, usage: Any) -> None:
     _provider_usage.set(
         {"model": model if isinstance(model, str) else None, "usage": _without_nones(usage)}
     )
+
+
+def track_started_runs() -> Tuple[List[Tuple["LlmUsageCallback", UUID]], Any]:
+    """Start collecting the runs this context starts; returns the list and a reset token."""
+    started: List[Tuple["LlmUsageCallback", UUID]] = []
+    return started, _started_runs.set(started)
+
+
+def stop_tracking_runs(token: Any) -> None:
+    _started_runs.reset(token)
+
+
+def end_open_runs(started: List[Tuple["LlmUsageCallback", UUID]], error: BaseException) -> None:
+    """Write a row for each run in *started* that has not ended.
+
+    ``BaseChatModel.agenerate`` calls ``on_llm_end`` / ``on_llm_error`` only
+    after its ``asyncio.gather`` returns. When the task awaiting it is
+    cancelled (Stop, a turn deadline, a client disconnect) neither runs: the
+    row would never be written and the run would stay in ``_runs``. A run
+    that already ended is skipped.
+    """
+    cancelled = isinstance(error, (asyncio.CancelledError, GeneratorExit))
+    for callback, run_id in started:
+        callback._finish(run_id, STATUS_CANCELLED if cancelled else STATUS_ERROR, None)
 
 
 def _take_provider_usage() -> Optional[Dict[str, Any]]:
@@ -244,6 +275,9 @@ class LlmUsageCallback(BaseCallbackHandler):
             "api_key_id": api_key_id_context.get(),
             "message_id": message_id_context.get(),
         }
+        started = _started_runs.get()
+        if started is not None:
+            started.append((self, run_id))
 
     def on_chat_model_start(self, serialized, messages, *, run_id, metadata=None, **kwargs):
         self._start(run_id, metadata, kwargs)
