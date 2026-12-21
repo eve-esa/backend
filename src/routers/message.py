@@ -16,7 +16,6 @@ from src.config import (
     AGENTIC_TURN_DEADLINE,
     CLASSIC_GENERATION_TIMEOUT,
     IS_PROD,
-    MODEL_TIMEOUT,
 )
 from src.core.llm_manager import LLMType
 from src.database.models.co2eq_comparison import CO2EQComparison
@@ -65,6 +64,7 @@ from src.services.hallucination_detector import (
     build_tool_evidence,
     hallucination_answer_prompt,
     load_new_turn_history_prefix,
+    stream_answer,
 )
 from src.services.langfuse_scores import schedule_feedback_scores
 from src.services.llm_inference import invoke_llm_and_consume_tokens
@@ -96,7 +96,6 @@ from src.utils.helpers import (
     pluralize,
 )
 from src.utils.sse_keepalive import with_sse_keepalive
-from src.services.llm_usage import llm_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -1763,6 +1762,7 @@ async def stream_hallucination(
             rewritten_request.user_id = requesting_user.id
 
             context = ""
+            results = []
             retrieved_docs = []
             rag_latencies = {}
             try:
@@ -1789,48 +1789,11 @@ async def stream_hallucination(
             yield f"data: {json.dumps({'type': 'status', 'content': 'Generating answer...'})}\n\n"
             final_answer_chunks = []
             t2 = time.perf_counter()
-            # Try primary provider streaming first with a first-token timeout, then fallback to Mistral
-            llm = detector.llm_manager.get_client_for_model(
-                message.request_input.llm_type
-            )
-            used_stream = False
-            try:
-                astream = llm.astream(prompt, config=llm_purpose("hallucination_answer"))
-                # Enforce first token timeout similar to generate_answer
-                llm_instruct_timeout = MODEL_TIMEOUT
-                async with asyncio.timeout(llm_instruct_timeout):
-                    first = await astream.__anext__()
-                    first_text = getattr(first, "content", None)
-                    if first_text:
-                        final_answer_chunks.append(first_text)
-                        yield f"data: {json.dumps({'type': 'token', 'content': first_text})}\n\n"
-                # Continue without timeout
-                async for token in astream:
-                    text = getattr(token, "content", None)
-                    if not text:
-                        continue
-                    final_answer_chunks.append(text)
-                    yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
-                used_stream = True
-            except Exception:
-                used_stream = False
-
-            # Fallback to Mistral streaming if needed
-            if not used_stream:
-                logger.info("Hallucination Falling back to Mistral streaming")
-                async for (
-                    token,
-                    _prompt,
-                ) in detector.llm_manager.generate_answer_mistral_stream(
-                    query=rewritten_question or message.input,
-                    context=context or "",
-                    temperature=getattr(message.request_input, "temperature", 0.3),
-                    conversation_context="",
-                ):
-                    if not token:
-                        continue
-                    final_answer_chunks.append(str(token))
-                    yield f"data: {json.dumps({'type': 'token', 'content': str(token)})}\n\n"
+            async for text in stream_answer(
+                detector.llm_manager, prompt, llm_type=message.request_input.llm_type
+            ):
+                final_answer_chunks.append(text)
+                yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
 
             final_latency = time.perf_counter() - t2
 
