@@ -220,7 +220,9 @@ async def _run_turn(dummy_mcp) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     request = GenerationRequest(
         query=f"Ask the probe about {QUERY_MARK}", llm_type="main", agent="react"
     )
-    request.mcp_server_configs = [SimpleNamespace(name=SERVER)]
+    request.mcp_server_configs = [
+        SimpleNamespace(name=SERVER, config=SimpleNamespace(url=None, transport=None))
+    ]
     model = _scripted_model()
     endpoint = build_endpoint_metadata(requested="main", chain=["main"], answered="main")
 

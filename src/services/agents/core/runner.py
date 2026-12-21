@@ -129,6 +129,7 @@ from src.services.sources.citations import (
     shift_offset,
     strip_handles,
 )
+from src.services.mcp.tool_cache import unavailable_servers
 from src.services.mcp.tool_loader import (
     MCP_SERVER_METADATA_KEY,
     _MCPToolsWithClient,
@@ -1436,6 +1437,29 @@ def _with_request_rag_defaults(
         object.__setattr__(bound_tool, "func", func_with_defaults)
 
     return bound_tool
+
+
+def _mcp_setup_attributes(
+    request: GenerationRequest, setup_latencies: Dict[str, float]
+) -> Dict[str, Any]:
+    """Root span attributes for MCP tool loading.
+
+    Tools load before the root span opens, so the turn's trace carries their
+    timing here: a server whose discovery failed costs the first turn its
+    timeout, and the next turns skip it (``eve.mcp.servers_unavailable``).
+    """
+    attributes: Dict[str, Any] = {}
+    loading_s = setup_latencies.get("setup_mcp_tool_loading_s")
+    if loading_s is not None:
+        attributes["eve.setup.mcp_tool_loading_s"] = round(loading_s, 3)
+    try:
+        unavailable = unavailable_servers(getattr(request, "mcp_server_configs", None) or [])
+    except Exception as exc:  # never fail a turn over a span attribute
+        logger.debug("mcp.servers_unavailable not computed: %s", type(exc).__name__)
+        unavailable = []
+    if unavailable:
+        attributes["eve.mcp.servers_unavailable"] = tuple(unavailable)
+    return attributes
 
 
 async def _build_tools(
@@ -3699,6 +3723,7 @@ async def generate_answer_agentic(
                     "eve.pipeline": "agentic",
                     "eve.stream": False,
                     "eve.agent_graph": agent_graph_type,
+                    **_mcp_setup_attributes(request, setup_latencies),
                 },
             ) as root_span:
                 set_llm_attributes(root_span, endpoint_metadata, include_answered=False)
@@ -4636,6 +4661,7 @@ async def generate_answer_agentic_stream_helper(
                     "eve.pipeline": "agentic",
                     "eve.stream": True,
                     "eve.agent_graph": agent_graph_type,
+                    **_mcp_setup_attributes(request, setup_latencies),
                 },
                 stop_event=cancel_event,
             ) as root_span, cancel_is_stop():

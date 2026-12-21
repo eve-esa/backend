@@ -460,6 +460,11 @@ AGENTCORE_CLIENT_SECRET = os.getenv("AGENTCORE_CLIENT_SECRET", "").strip()
 MCP_PROXY_BASE_URL = os.getenv("MCP_PROXY_BASE_URL", "").strip()
 MCP_PROXY_INTERNAL_BASE_URL = os.getenv("MCP_PROXY_INTERNAL_BASE_URL", "").strip()
 MCP_TOOLS_CACHE_TTL = float(os.getenv("MCP_TOOLS_CACHE_TTL", "300"))
+# Seconds an MCP server whose tool discovery timed out, could not connect, or
+# answered 5xx is skipped by every turn in this process before it is tried again.
+MCP_TOOLS_DISCOVERY_FAILURE_TTL = float(
+    os.getenv("MCP_TOOLS_DISCOVERY_FAILURE_TTL", "30")
+)
 # OpenAI-compatible proxy — upstream base URL (e.g. "https://example.com") and optional API key
 OPENAI_PROXY_UPSTREAM_URL = os.getenv("OPENAI_PROXY_UPSTREAM_URL", "").strip()
 OPENAI_PROXY_API_KEY = os.getenv("OPENAI_PROXY_API_KEY", "").strip()

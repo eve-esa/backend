@@ -2,8 +2,10 @@
 
 import gc
 import weakref
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from src.database.models.mcp_server import MCPServer, ToolConfig, ToolTransport
@@ -475,3 +477,227 @@ class TestMcpToolCache:
 
         assert tool_cache._get_cached_entry(cache_key) is None
         assert cache_key not in tool_cache._mcp_tools_cache
+
+
+_CACHE = "src.services.mcp.tool_cache"
+
+
+def _http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://effis.example/mcp")
+    return httpx.HTTPStatusError(
+        f"HTTP {status}", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+def _caused_by(cause: BaseException) -> RuntimeError:
+    error = RuntimeError("wrapped")
+    error.__cause__ = cause
+    return error
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class TestDiscoveryFailureCache:
+    """A server whose discovery fails is skipped for the failure window."""
+
+    @pytest.fixture
+    def clock(self):
+        clock = _Clock()
+        with patch(f"{_CACHE}.time", SimpleNamespace(monotonic=clock.monotonic)), patch(
+            f"{_CACHE}.MCP_TOOLS_DISCOVERY_FAILURE_TTL", 30.0
+        ), patch(f"{_CACHE}.MCP_TOOLS_CACHE_TTL", 300.0):
+            yield clock
+
+    @pytest.fixture
+    def servers(self):
+        """``down`` names the servers whose discovery raises ``error``."""
+        state = SimpleNamespace(down=set(), error=RuntimeError("down"), tools={})
+
+        async def get_tools(*, server_name=None):
+            if server_name in state.down:
+                raise state.error
+            return state.tools.setdefault(server_name, [SimpleNamespace(name=f"{server_name}_tool", metadata=None)])
+
+        client = MagicMock()
+        client.get_tools = AsyncMock(side_effect=get_tools)
+        with patch(f"{_LOADER}._mcp_adapters_available", True), patch(
+            f"{_LOADER}.MultiServerMCPClient", return_value=client
+        ), patch(f"{_LOADER}.get_cognito_token_provider", return_value=None), patch(
+            f"{_LOADER}.LatencyInterceptor", return_value=MagicMock()
+        ), patch(f"{_LOADER}.logger") as logger:
+            state.client = client
+            state.logger = logger
+            yield state
+
+    @staticmethod
+    def _calls_for(client, server_name: str) -> int:
+        return sum(
+            1 for call in client.get_tools.await_args_list
+            if call.kwargs.get("server_name") == server_name
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_next_turn_skips_a_down_server(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+
+        assert await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1") == []
+        assert await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1") == []
+
+        assert self._calls_for(servers.client, "effis") == 1
+
+    @pytest.mark.asyncio
+    async def test_another_user_skips_it_too(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-2")
+
+        assert self._calls_for(servers.client, "effis") == 1
+
+    @pytest.mark.asyncio
+    async def test_the_server_is_tried_again_after_the_window(self, clock, servers):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        clock.now += 29
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+        assert self._calls_for(servers.client, "effis") == 1
+
+        servers.down = set()
+        clock.now += 1
+        tools = await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        assert [tool.name for tool in tools] == ["effis_tool"]
+        assert self._calls_for(servers.client, "effis") == 2
+        recovered = [
+            call for call in servers.logger.info.call_args_list
+            if "answers tool discovery again" in call.args[0]
+        ]
+        assert len(recovered) == 1
+        assert recovered[0].args[1:] == ("effis", 30.0)
+
+    @pytest.mark.asyncio
+    async def test_a_list_missing_a_server_expires_with_its_window(self, clock, servers):
+        servers.down = {"dummy"}
+        both = [
+            _mcp_server("effis", "https://effis.example/mcp"),
+            _mcp_server("dummy", "https://dummy.example/mcp"),
+        ]
+
+        first = await _load_mcp_tools_for_servers(both, mcp_user_id="user-1")
+        assert [tool.name for tool in first] == ["effis_tool"]
+
+        clock.now += 29
+        cached = await _load_mcp_tools_for_servers(both, mcp_user_id="user-1")
+        assert [tool.name for tool in cached] == ["effis_tool"]
+        assert servers.client.get_tools.await_count == 2
+
+        servers.down = set()
+        clock.now += 1
+        tools = await _load_mcp_tools_for_servers(both, mcp_user_id="user-1")
+
+        assert sorted(tool.name for tool in tools) == ["dummy_tool", "effis_tool"]
+
+    @pytest.mark.asyncio
+    async def test_a_full_list_keeps_the_normal_ttl(self, clock, servers):
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        clock.now += 299
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        assert servers.client.get_tools.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_an_outage_is_logged_once(self, clock, servers, _policy_log):
+        servers.down = {"effis"}
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+
+        for _ in range(3):
+            await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+            clock.now += 31
+
+        assert self._calls_for(servers.client, "effis") == 3
+        assert _policy_log.await_count == 1
+        assert servers.logger.error.call_count == 1
+        assert servers.logger.warning.call_count == 1
+
+    @pytest.mark.parametrize(
+        ("error", "skipped"),
+        [
+            (TimeoutError(), True),
+            (httpx.ConnectError("refused"), True),
+            (_http_error(503), True),
+            (BaseExceptionGroup("task group", [_http_error(502)]), True),
+            (_http_error(401), False),
+            (BaseExceptionGroup("task group", [_http_error(403)]), False),
+            (_caused_by(_http_error(404)), False),
+        ],
+        ids=["timeout", "connect", "503", "502-in-group", "401", "403-in-group", "404-as-cause"],
+    )
+    @pytest.mark.asyncio
+    async def test_only_failures_shared_by_every_caller_are_cached(
+        self, clock, servers, error, skipped
+    ):
+        servers.down = {"effis"}
+        servers.error = error
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+
+        assert self._calls_for(servers.client, "effis") == (1 if skipped else 2)
+
+    @pytest.mark.asyncio
+    async def test_a_new_url_is_tried_at_once(self, clock, servers):
+        servers.down = {"effis"}
+        await _load_mcp_tools_for_servers(
+            [_mcp_server("effis", "https://old.example/mcp")], mcp_user_id="user-1"
+        )
+
+        await _load_mcp_tools_for_servers(
+            [_mcp_server("effis", "https://new.example/mcp")], mcp_user_id="user-1"
+        )
+
+        assert self._calls_for(servers.client, "effis") == 2
+
+    @pytest.mark.asyncio
+    async def test_the_turn_span_names_the_skipped_server(self, clock, servers):
+        from src.services.agents.core.runner import _mcp_setup_attributes
+
+        servers.down = {"dummy"}
+        request = GenerationRequest(query="test")
+        request.mcp_server_configs = [
+            _mcp_server("effis", "https://effis.example/mcp"),
+            _mcp_server("dummy", "https://dummy.example/mcp"),
+        ]
+        await _load_mcp_tools_for_servers(request.mcp_server_configs, mcp_user_id="user-1")
+
+        attributes = _mcp_setup_attributes(request, {"setup_mcp_tool_loading_s": 0.00042})
+
+        assert attributes == {
+            "eve.setup.mcp_tool_loading_s": 0.0,
+            "eve.mcp.servers_unavailable": ("dummy",),
+        }
+
+        clock.now += 30
+        assert _mcp_setup_attributes(request, {}) == {}
+
+    def test_turn_attributes_never_raise(self):
+        from src.services.agents.core.runner import _mcp_setup_attributes
+
+        request = GenerationRequest(query="test")
+        request.mcp_server_configs = [SimpleNamespace(name="no-config-row")]
+
+        assert _mcp_setup_attributes(request, {"setup_mcp_tool_loading_s": 1.23456}) == {
+            "eve.setup.mcp_tool_loading_s": 1.235
+        }

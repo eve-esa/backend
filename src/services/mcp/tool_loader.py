@@ -7,6 +7,9 @@ import contextlib
 import logging
 from typing import Any, Dict, List, Optional
 
+import httpx
+
+from src.config import MCP_TOOLS_DISCOVERY_FAILURE_TTL
 from src.observability.context import child_span
 from src.services.agents.core.interceptors import (
     ErrorLoggingInterceptor,
@@ -16,7 +19,13 @@ from src.services.agents.graphs_bundle import graphs_base_module
 from src.services.mcp.artifact_ingestion import ArtifactInterceptor
 from src.services.mcp.retrieval_ingestion import RetrievalContextInterceptor
 from src.services.mcp.proxy_url import backend_mcp_proxy_url
-from src.services.mcp.tool_cache import get_or_load_mcp_tools
+from src.services.mcp.tool_cache import (
+    discovery_retry_at,
+    get_or_load_mcp_tools,
+    record_discovery_failure,
+    record_discovery_success,
+    server_identity,
+)
 from src.services.mcp.user_token_scope import (
     announce_user_token_forwarded,
     forwards_user_token,
@@ -169,12 +178,88 @@ def _build_mcp_connections(
     return connections, uses_proxy, skipped_missing_url
 
 
+def _http_statuses(exc: BaseException) -> set[int]:
+    """HTTP statuses in ``exc``, its exception group members, causes and contexts."""
+    statuses: set[int] = set()
+    pending: List[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, httpx.HTTPStatusError):
+            statuses.add(current.response.status_code)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        pending.extend(
+            linked
+            for linked in (current.__cause__, current.__context__)
+            if linked is not None
+        )
+    return statuses
+
+
+def _is_shared_failure(exc: BaseException) -> bool:
+    """True when discovery failed for every caller: no answer, or a 5xx.
+
+    A 4xx comes back fast, so skipping the server saves nothing, and it can be
+    about this caller alone (an expired bearer at the proxy ingress).
+    """
+    return all(status >= 500 for status in _http_statuses(exc))
+
+
+async def _report_discovery_failure(
+    server_name: str, identity: str, exc: Exception
+) -> bool:
+    """Log a failed discovery. False when an outage already logged covers it."""
+    shared = _is_shared_failure(exc)
+    if shared and not record_discovery_failure(identity):
+        logger.debug(
+            "MCP server %r still fails tool discovery: %s",
+            server_name,
+            type(exc).__name__,
+        )
+        return False
+    logger.error(
+        "Failed to load MCP tools from server %r%s: %s",
+        server_name,
+        f"; skipping it for {MCP_TOOLS_DISCOVERY_FAILURE_TTL:g} s" if shared else "",
+        exc,
+        exc_info=True,
+    )
+    await persist_policy_event(
+        policy="mcp_load",
+        description=f"Failed to load MCP tools from server {server_name!r}",
+        source="mcp_load",
+        error=exc,
+        extra={"server": server_name},
+    )
+    return True
+
+
+def _skip_failed_servers(mcp_server_configs: List[Any]) -> List[Any]:
+    """The servers to try: those not inside a discovery failure window."""
+    reachable: List[Any] = []
+    for srv in mcp_server_configs:
+        if discovery_retry_at(server_identity(srv)) is None:
+            reachable.append(srv)
+            continue
+        logger.debug("Skipping MCP server %r: its tool discovery failed recently", srv.name)
+    return reachable
+
+
 async def _discover_mcp_tools_uncached(
     mcp_server_configs: List[Any],
     *,
     mcp_proxy_bearer_token: Optional[str] = None,
 ) -> tuple[Any, List[Any], bool]:
     """Discover MCP tools from live servers (cache miss path)."""
+    mcp_server_configs = _skip_failed_servers(mcp_server_configs)
+    if not mcp_server_configs:
+        return MultiServerMCPClient({}), [], False
+    identities = {srv.name: server_identity(srv) for srv in mcp_server_configs}
+
     cognito_auth_header: Optional[str] = None
     token_provider = get_cognito_token_provider()
     if token_provider:
@@ -230,39 +315,37 @@ async def _discover_mcp_tools_uncached(
     # request that made it.
     artifact_interceptor.bind_client(client)
 
-    async def _load_one(server_name: str) -> tuple[str, Optional[List[Any]]]:
+    async def _load_one(server_name: str) -> tuple[str, Optional[List[Any]], bool]:
+        """``(name, tools or None, whether a failure was logged)``."""
         try:
             server_tools = await client.get_tools(server_name=server_name)
-            # The stream frames name the server from this stamp, not from the
-            # tool name prefix (`eve_retrieval_retrieve` has two underscores).
-            for tool in server_tools:
-                with contextlib.suppress(Exception):
-                    tool.metadata = {
-                        **(getattr(tool, "metadata", None) or {}),
-                        MCP_SERVER_METADATA_KEY: server_name,
-                    }
-            logger.info(
-                "Loaded %d MCP tool(s) from server %r: %s",
-                len(server_tools),
-                server_name,
-                [t.name for t in server_tools],
-            )
-            return server_name, server_tools
         except Exception as exc:
-            logger.error(
-                "Failed to load MCP tools from server %r: %s",
+            logged = await _report_discovery_failure(
+                server_name, identities[server_name], exc
+            )
+            return server_name, None, logged
+        down_for = record_discovery_success(identities[server_name])
+        if down_for is not None:
+            logger.info(
+                "MCP server %r answers tool discovery again after %.0f s",
                 server_name,
-                exc,
-                exc_info=True,
+                down_for,
             )
-            await persist_policy_event(
-                policy="mcp_load",
-                description=f"Failed to load MCP tools from server {server_name!r}",
-                source="mcp_load",
-                error=exc,
-                extra={"server": server_name},
-            )
-            return server_name, None
+        # The stream frames name the server from this stamp, not from the
+        # tool name prefix (`eve_retrieval_retrieve` has two underscores).
+        for tool in server_tools:
+            with contextlib.suppress(Exception):
+                tool.metadata = {
+                    **(getattr(tool, "metadata", None) or {}),
+                    MCP_SERVER_METADATA_KEY: server_name,
+                }
+        logger.info(
+            "Loaded %d MCP tool(s) from server %r: %s",
+            len(server_tools),
+            server_name,
+            [t.name for t in server_tools],
+        )
+        return server_name, server_tools, False
 
     results = await asyncio.gather(
         *[_load_one(server_name) for server_name in connections]
@@ -270,7 +353,9 @@ async def _discover_mcp_tools_uncached(
 
     tools: List[Any] = []
     failed_servers: List[str] = []
-    for server_name, server_tools in results:
+    failure_logged = False
+    for server_name, server_tools, logged in results:
+        failure_logged = failure_logged or logged
         if server_tools is not None:
             tools.extend(server_tools)
         else:
@@ -283,7 +368,7 @@ async def _discover_mcp_tools_uncached(
             len(connections) - len(failed_servers),
             len(connections),
         )
-    elif failed_servers:
+    elif failed_servers and failure_logged:
         logger.warning(
             "No MCP tools loaded; all %d configured server(s) failed: %s",
             len(failed_servers),
