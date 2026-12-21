@@ -314,9 +314,11 @@ def _parse_sse_chunks(chunks: list[bytes]) -> tuple[tuple, Optional[dict]]:
 
     # Usage — scan in reverse for a chunk that carries it
     usage = (None, None, None)
+    raw_usage = None
     for p in reversed(payloads):
         if p.get("usage"):
             usage = _parse_usage(p)
+            raw_usage = p["usage"]
             break
 
     # Reconstruct final message by concatenating content deltas. Chat
@@ -344,6 +346,9 @@ def _parse_sse_chunks(chunks: list[bytes]) -> tuple[tuple, Optional[dict]]:
         "model": first.get("model"),
         "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
     }
+    if raw_usage is not None:
+        # As a non-streamed response carries it; llm_usage stores it unchanged.
+        reconstructed["usage"] = raw_usage
     return usage, reconstructed
 
 
@@ -779,6 +784,7 @@ class OpenAIProxyDispatcher:
                     path=path,
                     method=method,
                     model=model,
+                    endpoint=_rate_limited_endpoint(model) or parse_proxy_model(model)[0],
                     streaming=is_streaming,
                     request_body=req_body,
                     response_body=response_body,

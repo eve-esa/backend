@@ -50,6 +50,11 @@ from src.core.llm_health import (
 )
 from src.services import model_health
 from src.services.image_catalog import append_image_context
+from src.services.llm_usage import (
+    LlmUsageCallback,
+    llm_purpose,
+    note_provider_usage,
+)
 from src.utils.helpers import (
     str_token_counter,
     trim_text_to_token_limit,
@@ -323,6 +328,16 @@ def _with_delta_content(chunk: dict, content: Any) -> dict:
     return patched
 
 
+def _usage_tracking(endpoint: str) -> Dict[str, Any]:
+    """Client kwargs that write one llm_usage row per call.
+
+    ``stream_usage``: with a custom ``base_url`` langchain-openai leaves it off,
+    and vLLM and JSC then send no ``usage`` on a stream. Each call answers
+    with a final ``usage`` chunk once it is on.
+    """
+    return {"stream_usage": True, "callbacks": [LlmUsageCallback(endpoint)]}
+
+
 class ReasoningChatOpenAI(ChatOpenAI):
     """ChatOpenAI that keeps the reasoning the stock client drops.
 
@@ -358,6 +373,8 @@ class ReasoningChatOpenAI(ChatOpenAI):
         )
         if generation is not None and reasoning:
             generation.message.additional_kwargs["reasoning_content"] = reasoning
+        if chunk.get("usage"):
+            note_provider_usage(chunk.get("model"), chunk["usage"])
         return generation
 
     def _create_chat_result(
@@ -685,6 +702,7 @@ class LLMManager:
                 # SDK-level retries would burn the caller's first-token budget
                 # and hide the 5xx that must open this endpoint's circuit.
                 max_retries=0,
+                **_usage_tracking(LLMType.Main.value),
             )
         return self._main_chat_openai
 
@@ -705,6 +723,7 @@ class LLMManager:
                 temperature=0.3,
                 timeout=MODEL_TIMEOUT,
                 max_retries=0,
+                **_usage_tracking(LLMType.Fallback.value),
             )
         return self._fallback_chat
 
@@ -723,6 +742,7 @@ class LLMManager:
                 temperature=0.3,
                 timeout=MODEL_TIMEOUT,
                 max_retries=0,
+                **_usage_tracking(LLMType.Satcom_Small.value),
             )
         return self._satcom_small_chat_openai
 
@@ -741,6 +761,7 @@ class LLMManager:
                 temperature=0.3,
                 timeout=MODEL_TIMEOUT,
                 max_retries=0,
+                **_usage_tracking(LLMType.Satcom_Large.value),
             )
         return self._satcom_large_chat_openai
 
@@ -761,6 +782,7 @@ class LLMManager:
                 temperature=0.3,
                 timeout=EVE_JSC_TIMEOUT,
                 max_retries=0,
+                **_usage_tracking(LLMType.Eve_Jsc.value),
             ).guard(self._health, LLMType.Eve_Jsc.value)
         return self._eve_jsc_chat_openai
 
@@ -781,6 +803,7 @@ class LLMManager:
                 temperature=0.3,
                 timeout=JSC_LARGE_TIMEOUT,
                 max_retries=0,
+                **_usage_tracking(LLMType.Jsc_Large.value),
             ).guard(self._health, LLMType.Jsc_Large.value)
         return self._jsc_large_chat_openai
 
@@ -799,6 +822,7 @@ class LLMManager:
             temperature=custom_model_temperature(base_url),
             timeout=MODEL_TIMEOUT,
             max_retries=0,
+            **_usage_tracking("custom"),
         )
         client.profile = {**(client.profile or {}), **NO_FILE_PARTS}
         return client
@@ -1121,7 +1145,7 @@ class LLMManager:
                 system_and_prompt = (
                     f"System:\n{current_system_prompt}\n\nUser:\n{prompt}"
                 )
-            response = llm.invoke(system_and_prompt)
+            response = llm.invoke(system_and_prompt, config=llm_purpose("classic_answer"))
             return getattr(response, "content", str(response))
         except Exception as e:
             logger.error(f"Eve Instruct Main model API call failed: {str(e)}")
@@ -1147,9 +1171,9 @@ class LLMManager:
                     SystemMessage(content=current_system_prompt),
                     HumanMessage(content=prompt),
                 ]
-                response = await llm.ainvoke(messages)
+                response = await llm.ainvoke(messages, config=llm_purpose("classic_answer"))
             else:
-                response = await llm.ainvoke(prompt)
+                response = await llm.ainvoke(prompt, config=llm_purpose("classic_answer"))
             content = getattr(response, "content", str(response))
             return content
         except Exception as e:
@@ -1173,7 +1197,7 @@ class LLMManager:
                 system_and_prompt = (
                     f"System:\n{current_system_prompt}\n\nUser:\n{prompt}"
                 )
-            response = await llm.ainvoke(system_and_prompt)
+            response = await llm.ainvoke(system_and_prompt, config=llm_purpose("classic_answer"))
             content = getattr(response, "content", str(response))
             return content
         except Exception as e:
@@ -1209,17 +1233,18 @@ class LLMManager:
             SystemMessage(content=system),
             HumanMessage(content=f"Conversation transcript:\n{transcript}"),
         ]
+        summary_config = llm_purpose("conversation_summary")
         if llm is not None:
-            resp = await llm.ainvoke(messages)
+            resp = await llm.ainvoke(messages, config=summary_config)
             return getattr(resp, "content", str(resp))
 
         try:
             llm = self.get_client_for_model(self._selected_llm_type)
-            resp = await llm.ainvoke(messages)
+            resp = await llm.ainvoke(messages, config=summary_config)
             return getattr(resp, "content", str(resp))
         except Exception:
             llm = self._get_fallback_llm()
-            resp = await llm.ainvoke(messages)
+            resp = await llm.ainvoke(messages, config=summary_config)
             return getattr(resp, "content", str(resp))
 
     # summarize_context_with_map_reduce removed — load_summarize_chain blocks on import
@@ -1372,7 +1397,7 @@ class LLMManager:
                 ]
             else:
                 input_payload = prompt
-            async for event in llm.astream(input_payload):
+            async for event in llm.astream(input_payload, config=llm_purpose("classic_answer")):
                 try:
                     text = getattr(event, "content", None)
                     if not text and isinstance(event, dict):
