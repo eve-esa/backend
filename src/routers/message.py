@@ -96,6 +96,7 @@ from src.utils.helpers import (
     pluralize,
 )
 from src.utils.sse_keepalive import with_sse_keepalive
+from src.services.llm_usage import llm_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -1518,6 +1519,8 @@ async def hallucination_detect(
         raise HTTPException(
             status_code=400, detail="Message does not belong to this conversation"
         )
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     try:
         total_start = time.perf_counter()
@@ -1634,6 +1637,8 @@ async def stream_hallucination(
             status_code=400, detail="Message does not belong to this conversation"
         )
     await enforce_token_budget_or_raise(requesting_user)
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     async def _generator():
         import json
@@ -1790,7 +1795,7 @@ async def stream_hallucination(
             )
             used_stream = False
             try:
-                astream = llm.astream(prompt)
+                astream = llm.astream(prompt, config=llm_purpose("hallucination_answer"))
                 # Enforce first token timeout similar to generate_answer
                 llm_instruct_timeout = MODEL_TIMEOUT
                 async with asyncio.timeout(llm_instruct_timeout):

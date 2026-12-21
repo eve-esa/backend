@@ -6,6 +6,7 @@ from langchain_core.output_parsers import PydanticOutputParser
 from pydantic import BaseModel, Field
 
 from src.core.llm_manager import LLMManager
+from src.services.llm_usage import llm_purpose
 from src.utils.redaction import redact_secrets
 from src.utils.template_loader import get_template
 
@@ -305,11 +306,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(RewriteResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_rewrite")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(RewriteResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_rewrite")
+            )
         return response.question, response.rewritten_question
 
     async def detect(
@@ -339,11 +344,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(HallucinationResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_detect")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(HallucinationResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_detect")
+            )
         return response.label, response.reason
 
     async def llm_response(
@@ -356,11 +365,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(LLMResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_answer")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(LLMResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_answer")
+            )
         return response.response
 
     async def run(

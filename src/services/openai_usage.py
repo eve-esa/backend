@@ -24,10 +24,11 @@ documents share almost no type-specific fields.
 """
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from src.database.mongo import get_collection
+from src.services import llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ async def track_usage(
     outcome: Optional[str] = None,
     latency_ms: Optional[float] = None,
     billed_tokens: Optional[int] = None,
+    endpoint: Optional[str] = None,
 ) -> None:
     """Persist one OpenAI proxy usage event without affecting request flow.
 
@@ -62,7 +64,20 @@ async def track_usage(
     upstream response carried no usage block, and it is 0 on an upstream
     error, where nothing is charged even though the call is still tracked
     here.
+
+    Also writes the call's ``llm_usage`` row (``purpose`` ``gateway``), so that
+    collection holds every model call. ``endpoint`` is the chat endpoint a
+    ``jsc/`` model shares (``eve_jsc``, ``jsc_large``), else the provider prefix.
     """
+    _record_llm_usage(
+        user_id=user_id,
+        api_key_id=api_key_id,
+        model=model,
+        endpoint=endpoint,
+        response_body=response_body,
+        outcome=outcome,
+        latency_ms=latency_ms,
+    )
     try:
         collection = get_collection("openai_usage")
         result = await collection.insert_one(
@@ -96,3 +111,38 @@ async def track_usage(
             )
     except Exception as exc:
         logger.warning("Failed to track OpenAI proxy usage: %s", exc)
+
+
+def _record_llm_usage(
+    *,
+    user_id: str,
+    api_key_id: Optional[str],
+    model: Optional[str],
+    endpoint: Optional[str],
+    response_body,
+    outcome: Optional[str],
+    latency_ms: Optional[float],
+) -> None:
+    """The gateway call's ``llm_usage`` row, with the upstream ``usage`` unchanged."""
+    try:
+        body = response_body if isinstance(response_body, dict) else {}
+        usage = body.get("usage")
+        response = (
+            {"model": body.get("model") or model, "usage": usage}
+            if isinstance(usage, dict)
+            else None
+        )
+        started = datetime.now(timezone.utc) - timedelta(milliseconds=latency_ms or 0)
+        llm_usage.write_row(
+            llm_usage.usage_row(
+                timestamp=started,
+                purpose=llm_usage.GATEWAY,
+                endpoint=endpoint,
+                status=llm_usage.STATUS_OK if outcome == "success" else llm_usage.STATUS_ERROR,
+                response=response,
+                user_id=user_id,
+                api_key_id=api_key_id,
+            )
+        )
+    except Exception as exc:
+        logger.warning("Failed to record gateway llm_usage: %s", exc)

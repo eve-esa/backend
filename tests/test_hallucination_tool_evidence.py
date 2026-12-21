@@ -67,7 +67,7 @@ class _CapturingLLM:
     def with_structured_output(self, _schema):
         return self
 
-    async def ainvoke(self, prompt):
+    async def ainvoke(self, prompt, config=None):
         self.prompts.append(prompt)
         return self.result
 
