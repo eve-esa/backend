@@ -1,9 +1,10 @@
-"""Agentic error kinds as span events plus a WARNING log (record_kind).
+"""Error kinds as span events plus a WARNING log (record_kind).
 
 Replaces the old SDK kind events: the taxonomy that lands in Mongo
 ``error_logs`` (timeout, run_timeout, retry, error_handler, fallback,
-tool_error) also becomes an event on the current span, and a WARNING line in
-the log stream that carries the trace id.
+tool_error, mcp_load, rag) also becomes an event on the current span, and a
+WARNING line in the log stream that carries the trace id and the same
+attributes.
 """
 
 import logging
@@ -18,7 +19,16 @@ from src.utils.error_logger import _SPAN_EVENT_KINDS, ErrorLogger
 
 pytestmark = pytest.mark.no_db
 
-TAXONOMY = {"timeout", "run_timeout", "retry", "error_handler", "fallback", "tool_error"}
+TAXONOMY = {
+    "timeout",
+    "run_timeout",
+    "retry",
+    "error_handler",
+    "fallback",
+    "tool_error",
+    "mcp_load",
+    "rag",
+}
 
 
 @pytest.fixture
@@ -64,6 +74,9 @@ def test_kind_becomes_an_event_on_the_current_span(tracer, caplog, kind):
     assert len(warnings) == 1
     assert f"kind={kind}" in warnings[0].getMessage()
     assert warnings[0].eve_kind == kind
+    # The log line carries the event's attributes, for failures outside a trace.
+    for key, value in event.attributes.items():
+        assert getattr(warnings[0], key) == value
 
 
 def test_event_carries_tool_and_server_for_tool_errors(tracer):
@@ -89,10 +102,26 @@ def test_description_is_capped(tracer):
     assert len(span.events[0].attributes["eve.description"]) == 500
 
 
+def test_event_carries_component_and_stage_for_rag(tracer):
+    tracer, exporter = tracer
+    with tracer.start_as_current_span("invoke_agent"):
+        record_kind(
+            "rag",
+            description="reranker failed",
+            extra={"component": "RERANKER", "pipeline_stage": "reranking"},
+        )
+    (span,) = exporter.get_finished_spans()
+    attributes = dict(span.events[0].attributes)
+    assert attributes["eve.component"] == "RERANKER"
+    assert attributes["eve.pipeline_stage"] == "reranking"
+
+
 def test_outside_a_trace_only_logs(caplog):
     caplog.set_level(logging.WARNING, logger="src.observability.context")
-    record_kind("timeout", node="agent")
-    assert any("kind=timeout" in r.getMessage() for r in caplog.records)
+    record_kind("mcp_load", source="mcp_load", extra={"server": "wiley"})
+    (record,) = [r for r in caplog.records if "kind=mcp_load" in r.getMessage()]
+    assert getattr(record, "eve.kind") == "mcp_load"
+    assert getattr(record, "eve.server") == "wiley"
 
 
 def test_empty_kind_is_a_noop(caplog):
@@ -153,7 +182,7 @@ class TestLogErrorMirrorsKind:
         _drain(logger)
 
     @pytest.mark.asyncio
-    async def test_mcp_load_is_not_a_span_event(self):
+    async def test_mcp_load_is_recorded_with_its_server(self):
         logger = ErrorLogger()
         with patch("src.utils.error_logger.record_kind") as mirrored:
             await logger.log_error(
@@ -161,13 +190,21 @@ class TestLogErrorMirrorsKind:
                 description="server skipped",
                 kind="mcp_load",
                 source="mcp_load",
+                error_extra={"server": "wiley"},
             )
-        mirrored.assert_not_called()
+        mirrored.assert_called_once_with(
+            "mcp_load",
+            node=None,
+            graph=None,
+            source="mcp_load",
+            description="server skipped",
+            extra={"server": "wiley"},
+        )
         assert len(logger._buffer) == 1
         _drain(logger)
 
     @pytest.mark.asyncio
-    async def test_rag_still_writes_mongo(self):
+    async def test_rag_is_recorded_with_component_and_stage(self):
         logger = ErrorLogger()
         with patch("src.utils.error_logger.record_kind") as mirrored:
             await logger.log_error(
@@ -177,9 +214,39 @@ class TestLogErrorMirrorsKind:
                 component="LLM",
                 pipeline_stage="generation",
             )
-        mirrored.assert_not_called()
+        assert mirrored.call_args.args[0] == "rag"
+        assert mirrored.call_args.kwargs["extra"] == {
+            "component": "LLM",
+            "pipeline_stage": "generation",
+        }
         assert len(logger._buffer) == 1
         assert logger._buffer[0].kind == "rag"
+        _drain(logger)
+
+    @pytest.mark.asyncio
+    async def test_legacy_rag_row_without_kind_is_recorded_as_rag(self):
+        logger = ErrorLogger()
+        with patch("src.utils.error_logger.record_kind") as mirrored:
+            await logger.log_error(
+                RuntimeError("qdrant"),
+                description="search failed",
+                component="VECTOR_STORE",
+            )
+        assert mirrored.call_args.args[0] == "rag"
+        assert mirrored.call_args.kwargs["extra"] == {"component": "VECTOR_STORE"}
+        _drain(logger)
+
+    @pytest.mark.asyncio
+    async def test_frontend_is_not_a_span_event(self):
+        logger = ErrorLogger()
+        with patch("src.utils.error_logger.record_kind") as mirrored:
+            await logger.log_error(
+                RuntimeError("render"),
+                description="browser error",
+                source="frontend",
+            )
+        mirrored.assert_not_called()
+        assert logger._buffer[0].kind == "frontend"
         _drain(logger)
 
     @pytest.mark.asyncio
