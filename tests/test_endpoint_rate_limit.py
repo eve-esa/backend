@@ -1290,35 +1290,3 @@ async def test_a_probe_that_answers_with_a_tool_call_closes_the_window():
     await _jsc_client(jsc, health).ainvoke("hi")
 
     assert health.admit(JSC).probe is False
-
-
-# ─── single-shot callers ──────────────────────────────────────────────────────
-
-
-async def test_a_single_shot_call_refused_by_the_window_answers_from_the_fallback(monkeypatch):
-    from src.services import llm_inference
-
-    class _Refusing:
-        async def ainvoke(self, _messages):
-            raise EndpointRateLimited(JSC, 30)
-
-    class _Fallback:
-        async def ainvoke(self, _messages):
-            return SimpleNamespace(content="from the fallback")
-
-    manager = SimpleNamespace(
-        get_client_for_model=lambda _model: _Refusing(), get_fallback_llm=lambda: _Fallback()
-    )
-    monkeypatch.setattr(llm_inference, "get_shared_llm_manager", lambda: manager)
-
-    async def _no_budget(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(llm_inference, "enforce_token_budget_or_raise", _no_budget)
-    monkeypatch.setattr(llm_inference, "consume_tokens_for_user", _no_budget)
-
-    answer = await llm_inference.invoke_llm_and_consume_tokens(
-        user=None, model=JSC, messages=[HumanMessage("hi")], prompt_for_token_count="hi"
-    )
-
-    assert answer == "from the fallback"

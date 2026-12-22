@@ -41,6 +41,7 @@ from src.routers import (
     user_router,
 )
 from src.routers.mcp_proxy import MCPProxyDispatcher, shutdown_mcp_proxy_lifespans
+from src.services import llm_usage
 from src.services.rerank import aclose_rerank_clients
 from src.services import model_health
 from src.services.account_notifications import mail_template_store
@@ -210,6 +211,10 @@ def create_app(debug=False, **kwargs):
                 await get_error_logger().flush()
             except Exception:
                 logging.exception("Error log flush failed")
+            try:
+                await llm_usage.drain()
+            except Exception:
+                logging.exception("LLM usage flush failed")
             await async_mongo_manager.close()
             logging.info("Database connection closed")
             observability.shutdown()

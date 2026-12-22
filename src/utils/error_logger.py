@@ -37,6 +37,8 @@ conversation_id_context: ContextVar[Optional[str]] = ContextVar(
 )
 message_id_context: ContextVar[Optional[str]] = ContextVar("message_id", default=None)
 user_id_context: ContextVar[Optional[str]] = ContextVar("user_id", default=None)
+# The ``eve_`` API key that authenticated this request; None for a signed-in user.
+api_key_id_context: ContextVar[Optional[str]] = ContextVar("api_key_id", default=None)
 
 
 class Component(str, Enum):
@@ -314,6 +316,10 @@ def set_message_context(message_id: Optional[str]) -> None:
 
 def set_user_context(user_id: Optional[str]) -> None:
     user_id_context.set(user_id)
+
+
+def set_api_key_context(api_key_id: Optional[str]) -> None:
+    api_key_id_context.set(api_key_id)
 
 
 async def persist_policy_event(
