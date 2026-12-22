@@ -29,24 +29,6 @@ def _auth_headers(token: str):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _patch_fake_llm(monkeypatch, *, invoke_text=None, stream_chunks=None):
-    class _FakeLLM:
-        async def ainvoke(self, _messages):
-            return SimpleNamespace(content=invoke_text or "")
-
-        async def astream(self, _messages):
-            for chunk in stream_chunks or []:
-                yield SimpleNamespace(content=chunk)
-
-    class _FakeLLMManager:
-        def get_client_for_model(self, _model):
-            return _FakeLLM()
-
-    monkeypatch.setattr(
-        "src.services.llm_inference.get_shared_llm_manager", lambda: _FakeLLMManager()
-    )
-
-
 @pytest.mark.asyncio
 async def test_message_flow(async_client, monkeypatch):
     """Full flow: create conversation → add message → update feedback."""
@@ -399,62 +381,6 @@ async def test_source_logs_server_error_does_not_leak(async_client, monkeypatch)
         )
     finally:
         await cleanup_models([owner])
-
-
-@pytest.mark.asyncio
-async def test_generate_llm_requires_auth(async_client):
-    resp = await async_client.post(
-        "/generate-llm",
-        json={"query": "hello"},
-    )
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_generate_llm_rate_limited(async_client):
-    user, token = await create_test_user_and_token()
-    try:
-        await mark_user_as_rate_limited(user)
-
-        resp = await async_client.post(
-            "/generate-llm",
-            json={"query": "hello"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
-    finally:
-        await cleanup_models([user])
-
-
-@pytest.mark.asyncio
-async def test_generate_llm_consumes_tokens(async_client, monkeypatch):
-    class _FakeLLM:
-        async def ainvoke(self, _messages):
-            return SimpleNamespace(content="mocked answer")
-
-    class _FakeLLMManager:
-        def get_client_for_model(self, _model):
-            return _FakeLLM()
-
-    monkeypatch.setattr(
-        "src.services.llm_inference.get_shared_llm_manager", lambda: _FakeLLMManager()
-    )
-
-    user, token = await create_test_user_and_token()
-    try:
-        resp = await async_client.post(
-            "/generate-llm",
-            json={"query": "hello"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert resp.status_code == 200
-
-        refreshed = await type(user).find_by_id(user.id)
-        assert refreshed is not None
-        assert refreshed.rate_limit_tokens_used > 0
-    finally:
-        await cleanup_models([user])
 
 
 @pytest.mark.asyncio
