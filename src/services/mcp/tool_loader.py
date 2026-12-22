@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 import httpx
 
-from src.config import MCP_TOOLS_DISCOVERY_FAILURE_TTL
+from mcp.shared.exceptions import McpError
+from src.config import MCP_TOOLS_DISCOVERY_FAILURE_TTL, MCP_TOOLS_DISCOVERY_TIMEOUT
 from src.observability.context import child_span
 from src.services.agents.core.interceptors import (
     ErrorLoggingInterceptor,
@@ -225,14 +227,22 @@ def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
 # refused or reset connections, DNS failures.
 _UNREACHABLE = (TimeoutError, httpx.TransportError, OSError)
 
+# The text of the JSON-RPC error the backend MCP proxy answers (over HTTP 200)
+# when its upstream gave no answer, timed out or answered 5xx: FastMCP carries
+# the upstream exception's message (see build_proxy_app in mcp_proxy).
+_PROXY_UPSTREAM_DOWN = re.compile(
+    r"Client failed to connect|Server error '5\d\d|Timed out while waiting for response"
+)
 
-def _is_shared_failure(exc: BaseException) -> bool:
+
+def _is_shared_failure(exc: BaseException, *, via_proxy: bool = False) -> bool:
     """True when the server failed for every caller: no answer, or a 5xx.
 
     Anything else is not cached. A 4xx or an MCP error comes back fast, so
     skipping the server saves nothing, and it can be about one caller (the
     streamable HTTP client turns a 404 into ``McpError("Session terminated")``,
-    and the proxy answers 404 to a caller who may not use the server).
+    and the proxy answers 404 to a caller who may not use the server). The
+    exception is an MCP error from the proxy that says its upstream is down.
     """
     unreachable = False
     statuses: set[int] = set()
@@ -241,6 +251,12 @@ def _is_shared_failure(exc: BaseException) -> bool:
             statuses.add(current.response.status_code)
         elif isinstance(current, _UNREACHABLE):
             unreachable = True
+        elif (
+            via_proxy
+            and isinstance(current, McpError)
+            and _PROXY_UPSTREAM_DOWN.search(current.error.message or "")
+        ):
+            unreachable = True
     if any(status < 500 for status in statuses):
         return False
     return unreachable or bool(statuses)
@@ -248,7 +264,7 @@ def _is_shared_failure(exc: BaseException) -> bool:
 
 async def _report_discovery_failure(server_name: str, key: str, exc: Exception) -> bool:
     """Log a failed discovery. False when an outage already logged covers it."""
-    shared = _is_shared_failure(exc)
+    shared = _is_shared_failure(exc, via_proxy=key.startswith("proxy|"))
     if shared and not record_discovery_failure(key):
         logger.debug(
             "MCP server %r still fails tool discovery: %s",
@@ -391,7 +407,10 @@ async def _discover_from(
     async def _load_one(server_name: str) -> tuple[str, Optional[List[Any]], bool]:
         """``(name, tools or None, whether a failure was logged)``."""
         try:
-            server_tools = await client.get_tools(server_name=server_name)
+            # One deadline for the whole discovery: the client's timeouts
+            # bound each request phase only. Running out counts as no answer.
+            async with asyncio.timeout(MCP_TOOLS_DISCOVERY_TIMEOUT):
+                server_tools = await client.get_tools(server_name=server_name)
         except Exception as exc:
             logged = await _report_discovery_failure(server_name, keys[server_name], exc)
             return server_name, None, logged

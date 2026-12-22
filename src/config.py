@@ -465,6 +465,20 @@ MCP_TOOLS_CACHE_TTL = float(os.getenv("MCP_TOOLS_CACHE_TTL", "300"))
 MCP_TOOLS_DISCOVERY_FAILURE_TTL = float(
     os.getenv("MCP_TOOLS_DISCOVERY_FAILURE_TTL", "30")
 )
+# Wall-clock seconds one MCP server's tool discovery may take, from connecting to
+# the last tools/list page; past it the server counts as down. The client's own
+# timeouts bound each request phase only, and the MCP proxy's SSE pings reset
+# the read timeout, so without this a hung server holds the turn indefinitely.
+# The MCP lifecycle spec asks for a maximum timeout on every request.
+MCP_TOOLS_DISCOVERY_TIMEOUT = float(os.getenv("MCP_TOOLS_DISCOVERY_TIMEOUT", "20"))
+# The backend MCP proxy's limits on its calls to the upstream server. Without
+# them a hung upstream keeps the proxied request open while FastMCP pings the
+# caller. INIT bounds opening the upstream session (each proxied request opens
+# one); the other bounds each request, tool calls included.
+MCP_PROXY_UPSTREAM_INIT_TIMEOUT = float(
+    os.getenv("MCP_PROXY_UPSTREAM_INIT_TIMEOUT", "15")
+)
+MCP_PROXY_UPSTREAM_TIMEOUT = float(os.getenv("MCP_PROXY_UPSTREAM_TIMEOUT", "300"))
 # OpenAI-compatible proxy — upstream base URL (e.g. "https://example.com") and optional API key
 OPENAI_PROXY_UPSTREAM_URL = os.getenv("OPENAI_PROXY_UPSTREAM_URL", "").strip()
 OPENAI_PROXY_API_KEY = os.getenv("OPENAI_PROXY_API_KEY", "").strip()

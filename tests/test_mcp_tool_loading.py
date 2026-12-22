@@ -501,8 +501,8 @@ def _in_task_groups(error: BaseException) -> BaseExceptionGroup:
     )
 
 
-def _mcp_error(message: str) -> McpError:
-    return McpError(ErrorData(code=-32600, message=message))
+def _mcp_error(message: str, code: int = -32600) -> McpError:
+    return McpError(ErrorData(code=code, message=message))
 
 
 class _Clock:
@@ -680,6 +680,68 @@ class TestDiscoveryFailureCache:
         await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
 
         assert self._calls_for(servers.client, "effis") == (1 if skipped else 2)
+
+    @pytest.mark.parametrize(
+        ("error", "skipped"),
+        [
+            # What build_proxy_app's FastMCP proxy answers when its upstream is down.
+            (_mcp_error("Client failed to connect: All connection attempts failed", -32603), True),
+            (_mcp_error("Client failed to connect: Failed to initialize server session", 0), True),
+            (_mcp_error("Server error '503 Service Unavailable' for url 'https://x/mcp'", -32603), True),
+            (_mcp_error("Timed out while waiting for response to ClientRequest. Waited 300.0 seconds.", 408), True),
+            (_mcp_error("Client error '401 Unauthorized' for url 'https://x/mcp'", -32603), False),
+            (_mcp_error("Session terminated"), False),
+        ],
+        ids=["refused", "hung", "503", "request-timeout", "401", "404"],
+    )
+    @pytest.mark.asyncio
+    async def test_the_proxy_reports_a_down_upstream_in_its_error(
+        self, clock, servers, error, skipped
+    ):
+        servers.down = {"effis"}
+        servers.error = _in_task_groups(error)
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        with patch(
+            f"{_LOADER}.backend_mcp_proxy_url", return_value="http://127.0.0.1:8000/mcp/effis"
+        ):
+            for user in ("user-1", "user-2"):
+                await _load_mcp_tools_for_servers(
+                    effis, mcp_proxy_bearer_token="user-jwt", mcp_user_id=user
+                )
+
+        assert self._calls_for(servers.client, "effis") == (1 if skipped else 2)
+
+    @pytest.mark.asyncio
+    async def test_a_direct_mcp_error_is_not_read_as_a_down_upstream(self, clock, servers):
+        servers.down = {"effis"}
+        servers.error = _in_task_groups(
+            _mcp_error("Client failed to connect: All connection attempts failed", -32603)
+        )
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-1")
+        await _load_mcp_tools_for_servers(effis, mcp_user_id="user-2")
+
+        assert self._calls_for(servers.client, "effis") == 2
+
+    @pytest.mark.asyncio
+    async def test_a_hung_server_costs_one_deadline_then_is_skipped(self, clock, servers):
+        servers.down = {"effis"}
+        servers.gate = asyncio.Event()  # never set: the server never answers
+        effis = [_mcp_server("effis", "https://effis.example/mcp")]
+        others = [_mcp_server("lakes", "https://lakes.example/mcp")]
+
+        with patch(f"{_LOADER}.MCP_TOOLS_DISCOVERY_TIMEOUT", 0.05):
+            first = await asyncio.wait_for(
+                _load_mcp_tools_for_servers(effis + others, mcp_user_id="user-1"), timeout=1
+            )
+            second = await asyncio.wait_for(
+                _load_mcp_tools_for_servers(effis + others, mcp_user_id="user-2"), timeout=1
+            )
+
+        assert [tool.name for tool in first] == ["lakes_tool"]
+        assert [tool.name for tool in second] == ["lakes_tool"]
+        assert self._calls_for(servers.client, "effis") == 1
 
     @pytest.mark.asyncio
     async def test_one_turn_probes_when_the_window_ends(self, clock, servers):

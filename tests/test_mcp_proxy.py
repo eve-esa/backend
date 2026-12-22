@@ -367,3 +367,69 @@ async def test_a_cancelled_owner_is_reported_at_shutdown(proxy_registry, caplog)
 
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(warnings) == 1 and "type=CancelledError" in warnings[0]
+
+
+@pytest.mark.no_db
+async def test_a_hung_upstream_gets_an_error_not_endless_pings(proxy_registry, monkeypatch):
+    """The proxy bounds its upstream calls and reports the failure as an error.
+
+    Without the bounds the caller got an SSE stream of pings that never ended;
+    with FastMCP's default "warn" strategy tools/list answered an empty list.
+    """
+    import json
+    import socket
+    import threading
+    import time
+
+    hung = socket.socket()
+    hung.bind(("127.0.0.1", 0))
+    hung.listen(16)
+    held: list = []
+
+    def accept_and_hold() -> None:
+        while True:
+            try:
+                held.append(hung.accept())
+            except OSError:
+                return
+
+    threading.Thread(target=accept_and_hold, daemon=True).start()
+    monkeypatch.setattr(proxy_registry, "MCP_PROXY_UPSTREAM_INIT_TIMEOUT", 0.5)
+    monkeypatch.setattr(proxy_registry, "MCP_PROXY_UPSTREAM_TIMEOUT", 1.0)
+    provider = MagicMock(get_token=AsyncMock(return_value="m2m-token"))
+    app = await proxy_registry.build_proxy_app(
+        f"http://127.0.0.1:{hung.getsockname()[1]}/mcp", provider
+    )
+
+    async def rpc(method: str, params: dict) -> tuple[float, dict]:
+        started = time.monotonic()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy.test"
+        ) as client:
+            response = await client.post(
+                "/mcp",
+                headers={"accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                timeout=10,
+            )
+        data = next(
+            line[5:] for line in response.text.splitlines() if line.startswith("data:")
+        )
+        return time.monotonic() - started, json.loads(data)
+
+    try:
+        init_s, init = await rpc(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {},
+             "clientInfo": {"name": "t", "version": "1"}},
+        )
+        list_s, listed = await rpc("tools/list", {})
+    finally:
+        hung.close()
+        for conn, _addr in held:
+            conn.close()
+        await proxy_registry.shutdown_mcp_proxy_lifespans()
+
+    assert init_s < 5 and "Client failed to connect" in init["error"]["message"]
+    assert list_s < 5 and "result" not in listed
+    assert "Client failed to connect" in listed["error"]["message"]
