@@ -86,9 +86,12 @@ def _redact_jwts(value: str) -> str:
         pos = end
     out.append(value[last:])
     return "".join(out)
-# EVE API keys are "eve_" + 64 hex chars, RunPod keys "rpa_" + alphanumerics.
+# EVE API keys are "eve_" + 64 hex chars, RunPod keys "rpa_" + alphanumerics,
+# toolkit passes "evepass_" + base64url claims "." base64url signature.
 # The length floor keeps identifiers like "eve_free" or "eve_jsc" readable.
-_PREFIXED_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:eve|rpa)_[A-Za-z0-9]{16,}")
+_PREFIXED_KEY_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:(?:eve|rpa)_[A-Za-z0-9]{16,}|evepass_[A-Za-z0-9_.-]{16,})"
+)
 # user:password@ in any URL (https, mongodb, redis, ...).
 # Anchored on the start of a scheme character run, not on \b: a word boundary
 # inside a long run such as "a-b.a-b." restarts the scheme scan at every

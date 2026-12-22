@@ -298,6 +298,11 @@ MAIL_FALLBACK_TRANSPORT = getenv_or("MAIL_FALLBACK_TRANSPORT").lower()
 # after it approves an account. Blank means unset, and those endpoints answer
 # 503: an unconfigured door must be closed, not open.
 INTERNAL_API_SECRET = getenv_or("INTERNAL_API_SECRET")
+# Signs the pass a turn's toolkit calls use instead of the login token
+# (src/services/mcp/toolkit_pass.py). Owned by this backend alone and the same
+# on every task. Blank or shorter than 32 characters means no pass: toolkit
+# calls send the login token, which can expire during a long turn.
+TOOLKIT_PASS_SECRET = getenv_or("TOOLKIT_PASS_SECRET")
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").strip()
 # Mail templates published as a pack (docs/mail-templates.md). Blank means no
