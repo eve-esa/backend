@@ -22,7 +22,11 @@ from fastmcp.server import create_proxy
 from fastmcp.server.middleware.caching import ResponseCachingMiddleware
 from fastmcp.server.providers.proxy import ProxyClient
 from mcp.client.streamable_http import streamable_http_client
-from src.config import MCP_TOOLS_CACHE_TTL
+from src.config import (
+    MCP_PROXY_UPSTREAM_INIT_TIMEOUT,
+    MCP_PROXY_UPSTREAM_TIMEOUT,
+    MCP_TOOLS_CACHE_TTL,
+)
 from src.database.models.mcp_server import RESERVED_CREDENTIAL_HEADERS
 from src.database.mongo import get_collection
 from src.middlewares.auth import (
@@ -251,8 +255,21 @@ async def build_proxy_app(agentcore_url: str, provider: CognitoTokenProvider):
             agentcore_url,
             auth=_DynamicBearerAuth(provider),
         )
-        backend = ProxyClient(transport)
-        proxy = create_proxy(backend, name=f"proxy-{agentcore_url[-8:]}")
+        # Bounded upstream calls: a hung upstream answers the caller with a
+        # JSON-RPC error instead of an SSE stream of pings that never ends.
+        backend = ProxyClient(
+            transport,
+            init_timeout=MCP_PROXY_UPSTREAM_INIT_TIMEOUT,
+            timeout=MCP_PROXY_UPSTREAM_TIMEOUT,
+        )
+        # "raise": an upstream failure on tools/list reaches the caller as an
+        # error. The default "warn" answers an empty tool list, so the caller
+        # sees a healthy server with no tools and caches that list.
+        proxy = create_proxy(
+            backend,
+            name=f"proxy-{agentcore_url[-8:]}",
+            provider_error_strategy="raise",
+        )
 
         # Cache the `tools/list` JSON-RPC response at the proxy server layer so
         # that the MCP SDK's per-call output-schema validation
