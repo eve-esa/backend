@@ -162,6 +162,7 @@ async def ensure_indexes() -> None:
     skills = get_collection("skills")
     mcp_usage = get_collection("mcp_usage")
     openai_usage = get_collection("openai_usage")
+    llm_usage = get_collection("llm_usage")
     api_keys = get_collection("api_keys")
     artifacts = get_collection("artifacts")
     bug_reports = get_collection("bug_reports")
@@ -241,6 +242,34 @@ async def ensure_indexes() -> None:
         get_collection("api_key_usage"),
         [("user_id", 1), ("timestamp", -1)],
         name="api_key_usage_by_user_time",
+    )
+
+    # One row per model call (src/services/llm_usage.py): cost per user, per
+    # purpose, per model and per API key over time; rows of one message.
+    await _create_index(
+        llm_usage,
+        [("user_id", 1), ("timestamp", -1)],
+        name="llm_usage_by_user_time",
+    )
+    await _create_index(
+        llm_usage,
+        [("purpose", 1), ("timestamp", -1)],
+        name="llm_usage_by_purpose_time",
+    )
+    await _create_index(
+        llm_usage,
+        [("response.model", 1), ("timestamp", -1)],
+        name="llm_usage_by_model_time",
+    )
+    await _create_index(
+        llm_usage,
+        [("api_key_id", 1), ("timestamp", -1)],
+        name="llm_usage_by_api_key_time",
+    )
+    await _create_index(
+        llm_usage,
+        [("message_id", 1)],
+        name="llm_usage_by_message",
     )
 
     await _create_index(

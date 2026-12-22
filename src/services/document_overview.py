@@ -17,6 +17,7 @@ from src.services.conversation_documents import (
     documents_in_sandbox,
 )
 from src.services.storage import ObjectNotFoundError, storage_service
+from src.services.llm_usage import llm_purpose
 
 logger = logging.getLogger(__name__)
 _DOC = r"(?:(?:this|the|my) )?(?:(?:attached|uploaded) )?(?:doc(?:ument)?|pdf|file|paper|article|report|resume|cv)"
@@ -283,6 +284,7 @@ async def _generate(llm, source, request):
             ),
             ("human", json.dumps({"document": source.text}, ensure_ascii=False)),
         ],
+        config=llm_purpose("document_overview"),
         max_tokens=min(240, request.max_new_tokens),
     )
 

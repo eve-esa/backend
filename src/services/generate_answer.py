@@ -80,6 +80,7 @@ from src.utils.helpers import (
 )
 from src.utils.scraping_dog_crawler import ScrapingDogCrawler
 from src.utils.template_loader import get_template
+from src.services.llm_usage import llm_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -1153,7 +1154,7 @@ async def should_use_rag(
             temperature=0,
             response_format={"type": "json_object"},
         ).with_structured_output(ShouldUseRagDecision)
-        result = await structured_llm.ainvoke(prompt)
+        result = await structured_llm.ainvoke(prompt, config=llm_purpose("rag_decision"))
         logger.info(f"should_use_rag result: {result}")
         # with_structured_output returns a Pydantic object matching the schema
         if isinstance(result, ShouldUseRagDecision):
@@ -1173,7 +1174,9 @@ async def should_use_rag(
             structured_fallback_llm = fallback_llm.bind(
                 temperature=0
             ).with_structured_output(ShouldUseRagDecision)
-            result = await structured_fallback_llm.ainvoke(prompt)
+            result = await structured_fallback_llm.ainvoke(
+                prompt, config=llm_purpose("rag_decision")
+            )
             logger.info(f"should_use_rag result from fallback model: {result}")
             if isinstance(result, ShouldUseRagDecision):
                 return result, prompt, True
@@ -1334,7 +1337,9 @@ async def check_policy(
         structured_llm = base_llm.bind(temperature=0).with_structured_output(
             PolicyCheck
         )
-        policy_result = await structured_llm.ainvoke(policy_prompt)
+        policy_result = await structured_llm.ainvoke(
+            policy_prompt, config=llm_purpose("policy_check")
+        )
         logger.info(f"policy_result: {policy_result}")
         return policy_result, policy_prompt
     except Exception as e:
@@ -1343,7 +1348,9 @@ async def check_policy(
         structured_llm = base_llm.bind(temperature=0).with_structured_output(
             PolicyCheck
         )
-        policy_result = await structured_llm.ainvoke(policy_prompt)
+        policy_result = await structured_llm.ainvoke(
+            policy_prompt, config=llm_purpose("policy_check")
+        )
         logger.info(f"policy_result from fallback model: {policy_result}")
         return policy_result, policy_prompt
 
@@ -1473,10 +1480,12 @@ async def generate_answer(
                 # Pass temperature to the graph via state config
                 if conversation_id:
                     graph, _mode = await _get_or_create_compiled_graph()
-                    config = {"configurable": {"thread_id": conversation_id}}
+                    config = llm_purpose(
+                        "classic_answer", {"configurable": {"thread_id": conversation_id}}
+                    )
                 else:
                     graph = await _get_or_create_stateless_graph()
-                    config = {}
+                    config = llm_purpose("classic_answer")
                 if graph is not None:
                     state = {
                         "messages": add_messages([], messages_for_turn),
@@ -1950,7 +1959,10 @@ async def _classic_stream_events(
                         logger.info(
                             f"Using optimized LangGraph streaming with mode: {mode}"
                         )
-                        config = {"configurable": {"thread_id": conversation_id}}
+                        config = llm_purpose(
+                            "classic_answer",
+                            {"configurable": {"thread_id": conversation_id}},
+                        )
 
                         state = {
                             "messages": add_messages(
