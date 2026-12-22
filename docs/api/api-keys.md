@@ -85,10 +85,41 @@ Requests and tokens of each key in the current budget period, the same period as
 `GET /users/me/token-usage`. An account without a budget period gets the last 30 days and
 a null `period_end`. A key without calls in the period is left out.
 
+`?days=7` or `?days=30` asks for the last 7 or 30 days instead: `days` is echoed back and
+`period_end` is null. Any other value answers 422. `?start=…&end=…` (ISO datetimes, both,
+end exclusive, at most 366 days) asks for a custom range, echoed in `period_start` and
+`range_end`.
+
+Filters: `key_id` (one key) and `model` (calls that used this model; toolkit calls use no
+model, so they drop out). `tz` (an IANA time zone, default `UTC`) sets the days of `by_day`.
+The answer also holds:
+
+- `by_day`: requests and tokens per day, oldest first, empty days left out.
+- `by_model`: per model, the number of model calls and the provider's input and output
+  tokens, from `llm_usage`. One chat request can call a model several times, so these
+  tokens are not the tokens charged to the budget.
+- `models`: every model the keys used in the range, whatever the model filter, for a picker.
+
+`GET /users/api-keys/usage/log`
+
+The calls one by one, newest first, with the same range and filters plus `kind` (`models`,
+`chat`, `retrieve`, `toolkits`, `upload`) and `outcome` (`success` or `error`). Each item:
+`id`, `timestamp`, `api_key_id`, `kind`, `detail` (the model of a `/v1` call, the models of
+a chat or search, `server/tool` of a toolkit call), `tokens`, `status_code`, `outcome`,
+`latency_ms`. Calls recorded before results and durations were have nulls there. Paged by
+`limit` (1 to 100, default 50): pass `next_before` as `before` for the next page.
+
+`GET /users/api-keys/usage/log.csv`
+
+The same calls as a CSV file, at most the newest 10,000. The `X-Truncated: true` header says
+more matched. A cell that starts with `=`, `+`, `-` or `@` gets a leading `'`.
+
 ```json
 {
   "period_start": "2026-12-01T09:30:12Z",
   "period_end": "2027-01-01T09:30:12Z",
+  "days": null,
+  "range_end": null,
   "keys": [
     {
       "id": "...",

@@ -122,7 +122,52 @@ class ApiKeyUsageItem(ApiKeyUsageCount):
     by_kind: dict[ApiKeyUsageKind, ApiKeyUsageCount] = Field(default_factory=dict)
 
 
+class ApiKeyUsageDay(ApiKeyUsageCount):
+    # YYYY-MM-DD in the time zone the client asked for.
+    date: str
+
+
+class ApiKeyUsageModel(BaseModel):
+    """The provider's counts for one model, over every model call of the keys' requests."""
+
+    model: str
+    calls: int
+    input_tokens: int
+    output_tokens: int
+
+
 class ApiKeyUsageResponse(BaseModel):
     period_start: UtcDatetime
+    # When the budget resets; null when the range is not the budget period.
     period_end: Optional[UtcDatetime] = None
+    # 7 or 30 when the client asked for the last days, null for the budget period.
+    days: Optional[int] = None
+    # The end of a custom range (exclusive); null for a range that ends now.
+    range_end: Optional[UtcDatetime] = None
     keys: list[ApiKeyUsageItem]
+    by_day: list[ApiKeyUsageDay] = Field(default_factory=list)
+    by_model: list[ApiKeyUsageModel] = Field(default_factory=list)
+    # Every model the keys used in the range, whatever the model filter.
+    models: list[str] = Field(default_factory=list)
+
+
+class ApiKeyUsageLogItem(BaseModel):
+    """One call made with a key. Status and duration are null on calls recorded before they were."""
+
+    id: str
+    timestamp: UtcDatetime
+    api_key_id: Optional[str] = None
+    kind: ApiKeyUsageKind
+    # The model of a /v1 call, the models of a chat, the server/tool of a toolkit call.
+    detail: Optional[str] = None
+    tokens: int
+    status_code: Optional[int] = None
+    # success, error, or unknown (a toolkit answer that could not be read).
+    outcome: Optional[str] = None
+    latency_ms: Optional[int] = None
+
+
+class ApiKeyUsageLogResponse(BaseModel):
+    items: list[ApiKeyUsageLogItem]
+    # Pass as ``before`` for the next page; null on the last page.
+    next_before: Optional[str] = None

@@ -13,6 +13,7 @@ from src.config import APP_VERSION, CORS_ALLOWED_ORIGINS, configure_logging
 from src import observability
 from src.database.indexes import ensure_indexes
 from src.database.mongo import async_mongo_manager
+from src.services.api_key_usage import CallFinishMiddleware
 from src.services.document_ingest import start_workers as start_ingest_workers
 from src.services.document_ingest import stop_workers as stop_ingest_workers
 from src.services.provider_catalog import (
@@ -237,6 +238,8 @@ def create_app(debug=False, **kwargs):
     app = FastAPI(debug=debug, lifespan=lifespan, **kwargs)
     app.add_exception_handler(RequestValidationError, validation_error_without_input)
 
+    # Stamps the result and duration of a call made with an API key on its usage row.
+    app.add_middleware(CallFinishMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ALLOWED_ORIGINS,

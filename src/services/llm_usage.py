@@ -41,6 +41,7 @@ from langchain_core.outputs import LLMResult
 from langchain_core.runnables import RunnableConfig, ensure_config
 
 from src.database.mongo import get_collection
+from src.services.api_key_usage import note_model
 from src.utils.error_logger import (
     api_key_id_context,
     message_id_context,
@@ -319,5 +320,7 @@ class LlmUsageCallback(BaseCallbackHandler):
                     message_id=run["message_id"],
                 )
             )
+            # A call made with an API key also lists the model on that call's row.
+            note_model((provider or {}).get("model") or run["model"])
         except Exception:
             logger.warning("llm_usage: could not build the row", exc_info=True)

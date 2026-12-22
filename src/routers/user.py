@@ -1,7 +1,13 @@
 import asyncio
+import csv
+import io
 import logging
+from datetime import datetime, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bson import ObjectId
+from bson.errors import InvalidId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from pymongo import ReturnDocument
 
@@ -11,6 +17,7 @@ from src.middlewares.auth import AuthContext, get_auth_context, get_current_user
 from src.schemas.auth import (
     ApiKeyItem,
     ApiKeyUsageItem,
+    ApiKeyUsageLogResponse,
     ApiKeyUsageResponse,
     CreateApiKeyRequest,
     CreateApiKeyResponse,
@@ -23,7 +30,22 @@ from src.schemas.user import (
     to_user_public,
 )
 from src.services import api_keys
-from src.services.api_key_usage import get_usage_by_key
+from src.services.api_key_usage import (
+    EXPORT_LIMIT,
+    KINDS,
+    MAX_RANGE,
+    OUTCOMES,
+    USAGE_RANGE_DAYS,
+    UsageFilter,
+    decode_cursor,
+    encode_cursor,
+    get_log,
+    get_models,
+    get_usage_by_day,
+    get_usage_by_key,
+    get_usage_by_model,
+    usage_since,
+)
 from src.services.storage_quota import (
     apply_storage_listing_delta,
     get_storage_usage_summary,
@@ -192,35 +214,251 @@ async def list_api_keys(
     return await api_keys.list_api_keys(auth, include_revoked=include_revoked)
 
 
-@router.get("/api-keys/usage", response_model=ApiKeyUsageResponse)
-async def get_api_key_usage(user: User = Depends(get_current_user)) -> ApiKeyUsageResponse:
-    """
-    Requests and tokens of each of the user's API keys in the current budget period.
+_RANGE_DOC = (
+    "Range: ``start`` and ``end`` (both, end exclusive, at most 366 days), else the "
+    "last ``days`` (7 or 30), else the current budget period."
+)
 
-    Keys without any call are left out. An account without a budget period gets
-    the last 30 days, with ``period_end`` null.
+
+def _bad(detail: str) -> HTTPException:
+    return HTTPException(status_code=422, detail=detail)
+
+
+async def _usage_range(
+    user: User, days: Optional[int], start: Optional[datetime], end: Optional[datetime]
+) -> tuple[datetime, Optional[datetime], Optional[datetime]]:
+    """``(since, until, period_end)``; see ``_RANGE_DOC``. Raises 422 on a bad range."""
+    if start is not None or end is not None:
+        if start is None or end is None:
+            raise _bad("start and end go together")
+        start, end = (
+            value if value.tzinfo else value.replace(tzinfo=timezone.utc) for value in (start, end)
+        )
+        if end <= start:
+            raise _bad("end must be after start")
+        if end - start > MAX_RANGE:
+            raise _bad("the range can be at most 366 days")
+        return start, end, None
+    if days is not None and days not in USAGE_RANGE_DAYS:
+        raise _bad("days must be 7 or 30")
+    budget = await get_token_usage_summary(user)
+    since = usage_since(budget["period_start"], days)
+    in_budget_period = days is None and budget["period_start"] is not None
+    return since, None, budget["period_end"] if in_budget_period else None
+
+
+def _check_choice(name: str, value: Optional[str], allowed: tuple[str, ...]) -> None:
+    if value is not None and value not in allowed:
+        raise _bad(f"{name} must be one of {', '.join(allowed)}")
+
+
+def _time_zone(tz: str) -> str:
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise _bad("tz must be an IANA time zone, such as Europe/Rome") from None
+    return tz
+
+
+@router.get("/api-keys/usage", response_model=ApiKeyUsageResponse)
+async def get_api_key_usage(
+    days: Optional[int] = Query(None, description="The last 7 or 30 days."),
+    start: Optional[datetime] = Query(None, description="Start of a custom range."),
+    end: Optional[datetime] = Query(None, description="End of a custom range, exclusive."),
+    key_id: Optional[str] = Query(None, description="Only this key."),
+    model: Optional[str] = Query(None, description="Only calls that used this model."),
+    tz: str = Query("UTC", description="Time zone of the days in by_day."),
+    user: User = Depends(get_current_user),
+) -> ApiKeyUsageResponse:
+    """
+    Requests and tokens of the user's API keys in a range: per key and kind, per day, per model.
+
+    The range: ``start`` and ``end`` (both, at most 366 days), else the last
+    ``days`` (7 or 30), else the current budget period, where ``period_end`` is
+    when it resets. An account without a budget period gets the last 30 days.
+    ``key_id`` and ``model`` narrow every part; toolkit calls use no model, so
+    a model filter leaves them out. ``by_model`` holds the provider's counts of
+    each model call, ``models`` every model used in the range for the filter.
+    Keys, days and models without calls are left out.
 
     Args:
+        days (Optional[int]): 7 or 30 for the last days.
+        start (Optional[datetime]): Start of a custom range.
+        end (Optional[datetime]): End of a custom range, exclusive.
+        key_id (Optional[str]): Only this key.
+        model (Optional[str]): Only calls that used this model.
+        tz (str): IANA time zone the days of ``by_day`` are counted in.
         user (User): Authenticated caller, key or session.
 
     Returns:
-        The period, and per key its totals and the split by kind of call.
+        The range, the totals per key and kind, per day and per model.
     """
-    budget = await get_token_usage_summary(user)
-    since, usage = await get_usage_by_key(user, budget["period_start"])
+    tz = _time_zone(tz)
+    since, until, period_end = await _usage_range(user, days, start, end)
+    flt = UsageFilter(user_id=user.id, since=since, until=until, key_id=key_id, model=model)
+    usage, by_day, by_model, models = await asyncio.gather(
+        get_usage_by_key(user, since, flt),
+        get_usage_by_day(flt, tz),
+        get_usage_by_model(flt),
+        get_models(flt),
+    )
     return ApiKeyUsageResponse(
         period_start=since,
-        period_end=budget["period_end"] if budget["period_start"] else None,
+        period_end=period_end,
+        days=days if start is None else None,
+        range_end=until,
         keys=[
             ApiKeyUsageItem(
-                id=key_id,
+                id=usage_key,
                 requests=sum(count["requests"] for count in kinds.values()),
                 tokens=sum(count["tokens"] for count in kinds.values()),
                 by_kind=kinds,
             )
-            for key_id, kinds in usage.items()
+            for usage_key, kinds in usage.items()
         ],
+        by_day=by_day,
+        by_model=by_model,
+        models=models,
     )
+
+
+async def _log_filter(
+    user: User,
+    days: Optional[int],
+    start: Optional[datetime],
+    end: Optional[datetime],
+    key_id: Optional[str],
+    model: Optional[str],
+    kind: Optional[str],
+    outcome: Optional[str],
+) -> UsageFilter:
+    _check_choice("kind", kind, KINDS)
+    _check_choice("outcome", outcome, OUTCOMES)
+    since, until, _ = await _usage_range(user, days, start, end)
+    return UsageFilter(
+        user_id=user.id,
+        since=since,
+        until=until,
+        key_id=key_id,
+        model=model,
+        kind=kind,
+        outcome=outcome,
+    )
+
+
+@router.get("/api-keys/usage/log", response_model=ApiKeyUsageLogResponse)
+async def get_api_key_usage_log(
+    days: Optional[int] = Query(None, description="The last 7 or 30 days."),
+    start: Optional[datetime] = Query(None, description="Start of a custom range."),
+    end: Optional[datetime] = Query(None, description="End of a custom range, exclusive."),
+    key_id: Optional[str] = Query(None, description="Only this key."),
+    model: Optional[str] = Query(None, description="Only calls that used this model."),
+    kind: Optional[str] = Query(None, description="Only this kind of call."),
+    outcome: Optional[str] = Query(None, description="success or error."),
+    before: Optional[str] = Query(None, description="next_before of the previous page."),
+    limit: int = Query(50, ge=1, le=100),
+    user: User = Depends(get_current_user),
+) -> ApiKeyUsageLogResponse:
+    """
+    The calls made with the user's API keys, one by one, newest first.
+
+    Same range and filters as ``GET /users/api-keys/usage``, plus ``kind``
+    (models, chat, retrieve, toolkits, upload) and ``outcome`` (success or
+    error; calls recorded before outcomes were have none and match neither).
+    Paged: pass ``next_before`` as ``before`` for the next page.
+
+    Args:
+        days, start, end: The range, as for the usage totals.
+        key_id (Optional[str]): Only this key.
+        model (Optional[str]): Only calls that used this model.
+        kind (Optional[str]): Only this kind of call.
+        outcome (Optional[str]): success or error.
+        before (Optional[str]): Cursor from the previous page.
+        limit (int): Calls per page, 1 to 100.
+        user (User): Authenticated caller, key or session.
+
+    Returns:
+        One page of calls and the cursor of the next.
+    """
+    flt = await _log_filter(user, days, start, end, key_id, model, kind, outcome)
+    try:
+        cursor = decode_cursor(before) if before else None
+    except (ValueError, InvalidId):
+        raise _bad("before is not a cursor from this endpoint") from None
+    items, more = await get_log(flt, limit, cursor)
+    return ApiKeyUsageLogResponse(
+        items=items,
+        next_before=encode_cursor(items[-1]) if more and items else None,
+    )
+
+
+_CSV_COLUMNS = (
+    "time_utc",
+    "key_id",
+    "type",
+    "detail",
+    "tokens",
+    "status_code",
+    "outcome",
+    "duration_ms",
+)
+
+
+@router.get("/api-keys/usage/log.csv")
+async def export_api_key_usage_log(
+    days: Optional[int] = Query(None, description="The last 7 or 30 days."),
+    start: Optional[datetime] = Query(None, description="Start of a custom range."),
+    end: Optional[datetime] = Query(None, description="End of a custom range, exclusive."),
+    key_id: Optional[str] = Query(None, description="Only this key."),
+    model: Optional[str] = Query(None, description="Only calls that used this model."),
+    kind: Optional[str] = Query(None, description="Only this kind of call."),
+    outcome: Optional[str] = Query(None, description="success or error."),
+    user: User = Depends(get_current_user),
+) -> Response:
+    """
+    The same calls as ``GET /users/api-keys/usage/log``, as a CSV file.
+
+    At most the newest 10,000 calls; the ``X-Truncated: true`` header says more
+    matched.
+
+    Args:
+        days, start, end, key_id, model, kind, outcome: As for the log.
+        user (User): Authenticated caller, key or session.
+
+    Returns:
+        ``text/csv`` with one line per call.
+    """
+    flt = await _log_filter(user, days, start, end, key_id, model, kind, outcome)
+    items, more = await get_log(flt, EXPORT_LIMIT)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(_CSV_COLUMNS)
+    for item in items:
+        writer.writerow(
+            [
+                item["timestamp"].astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                item["api_key_id"] or "",
+                item["kind"],
+                _csv_safe(item["detail"] or ""),
+                item["tokens"],
+                item["status_code"] if item["status_code"] is not None else "",
+                item["outcome"] or "",
+                item["latency_ms"] if item["latency_ms"] is not None else "",
+            ]
+        )
+    return Response(
+        content=out.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="api-key-usage.csv"',
+            "X-Truncated": "true" if more else "false",
+        },
+    )
+
+
+def _csv_safe(value: str) -> str:
+    """A cell a spreadsheet would run as a formula starts with a quote instead."""
+    return f"'{value}" if value[:1] in ("=", "+", "-", "@") else value
 
 
 @router.delete("/api-keys/{key_id}", status_code=204)

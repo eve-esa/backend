@@ -15,7 +15,7 @@ from tests.utils.cleaner import cleanup_models
 from tests.utils.openai_proxy import seed_active_window
 from tests.utils.utils import create_test_user_and_token
 
-COLLECTIONS = ("api_key_usage", "openai_usage", "mcp_usage")
+COLLECTIONS = ("api_key_usage", "openai_usage", "mcp_usage", "llm_usage")
 
 
 @pytest.fixture
@@ -45,8 +45,8 @@ def bearer(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-async def usage_of(client, token: str) -> dict:
-    response = await client.get("/users/api-keys/usage", headers=bearer(token))
+async def usage_of(client, token: str, query: str = "") -> dict:
+    response = await client.get(f"/users/api-keys/usage{query}", headers=bearer(token))
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -147,9 +147,41 @@ async def test_every_kind_adds_up_within_the_period_and_the_user(async_client, o
 @pytest.mark.asyncio
 async def test_without_a_budget_period_the_last_30_days_are_used(owner):
     user, _ = owner
-    since, usage = await api_key_usage.get_usage_by_key(user, None)
-    assert usage == {}
+    since = api_key_usage.usage_since(None, None)
+    assert await api_key_usage.get_usage_by_key(user, since) == {}
     assert abs(datetime.now(timezone.utc) - since - timedelta(days=30)) < timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+async def test_the_last_days_range_counts_only_those_days(async_client, owner):
+    user, session = owner
+    _, key = await create_key_row(user.id)
+    now = datetime.now(timezone.utc)
+    row = {"user_id": user.id, "api_key_id": key.id, "kind": "chat", "billed_tokens": 1}
+    await get_collection("api_key_usage").insert_many(
+        [
+            {**row, "timestamp": now - timedelta(days=1)},
+            {**row, "timestamp": now - timedelta(days=10)},
+            {**row, "timestamp": now - timedelta(days=40)},
+        ]
+    )
+    week = await usage_of(async_client, session, "?days=7")
+    month = await usage_of(async_client, session, "?days=30")
+
+    assert [k["requests"] for k in week["keys"]] == [1]
+    assert [k["requests"] for k in month["keys"]] == [2]
+    assert (week["days"], week["period_end"]) == (7, None)
+    since = datetime.fromisoformat(week["period_start"])
+    assert abs(now - since - timedelta(days=7)) < timedelta(minutes=1)
+
+
+@pytest.mark.asyncio
+async def test_only_7_or_30_days_can_be_asked(async_client, owner):
+    _, session = owner
+    response = await async_client.get(
+        "/users/api-keys/usage?days=12", headers=bearer(session)
+    )
+    assert response.status_code == 422
 
 
 @pytest.mark.asyncio
