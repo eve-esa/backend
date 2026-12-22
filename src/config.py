@@ -469,16 +469,19 @@ MCP_TOOLS_DISCOVERY_FAILURE_TTL = float(
 # the last tools/list page; past it the server counts as down. The client's own
 # timeouts bound each request phase only, and the MCP proxy's SSE pings reset
 # the read timeout, so without this a hung server holds the turn indefinitely.
-# The MCP lifecycle spec asks for a maximum timeout on every request.
-MCP_TOOLS_DISCOVERY_TIMEOUT = float(os.getenv("MCP_TOOLS_DISCOVERY_TIMEOUT", "20"))
+# The MCP lifecycle spec asks for a maximum timeout on every request. Above the
+# proxy's upstream init limit, so a cold start (up to ~20 s on AgentCore) loads.
+MCP_TOOLS_DISCOVERY_TIMEOUT = float(os.getenv("MCP_TOOLS_DISCOVERY_TIMEOUT", "30"))
 # The backend MCP proxy's limits on its calls to the upstream server. Without
 # them a hung upstream keeps the proxied request open while FastMCP pings the
 # caller. INIT bounds opening the upstream session (each proxied request opens
-# one); the other bounds each request, tool calls included.
+# one); the other bounds each request, tool calls included. Prod over 30 days:
+# proxied tools/list (cold starts included) at most 20.3 s; tool calls p95
+# 14.6 s, and over 120 s only search_gdacs_events (up to 760 s) and 3 drought_history.
 MCP_PROXY_UPSTREAM_INIT_TIMEOUT = float(
-    os.getenv("MCP_PROXY_UPSTREAM_INIT_TIMEOUT", "15")
+    os.getenv("MCP_PROXY_UPSTREAM_INIT_TIMEOUT", "25")
 )
-MCP_PROXY_UPSTREAM_TIMEOUT = float(os.getenv("MCP_PROXY_UPSTREAM_TIMEOUT", "300"))
+MCP_PROXY_UPSTREAM_TIMEOUT = float(os.getenv("MCP_PROXY_UPSTREAM_TIMEOUT", "120"))
 # OpenAI-compatible proxy — upstream base URL (e.g. "https://example.com") and optional API key
 OPENAI_PROXY_UPSTREAM_URL = os.getenv("OPENAI_PROXY_UPSTREAM_URL", "").strip()
 OPENAI_PROXY_API_KEY = os.getenv("OPENAI_PROXY_API_KEY", "").strip()
