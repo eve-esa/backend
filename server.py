@@ -37,6 +37,7 @@ from src.routers import (
     internal_notifications_router,
     mcp_server_router,
     skill_router,
+    subagent_router,
     migration_router,
     message_router,
     sandbox_router,
@@ -101,6 +102,7 @@ def register_routers(app: FastAPI):
     # MCP Servers
     app.include_router(mcp_server_router, tags=["MCP Servers"])
     app.include_router(skill_router, tags=["Skills"])
+    app.include_router(subagent_router, tags=["Subagents"])
 
     # Custom models
     app.include_router(custom_model_router, tags=["Custom Models"])
