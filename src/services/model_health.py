@@ -23,6 +23,13 @@ is recorded in the breaker and gives no result, and so does Blablador's
 ``200 text/plain`` throttling answer. A DOWN stays until the next probe succeeds; a status older
 than two intervals plus five minutes is ignored, so a monitor that stopped
 never keeps a model out.
+
+The same tick also probes the Blablador retrieval models, the embedder
+(``POST /embeddings``) and the reranker (``POST /rerank``), with their own
+keys. Report only: their result is a ``model_health.probe`` log line for the
+dashboards, never a ``model_status`` row, so chain resolution and ``/models``
+never act on it. Blablador rate-limits per key, so they are skipped while a
+chat model or the reranker is in a rate limit window.
 """
 
 from __future__ import annotations
@@ -35,7 +42,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 from pymongo import ReturnDocument
@@ -43,6 +50,7 @@ from pymongo.errors import DuplicateKeyError
 
 from src import config
 from src.core.llm_health import EndpointRateLimited
+from src.utils import jsc_reranker
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +104,24 @@ def monitored_models() -> Dict[str, str]:
     return models
 
 
+def reported_models() -> Dict[str, Tuple[str, str, str]]:
+    """llm_type -> (endpoint, model name, key) of each configured retrieval model."""
+    models: Dict[str, Tuple[str, str, str]] = {}
+    if config.JSC_EMBEDDING_MODEL_NAME and config.JSC_EMBEDDING_API_KEY:
+        models["jsc_embedding"] = (
+            "embeddings",
+            config.JSC_EMBEDDING_MODEL_NAME,
+            config.JSC_EMBEDDING_API_KEY,
+        )
+    if config.JSC_RERANKER_MODEL_NAME and config.JSC_RERANKER_API_KEY:
+        models["jsc_reranker"] = (
+            "rerank",
+            config.JSC_RERANKER_MODEL_NAME,
+            config.JSC_RERANKER_API_KEY,
+        )
+    return models
+
+
 def stale_after() -> timedelta:
     return timedelta(seconds=2 * config.MODEL_HEALTH_INTERVAL_S + 300)
 
@@ -138,8 +164,10 @@ def _root() -> str:
 
 def _sanitize(exc: BaseException) -> str:
     text = str(exc).replace("\n", " ") or type(exc).__name__
-    if config.EVE_JSC_API_KEY:
-        text = text.replace(config.EVE_JSC_API_KEY, "***")
+    secrets = (config.EVE_JSC_API_KEY, config.JSC_EMBEDDING_API_KEY, config.JSC_RERANKER_API_KEY)
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
     return text[:300]
 
 
@@ -270,6 +298,78 @@ async def probe_models(health: Any = None) -> List[Dict[str, Any]]:
     return [row for row in rows if row is not None]
 
 
+def _blablador_rate_limited(health: Any) -> bool:
+    if jsc_reranker.backoff_remaining() > 0:
+        return True
+    return health is not None and any(health.is_rate_limited(t) for t in monitored_models())
+
+
+async def _probe_reported(
+    client: httpx.AsyncClient, llm_type: str, endpoint: str, model_name: str, key: str
+) -> Optional[Dict[str, Any]]:
+    started = datetime.now(timezone.utc)
+    if endpoint == "embeddings":
+        payload: Dict[str, Any] = {"model": model_name, "input": "ping"}
+    else:
+        payload = {"model": model_name, "query": "ping", "documents": ["pong"]}
+    t0 = time.monotonic()
+    try:
+        response = await client.post(
+            f"{_root()}/{endpoint}",
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            json=payload,
+        )
+    except Exception as exc:
+        latency = int(round((time.monotonic() - t0) * 1000))
+        return _row(llm_type, model_name, started, latency_ms=latency, error=_sanitize(exc))
+    latency = int(round((time.monotonic() - t0) * 1000))
+    if response.status_code == 429:
+        if endpoint == "rerank":
+            jsc_reranker.note_rate_limited(response.headers.get("retry-after"))
+        logger.warning("Model health: %s rate limited, no result", llm_type)
+        return None
+    content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if response.is_success and content_type == "text/plain":
+        logger.warning("Model health: %s throttled (200 text/plain), no result", llm_type)
+        return None
+    ok = False
+    error = f"HTTP {response.status_code}"
+    if response.is_success:
+        try:
+            body = response.json()
+            # The fields the embedding and rerank clients read.
+            field = "data" if endpoint == "embeddings" else "results"
+            ok = isinstance(body, dict) and isinstance(body.get(field), list)
+            error = "" if ok else "unexpected response shape"
+        except ValueError:
+            error = "response is not JSON"
+    return _row(
+        llm_type,
+        model_name,
+        started,
+        ok=ok,
+        latency_ms=latency,
+        status_code=response.status_code,
+        error=error,
+    )
+
+
+async def probe_reported(health: Any = None) -> List[Dict[str, Any]]:
+    """Probe every retrieval model once, unless Blablador is rate limiting the key."""
+    models = reported_models()
+    if not (config.EVE_JSC_BASE_URL and models) or _blablador_rate_limited(health):
+        return []
+    timeout = httpx.Timeout(config.MODEL_HEALTH_TIMEOUT_S)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        rows = await asyncio.gather(
+            *[
+                _probe_reported(client, llm_type, endpoint, name, key)
+                for llm_type, (endpoint, name, key) in models.items()
+            ]
+        )
+    return [row for row in rows if row is not None]
+
+
 async def claim_probe(db: Any, now: Optional[datetime] = None) -> bool:
     """Take the deployment-wide probe lease. True for exactly one worker per interval."""
     now = now or datetime.now(timezone.utc)
@@ -306,6 +406,34 @@ async def store(db: Any, rows: List[Dict[str, Any]]) -> None:
             {"_id": row["llm_type"]}, {"$set": update}, upsert=True
         )
         _remember(row["llm_type"], row["model_name"], row["ok"], row["timestamp"], row["error"])
+        _log_probe(row)
+
+
+def _log_probe(row: Dict[str, Any]) -> None:
+    """One ``model_health.probe`` INFO line per probe with a result, for the dashboards.
+
+    Attributes: ``eve.model`` (the llm_type), ``eve.model_name``,
+    ``eve.model_health.ok``, ``eve.model_health.latency_ms``, and
+    ``http.response.status_code`` and ``eve.model_health.error`` when set.
+    """
+    attributes: Dict[str, Any] = {
+        "eve.model": row["llm_type"],
+        "eve.model_name": row["model_name"],
+        "eve.model_health.ok": bool(row["ok"]),
+        "eve.model_health.latency_ms": int(row["latency_ms"]),
+    }
+    if row.get("status_code") is not None:
+        attributes["http.response.status_code"] = int(row["status_code"])
+    if row.get("error"):
+        attributes["eve.model_health.error"] = str(row["error"])
+    logger.info(
+        "model_health.probe model=%s ok=%s latency_ms=%d status=%s",
+        row["llm_type"],
+        bool(row["ok"]),
+        int(row["latency_ms"]),
+        row.get("status_code"),
+        extra=attributes,
+    )
 
 
 def _remember(
@@ -353,7 +481,11 @@ async def tick(db: Any, health: Any = None) -> None:
     if await claim_probe(db):
         rows = await probe_models(health)
         await store(db, rows)
-        for row in rows:
+        # After the chat probes: a 429 they got closes the key for these too.
+        reported = await probe_reported(health)
+        for row in reported:
+            _log_probe(row)
+        for row in rows + reported:
             if not row["ok"]:
                 logger.warning(
                     "Model health: %s (%s) is DOWN: %s",

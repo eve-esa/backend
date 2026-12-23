@@ -7,6 +7,7 @@ from pymongo.errors import DuplicateKeyError, OperationFailure
 from src.core.llm_health import EndpointHealth
 from src.core.llm_manager import LLMManager
 from src.services import model_health
+from src.utils import jsc_reranker
 
 pytestmark = pytest.mark.no_db
 
@@ -21,9 +22,20 @@ def _config(monkeypatch):
     monkeypatch.setattr("src.config.EVE_JSC_MODEL_NAME", "alias-eve")
     monkeypatch.setattr("src.config.JSC_LARGE_MODEL_NAME", "alias-mistral-large")
     monkeypatch.setattr("src.config.MODEL_HEALTH_INTERVAL_S", 900)
+    monkeypatch.setattr("src.config.JSC_EMBEDDING_API_KEY", "")
+    monkeypatch.setattr("src.config.JSC_RERANKER_API_KEY", "")
     model_health._status.clear()
+    jsc_reranker.reset_backoff()
     yield
     model_health._status.clear()
+    jsc_reranker.reset_backoff()
+
+
+def _retrieval_models(monkeypatch):
+    monkeypatch.setattr("src.config.JSC_EMBEDDING_API_KEY", "embed-key")
+    monkeypatch.setattr("src.config.JSC_EMBEDDING_MODEL_NAME", "alias-qwen3-4b-embeddings")
+    monkeypatch.setattr("src.config.JSC_RERANKER_API_KEY", "rerank-key")
+    monkeypatch.setattr("src.config.JSC_RERANKER_MODEL_NAME", "alias-qwen3-4b-reranking")
 
 
 def _mock_http(monkeypatch, handler):
@@ -276,6 +288,120 @@ async def test_a_probe_reaches_a_second_worker_through_the_database(monkeypatch)
     del db[model_health.STATUS_COLLECTION].docs["eve_jsc"]
     await model_health.tick(db)
     assert not model_health.is_down("eve_jsc")
+
+
+async def test_every_stored_probe_writes_one_log_line(caplog):
+    caplog.set_level("INFO", logger="src.services.model_health")
+    rows = [
+        model_health._row("eve_jsc", "alias-eve", NOW, latency_ms=120, status_code=503, error="HTTP 503"),
+        model_health._row("jsc_large", "alias-mistral-large", NOW, ok=True, latency_ms=80, status_code=200),
+    ]
+    await model_health.store(_Db(), rows)
+
+    lines = {
+        getattr(r, "eve.model"): r
+        for r in caplog.records
+        if r.getMessage().startswith("model_health.probe ")
+    }
+    assert set(lines) == {"eve_jsc", "jsc_large"}
+    down, up = lines["eve_jsc"], lines["jsc_large"]
+    assert getattr(down, "eve.model_name") == "alias-eve"
+    assert getattr(down, "eve.model_health.ok") is False
+    assert getattr(down, "eve.model_health.latency_ms") == 120
+    assert getattr(down, "http.response.status_code") == 503
+    assert getattr(down, "eve.model_health.error") == "HTTP 503"
+    assert getattr(up, "eve.model_health.ok") is True
+    assert not hasattr(up, "eve.model_health.error")
+
+
+async def test_retrieval_models_are_logged_but_never_stored(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="src.services.model_health")
+    _retrieval_models(monkeypatch)
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200, json={"data": [{"id": "alias-eve"}, {"id": "alias-mistral-large"}]}
+            )
+        if request.url.path == "/v1/embeddings":
+            return httpx.Response(200, json={"data": [{"embedding": [0.1]}]})
+        if request.url.path == "/v1/rerank":
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, json={"choices": [{}]})
+
+    _mock_http(monkeypatch, handler)
+    db = _Db()
+    await model_health.tick(db)
+
+    assert set(db[model_health.STATUS_COLLECTION].docs) == {"eve_jsc", "jsc_large"}
+    assert len(db[model_health.CHECKS_COLLECTION].rows) == 2
+    assert set(model_health.status_snapshot()) == {"eve_jsc", "jsc_large"}
+    assert seen["/v1/embeddings"].headers["authorization"] == "Bearer embed-key"
+    assert seen["/v1/rerank"].headers["authorization"] == "Bearer rerank-key"
+    assert b'"documents"' in seen["/v1/rerank"].content
+
+    lines = {
+        getattr(r, "eve.model"): r
+        for r in caplog.records
+        if r.getMessage().startswith("model_health.probe ")
+    }
+    assert set(lines) == {"eve_jsc", "jsc_large", "jsc_embedding", "jsc_reranker"}
+    assert getattr(lines["jsc_embedding"], "eve.model_health.ok") is True
+    assert getattr(lines["jsc_reranker"], "eve.model_health.ok") is False
+    assert getattr(lines["jsc_reranker"], "http.response.status_code") == 503
+
+
+async def test_retrieval_probes_wait_for_a_rate_limit_window(monkeypatch):
+    _retrieval_models(monkeypatch)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"data": [], "results": []})
+
+    _mock_http(monkeypatch, handler)
+    health = EndpointHealth(120)
+    health.record_rate_limit("jsc_large", "60")
+    assert await model_health.probe_reported(health) == []
+
+    jsc_reranker.note_rate_limited("20")
+    assert await model_health.probe_reported() == []
+    assert calls == []
+
+
+async def test_a_429_from_the_reranker_opens_its_backoff(monkeypatch):
+    _retrieval_models(monkeypatch)
+    monkeypatch.setattr("src.config.JSC_EMBEDDING_API_KEY", "")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, headers={"Retry-After": "20"})
+
+    _mock_http(monkeypatch, handler)
+    assert await model_health.probe_reported() == []
+    assert jsc_reranker.backoff_remaining() > 0
+
+
+async def test_a_retrieval_answer_without_its_field_is_down(monkeypatch):
+    _retrieval_models(monkeypatch)
+    monkeypatch.setattr("src.config.JSC_RERANKER_API_KEY", "")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"results": []})
+
+    _mock_http(monkeypatch, handler)
+    (row,) = await model_health.probe_reported()
+    assert row["llm_type"] == "jsc_embedding"
+    assert not row["ok"] and row["error"] == "unexpected response shape"
+
+
+async def test_a_probe_without_a_status_code_omits_it(caplog):
+    caplog.set_level("INFO", logger="src.services.model_health")
+    row = model_health._row("eve_jsc", "alias-eve", NOW, latency_ms=5000, error="ConnectTimeout")
+    await model_health.store(_Db(), [row])
+    (line,) = [r for r in caplog.records if r.getMessage().startswith("model_health.probe ")]
+    assert not hasattr(line, "http.response.status_code")
 
 
 class _IndexedCollection:

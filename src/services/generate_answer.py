@@ -44,6 +44,7 @@ from src.observability.context import (
     agent_span,
     child_span,
     context_without_stop,
+    log_turn_latencies,
     mark_error,
     mark_turn_stopped,
     set_llm_attributes,
@@ -336,6 +337,7 @@ async def persist_message_state(
     if stopped:
         # The answer's root span reads it: a stopped turn, not a failed one.
         mark_turn_stopped()
+    log_turn_latencies(message_id, latencies, documents, stopped)
     try:
         # On the primary: this reads then replaces the whole document, often
         # right after Message.create, and a lagging secondary would return

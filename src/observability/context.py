@@ -13,8 +13,10 @@ caller.
   the cancellation it raises is not a failure.
 - :func:`agent_span` opens the ``invoke_agent`` root of one answer. LangChain
   and LangGraph spans (OpenLLMetry) and the MCP client spans nest under it.
-- :func:`record_kind` turns the agentic failure taxonomy (timeout, retry,
-  fallback, ...) into a span event plus a WARNING log line.
+- :func:`record_kind` turns the failure taxonomy (timeout, retry,
+  fallback, ..., mcp_load, rag) into a span event plus a WARNING log line.
+- :func:`log_turn_latencies` writes one ``turn.latencies`` log line per saved
+  turn, the stage timings the message stores in ``metadata.latencies``.
 """
 
 from __future__ import annotations
@@ -61,8 +63,22 @@ _turn_stop: contextvars.ContextVar[Optional[_TurnStop]] = contextvars.ContextVar
 )
 
 # Keys of ``extra`` copied onto a kind event, same set the Mongo log keeps.
-_KIND_EXTRA_KEYS = ("signal", "tool", "server", "attempt")
+_KIND_EXTRA_KEYS = ("signal", "tool", "server", "attempt", "component", "pipeline_stage")
 _MAX_DESCRIPTION = 500
+
+# ``metadata.latencies`` keys sent on the ``turn.latencies`` log line, as
+# ``eve.latency.<name>_s``. The classic pipeline writes base_generation_latency
+# where the agentic one writes generation_latency; a turn has only one of them.
+_TURN_LATENCY_KEYS = {
+    "total_latency": "total",
+    "first_token_latency": "first_token",
+    "generation_latency": "generation",
+    "base_generation_latency": "generation",
+    "rag_decision_latency": "rag_decision",
+    "query_embedding_latency": "query_embedding",
+    "qdrant_retrieval_latency": "qdrant_retrieval",
+    "reranking_latency": "reranking",
+}
 
 
 def get_tracer():
@@ -498,14 +514,16 @@ def record_kind(
     description: Optional[str] = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Record an agentic ``kind`` as an event on the current span and a WARNING.
+    """Record a failure ``kind`` as an event on the current span and a WARNING.
 
     The event is named after the kind (``timeout``, ``run_timeout``,
-    ``retry``, ``error_handler``, ``fallback``, ``tool_error``) and carries
-    ``eve.kind``, ``eve.node``, ``eve.graph``, ``eve.source``,
-    ``eve.description`` and the ``signal``, ``tool``, ``server``, ``attempt``
-    keys of ``extra``. Outside a trace only the log line is written. Never
-    raises.
+    ``retry``, ``error_handler``, ``fallback``, ``tool_error``, ``mcp_load``,
+    ``rag``) and carries ``eve.kind``, ``eve.node``, ``eve.graph``,
+    ``eve.source``, ``eve.description`` and the ``signal``, ``tool``,
+    ``server``, ``attempt``, ``component``, ``pipeline_stage`` keys of
+    ``extra``. The log line carries the same attributes, so a failure outside
+    a trace (MCP discovery before the answer starts) can still be counted.
+    Outside a trace only the log line is written. Never raises.
     """
     if not kind:
         return
@@ -528,7 +546,46 @@ def record_kind(
             graph or "-",
             source or "-",
             attributes.get("eve.description", ""),
-            extra={"eve_kind": kind},
+            extra={"eve_kind": kind, **attributes},
         )
     except Exception as exc:  # pragma: no cover - never break the caller
         logger.debug("record_kind failed: %s", exc)
+
+
+def log_turn_latencies(
+    message_id: Optional[str],
+    latencies: Optional[Dict[str, Any]],
+    documents: Optional[list] = None,
+    stopped: Optional[bool] = None,
+) -> None:
+    """Write the stage timings of one saved turn as a ``turn.latencies`` INFO line.
+
+    A log line and not root span attributes: the agentic stream saves the
+    message after its ``invoke_agent`` span has ended. Written only for the
+    save that carries ``total_latency``, which every pipeline makes once per
+    turn. Attributes: ``eve.latency.<name>_s`` per key of
+    :data:`_TURN_LATENCY_KEYS` that holds a number, ``eve.message_id``,
+    ``eve.rag.documents`` when ``documents`` is given, ``eve.stopped`` when
+    set. Never raises.
+    """
+    try:
+        if not latencies or not isinstance(latencies.get("total_latency"), (int, float)):
+            return
+        attributes: Dict[str, Any] = {}
+        for key, name in _TURN_LATENCY_KEYS.items():
+            value = latencies.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                attributes[f"eve.latency.{name}_s"] = round(float(value), 6)
+        if message_id:
+            attributes[MESSAGE_ID] = str(message_id)
+        if documents is not None:
+            attributes["eve.rag.documents"] = len(documents)
+        if stopped is not None:
+            attributes[STOPPED] = bool(stopped)
+        logger.info(
+            "turn.latencies total_s=%.3f",
+            attributes["eve.latency.total_s"],
+            extra=attributes,
+        )
+    except Exception as exc:  # pragma: no cover - never break the caller
+        logger.debug("log_turn_latencies failed: %s", exc)
