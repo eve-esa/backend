@@ -43,7 +43,6 @@ from bson import ObjectId
 from src.database.models.artifact import Artifact
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
-from src.database.models.user import User
 from src.services.custom_model_service import (
     build_custom_model_llm,
     custom_model_metadata,
@@ -136,11 +135,6 @@ from src.services.mcp.tool_loader import (
     unavailable_servers,
 )
 from src.services.stream_bus import get_stream_bus
-from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
-    turn_spends_budget,
-)
 from src.utils.error_logger import persist_policy_event
 from src.utils.redaction import redact_secrets
 from src.utils.helpers import (
@@ -5333,24 +5327,8 @@ async def run_agentic_generation_to_bus(
             error_event(error_info),
         )
     finally:
-        try:
-            user = await User.find_by_id(user_id)
-            message = await Message.find_by_id(message_id)
-            if (
-                user
-                and message
-                and turn_spends_budget(
-                    request.custom_model_id,
-                    (message.metadata or {}).get("prompts"),
-                )
-            ):
-                token_count = count_tokens_for_texts(message.input, message.output)
-                await consume_tokens_for_user(user, token_count)
-        except Exception as consume_error:
-            logger.warning(
-                "Failed to apply token usage for agentic generation: %s",
-                consume_error,
-            )
+        # Model spend is charged per call by the llm_usage callback: a turn on
+        # the user's own model is free, its EVE fallback calls are charged.
         await bus.close(message_id)
         with contextlib.suppress(Exception):
             from src.services.cancel_manager import get_cancel_manager

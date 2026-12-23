@@ -124,7 +124,7 @@ Open http://localhost:5173. The local Keycloak client allows `http://localhost:5
 
 ### 4. Check the path you changed
 
-Docs respond, the frontend loads, sign-in returns to the app, and a chat turn that should retrieve documents calls the local `eve_retrieval` (its log shows `POST /retrieve` against `localhost:8001`). Unit tests stay `pytest -m "not e2e"` with `FREE_TOKENS=100` and `FREE_PERIOD_MONTHS=1`.
+Docs respond, the frontend loads, sign-in returns to the app, and a chat turn that should retrieve documents calls the local `eve_retrieval` (its log shows `POST /retrieve` against `localhost:8001`). Unit tests stay `pytest -m "not e2e"`; the budget tests set their own plans.
 
 ## Observability
 

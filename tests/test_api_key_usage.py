@@ -9,7 +9,7 @@ from bson import ObjectId
 from src.database.models.api_key import ApiKey
 from src.database.mongo import get_collection
 from src.services import api_key_usage
-from src.services.token_rate_limiter import consume_tokens_for_user, count_tokens_for_texts
+from src.services import llm_usage
 from tests.test_api_key_management import create_key_row
 from tests.utils.cleaner import cleanup_models
 from tests.utils.openai_proxy import seed_active_window
@@ -21,7 +21,7 @@ COLLECTIONS = ("api_key_usage", "openai_usage", "mcp_usage", "llm_usage")
 @pytest.fixture
 async def owner():
     user, session = await create_test_user_and_token()
-    await seed_active_window(user, used_tokens=0)
+    await seed_active_window(user)
     yield user, session
     for name in COLLECTIONS:
         await get_collection(name).delete_many({"user_id": user.id})
@@ -52,9 +52,10 @@ async def usage_of(client, token: str, query: str = "") -> dict:
 
 
 @pytest.mark.asyncio
-async def test_a_retrieve_with_a_key_is_counted_with_its_tokens(
+async def test_a_retrieve_with_a_key_is_counted_with_its_model_tokens(
     async_client, owner, fake_retrieval
 ):
+    """Tokens are what the call's model calls used. This one made none."""
     user, session = owner
     raw, key = await create_key_row(user.id)
     query = "ice loss of the glacier"
@@ -62,14 +63,12 @@ async def test_a_retrieve_with_a_key_is_counted_with_its_tokens(
     assert response.status_code == 200, response.text
 
     body = await usage_of(async_client, session)
-    tokens = count_tokens_for_texts(query)
-    assert tokens > 0
     assert body["keys"] == [
         {
             "id": key.id,
             "requests": 1,
-            "tokens": tokens,
-            "by_kind": {"retrieve": {"requests": 1, "tokens": tokens}},
+            "tokens": 0,
+            "by_kind": {"retrieve": {"requests": 1, "tokens": 0}},
         }
     ]
 
@@ -83,17 +82,28 @@ async def test_a_session_call_is_not_key_usage(async_client, owner, fake_retriev
     assert (await usage_of(async_client, session))["keys"] == []
 
 
+def _model_row(user_id: str, total_tokens: int) -> dict:
+    return llm_usage.usage_row(
+        timestamp=datetime.now(timezone.utc),
+        purpose="agent_step",
+        endpoint="main",
+        status="ok",
+        response={"model": "m", "usage": {"total_tokens": total_tokens}},
+        user_id=user_id,
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_background_turn_charges_the_call_that_started_it(owner):
     user, _ = owner
     _, key = await create_key_row(user.id)
     api_key_usage.set_calling_key(key.id)
     await api_key_usage.record_call(user.id, "chat")
-    turn = asyncio.create_task(consume_tokens_for_user(user, 7))
+    turn = asyncio.create_task(llm_usage._insert(_model_row(user.id, 7), charge=True))
     # The next request on this context is a session: the turn keeps its own key.
     api_key_usage.set_calling_key(None)
     await turn
-    await consume_tokens_for_user(user, 5)
+    await llm_usage._insert(_model_row(user.id, 5), charge=True)
 
     rows = await get_collection("api_key_usage").find({"user_id": user.id}).to_list(length=None)
     assert [(r["api_key_id"], r["kind"], r["billed_tokens"]) for r in rows] == [(key.id, "chat", 7)]

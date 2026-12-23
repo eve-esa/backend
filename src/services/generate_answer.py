@@ -38,7 +38,6 @@ from src.core.llm_manager import (
 from src.core.vector_store_manager import VectorStoreManager
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
-from src.database.models.user import User
 from src.observability.context import (
     add_span_event,
     agent_span,
@@ -59,10 +58,6 @@ from src.services.custom_model_service import (
 from src.services.mcp_client_service import MultiServerMCPClientService
 from src.services.rerank import rerank_candidates
 from src.services.stream_bus import get_stream_bus
-from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
-)
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -2629,18 +2624,7 @@ async def run_generation_to_bus(
             error_event(error_info),
         )
     finally:
-        if user_id:
-            try:
-                user = await User.find_by_id(user_id)
-                message = await Message.find_by_id(message_id)
-                if user and message:
-                    token_count = count_tokens_for_texts(message.input, message.output)
-                    await consume_tokens_for_user(user, token_count)
-            except Exception as consume_error:
-                logger.warning(
-                    "Failed to apply token usage for streamed generation: %s",
-                    consume_error,
-                )
+        # Model spend is charged per call by the llm_usage callback.
         # Signal end-of-data for subscribers
         await bus.close(message_id)
         # Cleanup cancel manager state for this message

@@ -219,7 +219,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE "$BASE/users/api-keys/<id>" \
 ```
 
 See [OpenAI-compatible gateway](openai-gateway.md) for `/v1/*` details: allowed paths,
-budget charging, and the 429 shape when the shared token budget is exhausted.
+budget charging, and the 429 shape when the shared usage budget is spent.
 
 ## Full API reference
 

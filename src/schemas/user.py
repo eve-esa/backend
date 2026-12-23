@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated
 
-from pydantic import BaseModel, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 
 if TYPE_CHECKING:
     from src.database.models.user import User
@@ -70,7 +70,7 @@ def to_user_public(user: "User") -> UserPublic:
         country=user.country,
         institution=user.institution,
         approval_status=user.approval_status,
-        rate_limit_group=user.rate_limit_group.value,
+        rate_limit_group=user.rate_limit_group,
         created_at=user.timestamp,
     )
 
@@ -95,13 +95,17 @@ class StorageUsageResponse(BaseModel):
 
 
 class TokenUsageResponse(BaseModel):
-    """Token budget for the current billing period (config-driven rate limit)."""
+    """How much of the plan's model budget the current period has used.
+
+    The budget is money, and money is never shown: only the ratios. The three
+    token fields are always null and go in a later release.
+    """
 
     unlimited: bool
     rate_limit_group: str
-    used_tokens: int
-    max_tokens: int | None = None
-    remaining_tokens: int | None = None
+    used_tokens: int | None = Field(default=None, deprecated=True)
+    max_tokens: int | None = Field(default=None, deprecated=True)
+    remaining_tokens: int | None = Field(default=None, deprecated=True)
     used_ratio: float | None = None
     remaining_ratio: float | None = None
     period_start: datetime | None = None

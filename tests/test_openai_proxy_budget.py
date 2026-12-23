@@ -1,4 +1,7 @@
-"""``/v1`` charged to the caller's monthly token budget.
+"""``/v1`` charged to the caller's monthly model budget.
+
+Every token is priced at 1 nano-USD here, so a call's cost in nano-USD is its
+token count and the arithmetic below stays the same as with the old token cap.
 
 Complements ``test_openai_proxy.py`` (allowlist, stream_options)
 and ``test_token_rate_limiter.py`` (the atomic counter in isolation): this
@@ -9,14 +12,18 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
+from decimal import Decimal
+
 import httpx
 import pytest
 
 from server import app as _root_app
+from src.services.model_prices import Prices
 from src.database.models.api_key import ApiKey
 from src.database.models.user import User
 from src.services.auth import generate_api_key
 from src.services.token_rate_limiter import count_tokens_for_texts
+from tests.utils.plans import plan, stored_spend, use_plans, use_prices
 from tests.utils.cleaner import cleanup_models
 from tests.utils.openai_proxy import (
     enable_proxy,
@@ -33,11 +40,7 @@ from tests.utils.utils import create_test_user_and_token
 # App stack: MCPProxyDispatcher -> OpenAIProxyDispatcher -> FastAPI
 _proxy = _root_app.main_app
 
-_PINNED_SETTINGS = {
-    "enabled": True,
-    "default_group": "free",
-    "groups": {"free": {"max_tokens": 100, "period_months": 1}},
-}
+_ONE_NANO = Prices(input=Decimal("1e-9"), output=Decimal("1e-9"))
 
 
 @pytest.fixture(autouse=True)
@@ -50,11 +53,9 @@ def _reset_openai_proxy_http_client():
 
 @pytest.fixture
 def pinned_budget(monkeypatch):
-    """Pin the free plan to a known, small cap so charges are exact."""
-    monkeypatch.setattr(
-        "src.services.token_rate_limiter._rate_limit_settings", lambda: _PINNED_SETTINGS
-    )
-    return _PINNED_SETTINGS
+    """Pin the free plan to a 100 nano-USD cap, every token at 1 nano-USD."""
+    use_plans(monkeypatch, plan("free", spend_usd=1e-7, is_default=True))
+    use_prices(monkeypatch, main=_ONE_NANO)
 
 
 async def _make_api_key(user_id: str) -> str:
@@ -70,7 +71,7 @@ async def _make_api_key(user_id: str) -> str:
 async def test_exhausted_budget_via_session_returns_429(async_client, monkeypatch, pinned_budget):
     user, token = await create_test_user_and_token()
     try:
-        await seed_active_window(user, used_tokens=100)
+        await seed_active_window(user, spent_nano_usd=100)
         enable_proxy(monkeypatch, _proxy)
         client, stream_mock = mock_client()
         monkeypatch.setattr(_proxy, "_client", client)
@@ -84,7 +85,8 @@ async def test_exhausted_budget_via_session_returns_429(async_client, monkeypatc
 
         assert resp.status_code == 429
         data = resp.json()
-        assert data["detail"].startswith("Token budget exceeded for group 'free'.")
+        assert data["detail"].startswith("Usage limit reached for plan 'free'.")
+        assert "100" not in data["detail"]  # no cap, no money
         assert data["error"] == {
             "message": data["detail"],
             "type": "insufficient_quota",
@@ -103,7 +105,7 @@ async def test_exhausted_budget_via_session_returns_429(async_client, monkeypatc
 async def test_exhausted_budget_via_api_key_returns_429(async_client, monkeypatch, pinned_budget):
     user, _ = await create_test_user_and_token()
     try:
-        await seed_active_window(user, used_tokens=100)
+        await seed_active_window(user, spent_nano_usd=100)
         raw_key = await _make_api_key(user.id)
         enable_proxy(monkeypatch, _proxy)
         client, stream_mock = mock_client()
@@ -126,7 +128,7 @@ async def test_exhausted_budget_via_api_key_returns_429(async_client, monkeypatc
 async def test_models_endpoint_not_gated_by_exhausted_budget(async_client, monkeypatch, pinned_budget):
     user, token = await create_test_user_and_token()
     try:
-        await seed_active_window(user, used_tokens=100)
+        await seed_active_window(user, spent_nano_usd=100)
         enable_proxy(monkeypatch, _proxy)
         monkeypatch.setattr("src.routers.openai_proxy.MAIN_MODEL_NAME", "eve-esa/EVE-Instruct")
 
@@ -163,8 +165,8 @@ async def test_charges_reported_total_non_streaming(async_client, monkeypatch, p
 
         assert resp.status_code == 200
         assert mock_track.call_args.kwargs["billed_tokens"] == 15
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 15
+        assert mock_track.call_args.kwargs["billed_nano_usd"] == 15
+        assert await stored_spend(user) == (15, 15)
     finally:
         await cleanup_models([user])
 
@@ -186,8 +188,7 @@ async def test_charges_reported_total_streaming(async_client, monkeypatch, pinne
 
         assert resp.status_code == 200
         assert mock_track.call_args.kwargs["billed_tokens"] == 11
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 11
+        assert (await stored_spend(user))[0] == 11
     finally:
         await cleanup_models([user])
 
@@ -215,8 +216,7 @@ async def test_charges_estimate_when_usage_missing(async_client, monkeypatch, pi
 
         assert resp.status_code == 200
         expected = max(count_tokens_for_texts(request_text, response_text), 1)
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == expected
+        assert (await stored_spend(user))[0] == expected
     finally:
         await cleanup_models([user])
 
@@ -241,8 +241,7 @@ async def test_charges_embeddings(async_client, monkeypatch, pinned_budget):
         )
 
         assert resp.status_code == 200
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 7
+        assert (await stored_spend(user))[0] == 7
     finally:
         await cleanup_models([user])
 
@@ -269,8 +268,7 @@ async def test_upstream_error_status_no_charge_but_tracked(async_client, monkeyp
         mock_track.assert_awaited_once()
         assert mock_track.call_args.kwargs["billed_tokens"] == 0
         assert mock_track.call_args.kwargs["status_code"] == 500
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 0
+        assert (await stored_spend(user))[0] == 0
     finally:
         await cleanup_models([user])
 
@@ -292,8 +290,7 @@ async def test_connect_error_no_charge_no_tracking(async_client, monkeypatch, pi
 
         assert resp.status_code == 502
         mock_track.assert_not_awaited()
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 0
+        assert (await stored_spend(user))[0] == 0
     finally:
         await cleanup_models([user])
 
@@ -315,8 +312,7 @@ async def test_unconfigured_provider_holds_no_budget(async_client, monkeypatch, 
                 headers={"Authorization": f"Bearer {token}"},
             )
             assert resp.status_code == 400
-        refreshed = await User.find_by_id(user.id)
-        assert (refreshed.rate_limit_tokens_used or 0) == 0
+        assert (await stored_spend(user))[0] == 0
     finally:
         await cleanup_models([user])
 
@@ -348,8 +344,7 @@ async def test_mid_stream_exception_charges_the_estimate(async_client, monkeypat
             )
 
         expected = max(count_tokens_for_texts(request_text), 1)
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == expected
+        assert (await stored_spend(user))[0] == expected
     finally:
         await cleanup_models([user])
 
@@ -382,8 +377,7 @@ async def test_ten_parallel_calls_bill_exactly_50(async_client, monkeypatch, pin
             responses = await asyncio.gather(*(_call() for _ in range(10)))
 
         assert all(resp.status_code == 200 for resp in responses)
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 50
+        assert (await stored_spend(user))[0] == 50
     finally:
         await cleanup_models([user])
 
@@ -392,7 +386,7 @@ async def test_ten_parallel_calls_bill_exactly_50(async_client, monkeypatch, pin
 async def test_soft_cap_lets_the_crossing_request_complete(async_client, monkeypatch, pinned_budget):
     user, token = await create_test_user_and_token()
     try:
-        await seed_active_window(user, used_tokens=95)
+        await seed_active_window(user, spent_nano_usd=95)
         enable_proxy(monkeypatch, _proxy)
         client, stream_mock = mock_client(
             body=json.dumps({
@@ -410,8 +404,7 @@ async def test_soft_cap_lets_the_crossing_request_complete(async_client, monkeyp
             headers={"Authorization": f"Bearer {token}"},
         )
         assert first.status_code == 200
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 115
+        assert (await stored_spend(user))[0] == 115
 
         second = await async_client.post(
             "/v1/chat/completions",
@@ -478,20 +471,19 @@ async def test_concurrent_calls_bounded_by_one_crossing_request(async_client, mo
         assert len(ok) == 4, f"expected exactly 4 admissions, got {len(ok)}"
         assert len(upstream_hits) == 4, "a refused request must never reach upstream"
 
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 120
+        assert (await stored_spend(user))[0] == 120
     finally:
         await cleanup_models([user])
 
 
 @pytest.mark.asyncio
-async def test_rate_limiting_disabled_no_charge(async_client, monkeypatch):
-    """No policy resolves (``enabled: false``): nothing is checked or charged."""
+async def test_rate_limiting_disabled_still_counts(async_client, monkeypatch):
+    """``enabled: false``: nothing is refused, but the spend is still counted."""
     user, token = await create_test_user_and_token()
     try:
-        monkeypatch.setattr(
-            "src.services.token_rate_limiter._rate_limit_settings", lambda: {"enabled": False}
-        )
+        use_plans(monkeypatch, plan("free", spend_usd=1e-7, is_default=True), enabled=False)
+        use_prices(monkeypatch, main=_ONE_NANO)
+        await seed_active_window(user, spent_nano_usd=100)
         enable_proxy(monkeypatch, _proxy)
         client, _ = mock_client(
             body=json.dumps({
@@ -510,7 +502,8 @@ async def test_rate_limiting_disabled_no_charge(async_client, monkeypatch):
         )
 
         assert resp.status_code == 200
-        refreshed = await User.find_by_id(user.id)
-        assert refreshed.rate_limit_tokens_used == 0
+        period, lifetime = await stored_spend(user)
+        assert period == 120
+        assert lifetime == 120  # the 100 seeded into this period, plus this call
     finally:
         await cleanup_models([user])

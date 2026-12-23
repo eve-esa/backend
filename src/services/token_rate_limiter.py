@@ -1,30 +1,67 @@
+"""The model budget: money spent on model calls per plan period.
+
+Each model call is priced from its provider ``usage`` (``model_prices``) and
+charged where its ``llm_usage`` row is written, so every path that calls a
+model is charged, including the system prompt, history, documents, tools,
+subagents and summarization. The ``/v1`` gateway reserves an estimate before
+the upstream call and settles it to the real cost after.
+
+Spend lives in ``usage_periods``: one document per user and period, with
+``spend_nano_usd``. A new period is a new document, so nothing is reset and
+past periods stay as history. Lifetime spend is the sum of a user's periods.
+
+Periods are computed, never stored on the user: they start at a fixed anchor
+(``rate_limit_period_start`` for a user who had a token-budget period, else
+the account's creation time) and last ``period_months`` of the user's plan.
+Every request therefore agrees on the current period without a write.
+
+The cap, ``limits.model_spend_usd`` on the user's plan row, is read live, so
+an edit to the plan applies at once. Spend is counted for every plan; only a
+plan with a cap, and the flag on, can refuse a request.
+
+Users never see money: ``get_token_usage_summary`` and the 429 carry only
+the plan, the ratio and the reset time.
+
+The cap is soft: a turn that starts under it runs to the end, however much it
+costs.
+"""
+
 from __future__ import annotations
 
 import calendar
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
 
 from bson import ObjectId
+from bson.errors import InvalidId
 from fastapi import HTTPException
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from src.config import config
+from src.database.models.usage_period import UsagePeriodDoc
 from src.database.models.user import User
-from src.schemas.rate_limit import (
-    RateLimitGroup,
-    apply_yaml_aliases,
-    config_keys_for_group,
-    normalize_rate_limit_group,
-)
-from src.services.api_key_usage import add_tokens
+from src.services import plans as plans_service
+from src.services.plans import Plan
 from src.utils.helpers import str_token_counter
+
+logger = logging.getLogger(__name__)
+
+SPEND_FIELD = "spend_nano_usd"
 
 
 def _rate_limit_settings() -> Dict[str, Any]:
     raw = config.get("token_rate_limit", default={})
     return raw if isinstance(raw, dict) else {}
+
+
+def budget_enabled() -> bool:
+    """``FEATURE_TOKEN_RATE_LIMIT``: whether a cap can refuse. Counting is always on."""
+    return bool(_rate_limit_settings().get("enabled", False))
 
 
 def _add_months(dt: datetime, months: int) -> datetime:
@@ -35,10 +72,6 @@ def _add_months(dt: datetime, months: int) -> datetime:
     return dt.replace(year=year, month=month, day=day)
 
 
-def _str_dict(value: Any) -> Dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
 def _to_utc_datetime(value: Any) -> Optional[datetime]:
     if not isinstance(value, datetime):
         return None
@@ -47,175 +80,104 @@ def _to_utc_datetime(value: Any) -> Optional[datetime]:
     return value.astimezone(timezone.utc)
 
 
-def _policy_for_group(groups: Dict[str, Any], group: RateLimitGroup) -> Optional[Dict[str, Any]]:
-    """Prefer the plan id. Fall back to the old ``eve_*`` key for that same plan."""
-    for key in config_keys_for_group(group):
-        policy = groups.get(key)
-        if isinstance(policy, dict):
-            return policy
-    return None
+def _cap_for(user: Any) -> Tuple[Optional[Plan], Optional[int]]:
+    """``(plan, cap in nano-USD)``. The cap is ``None`` when nothing can refuse."""
+    plan = plans_service.plan_for(user)
+    if plan is None or not budget_enabled():
+        return plan, None
+    return plan, plan.model_spend_nano_usd
 
 
-def _resolve_policy_for_user(user: User) -> Tuple[Optional[RateLimitGroup], Optional[Dict[str, Any]]]:
-    settings = _rate_limit_settings()
-    if not settings.get("enabled", False):
-        return None, None
-
-    groups = _str_dict(settings.get("groups"))
-    yaml_aliases = _str_dict(settings.get("aliases"))
-
-    default_group = normalize_rate_limit_group(
-        settings.get("default_group", RateLimitGroup.FREE.value)
-    )
-
-    raw = str(user.rate_limit_group.value)
-    if not raw.strip():
-        raw = default_group.value
-    after_yaml = apply_yaml_aliases(raw, yaml_aliases)
-    canonical = normalize_rate_limit_group(after_yaml)
-
-    # No cap by design. Return before the config lookup so a missing
-    # ``groups.unlimited`` can never fall back to the default plan's cap.
-    if canonical is RateLimitGroup.UNLIMITED:
-        return canonical, {"max_tokens": 0}
-
-    policy = _policy_for_group(groups, canonical)
-    if policy is not None:
-        return canonical, policy
-
-    fallback = _policy_for_group(groups, default_group)
-    if fallback is not None:
-        return default_group, fallback
-
-    return None, None
+# ── Periods ─────────────────────────────────────────────────────────────────
 
 
-async def _ensure_active_window(user: User, policy: Dict[str, Any]) -> None:
-    """Normalise tz in memory only, roll the period over with a compare-and-set.
+def _anchor(user: Any, now: datetime) -> datetime:
+    """Where the user's periods start counting from, in whole seconds.
 
-    The Motor client is not ``tz_aware``, so datetimes load naive while
-    ``_to_utc_datetime`` returns aware ones: comparing them is always
-    unequal. That used to trip a ``user.save()`` (a full ``replace_one`` of
-    the document) on every single request, which raced and clobbered the
-    atomic ``$inc`` in ``consume_tokens_for_user`` and any other field a
-    concurrent write touched. Normalisation here never writes; only an
-    actual rollover does, and it does it with a filter keyed on the exact
-    ``rate_limit_period_end`` this call loaded, so two concurrent requests
-    that both see an expired window only let one of them win the roll.
+    Whole seconds because MongoDB keeps milliseconds: a microsecond anchor
+    would never match the ``period_start`` it was stored as.
     """
-    period_months = max(int(policy.get("period_months", 1) or 1), 1)
-    now = datetime.now(timezone.utc)
+    anchor = (
+        _to_utc_datetime(getattr(user, "rate_limit_period_start", None))
+        or _to_utc_datetime(getattr(user, "timestamp", None))
+        or now
+    )
+    return anchor.replace(microsecond=0)
 
-    raw_end = user.rate_limit_period_end
-    start = _to_utc_datetime(user.rate_limit_period_start)
-    end = _to_utc_datetime(raw_end)
-    used = int(user.rate_limit_tokens_used or 0)
 
-    user.rate_limit_period_start = start
-    user.rate_limit_period_end = end
+def period_bounds(
+    user: Any, plan: Optional[Plan], now: Optional[datetime] = None
+) -> Tuple[datetime, datetime]:
+    """``(start, end)`` of the user's period that contains *now*. End is exclusive."""
+    now = _to_utc_datetime(now) or datetime.now(timezone.utc)
+    months = max(int(plan.period_months if plan is not None else 1), 1)
+    anchor = _anchor(user, now)
+    # Floor division, so a time before the anchor gets the period before it.
+    k = ((now.year - anchor.year) * 12 + (now.month - anchor.month)) // months
+    start = _add_months(anchor, k * months)
+    while start > now:
+        k -= 1
+        start = _add_months(anchor, k * months)
+    end = _add_months(anchor, (k + 1) * months)
+    while end <= now:
+        k += 1
+        start, end = end, _add_months(anchor, (k + 1) * months)
+    return start, end
 
-    if start is None or end is None or used < 0 or now >= end:
-        new_start = now
-        new_end = _add_months(now, period_months)
-        result = await User.get_collection().update_one(
-            {"_id": ObjectId(user.id), "rate_limit_period_end": raw_end},
-            {
-                "$set": {
-                    "rate_limit_period_start": new_start,
-                    "rate_limit_period_end": new_end,
-                    "rate_limit_tokens_used": 0,
-                }
-            },
-        )
-        if result.matched_count:
-            user.rate_limit_period_start = new_start
-            user.rate_limit_period_end = new_end
-            user.rate_limit_tokens_used = 0
-        else:
-            # Another request rolled the window over first: reload what it
-            # wrote instead of trusting the stale copy still in memory, from
-            # the primary, since a secondary may still hold the old window.
-            doc = await User.get_primary_collection().find_one(
-                {"_id": ObjectId(user.id)},
-                projection={
-                    "rate_limit_period_start": 1,
-                    "rate_limit_period_end": 1,
-                    "rate_limit_tokens_used": 1,
-                },
+
+async def _inc_period(user_id: str, start: datetime, end: datetime, amount: int) -> None:
+    """``$inc`` the period's spend, creating its document on first use.
+
+    Two concurrent upserts of the same new period can both miss and both
+    insert; the unique index refuses one, and its retry finds the document.
+    """
+    collection = UsagePeriodDoc.get_collection()
+    for attempt in range(2):
+        try:
+            await collection.update_one(
+                {"user_id": user_id, "period_start": start},
+                {"$inc": {SPEND_FIELD: int(amount)}, "$setOnInsert": {"period_end": end}},
+                upsert=True,
             )
-            if doc:
-                user.rate_limit_period_start = _to_utc_datetime(doc.get("rate_limit_period_start"))
-                user.rate_limit_period_end = _to_utc_datetime(doc.get("rate_limit_period_end"))
-                user.rate_limit_tokens_used = int(doc.get("rate_limit_tokens_used") or 0)
+            return
+        except DuplicateKeyError:
+            if attempt:
+                raise
 
 
-def _policy_cap_tokens(policy: Dict[str, Any]) -> int:
-    """Non-negative configured cap from a group policy dict (0 means no numeric cap)."""
-    return max(int(policy.get("max_tokens", 0) or 0), 0)
+async def period_spend_nano_usd(user_id: str, start: datetime) -> int:
+    doc = await UsagePeriodDoc.get_collection().find_one(
+        {"user_id": user_id, "period_start": start}, projection={SPEND_FIELD: 1}
+    )
+    return int((doc or {}).get(SPEND_FIELD) or 0)
 
 
-def _token_usage_dict(
-    *,
-    unlimited: bool,
-    rate_limit_group: str,
-    used_tokens: int,
-    max_tokens: Optional[int],
-    remaining_tokens: Optional[int],
-    used_ratio: Optional[float],
-    remaining_ratio: Optional[float],
-    user: User,
-) -> Dict[str, Any]:
-    return {
-        "unlimited": unlimited,
-        "rate_limit_group": rate_limit_group,
-        "used_tokens": used_tokens,
-        "max_tokens": max_tokens,
-        "remaining_tokens": remaining_tokens,
-        "used_ratio": used_ratio,
-        "remaining_ratio": remaining_ratio,
-        "period_start": _to_utc_datetime(user.rate_limit_period_start),
-        "period_end": _to_utc_datetime(user.rate_limit_period_end),
-    }
+async def lifetime_spend_nano_usd(user_id: str) -> int:
+    """Sum of the user's spend over every period."""
+    rows = await UsagePeriodDoc.get_collection().aggregate(
+        [
+            {"$match": {"user_id": user_id}},
+            {"$group": {"_id": None, "total": {"$sum": f"${SPEND_FIELD}"}}},
+        ]
+    ).to_list(length=1)
+    return int(rows[0]["total"]) if rows else 0
 
 
 def count_tokens_for_texts(*texts: str) -> int:
-    """Count the tokens the budget charges for one exchange.
-
-    Scope of the cap, decided for the 0.1.0 opening and deliberately narrow:
-
-    * Only what callers pass here is counted, and every call site passes exactly
-      the user query and the final answer text. Retrieved context, the system
-      prompt and the conversation history sent to the model are NOT counted, so
-      the number is always smaller than what the provider actually processes.
-      The cap bounds how much answer text a user can make the service produce,
-      it is not a proxy for model cost or for infrastructure load.
-    * There is one window and one cap per group: ``max_tokens`` over
-      ``period_months`` months (minimum one month, see ``_ensure_active_window``).
-      A monthly ceiling has no burst control, so the whole budget can be spent in
-      a single day.
-    * A daily or burst cap would need a second window key on the policy plus a
-      second check in ``_ensure_active_window`` and ``enforce_token_budget_or_raise``,
-      i.e. a schema change. That is out of scope for this sprint. The only lever
-      that exists today is a smaller ``max_tokens``.
-    """
+    """A tiktoken count of *texts*. Only the gateway uses it, for its estimate."""
     return sum(str_token_counter(text or "") for text in texts if text is not None)
 
 
 @dataclass(frozen=True)
 class TokenBudgetExceeded:
-    """A resolved, exhausted budget: enough to build both the 429 body and the retry hint."""
+    """A plan whose period budget is used up: enough for the 429 body and Retry-After."""
 
     group: str
-    max_tokens: int
-    used_tokens: int
     reset_at: Optional[datetime]
 
     @property
     def message(self) -> str:
-        detail = (
-            f"Token budget exceeded for group '{self.group}'. "
-            f"Limit is {self.max_tokens} tokens per period."
-        )
+        detail = f"Usage limit reached for plan '{self.group}'."
         if self.reset_at is not None:
             detail += f" Resets at {self.reset_at.astimezone(timezone.utc).isoformat()}."
         return detail
@@ -232,35 +194,23 @@ def _retry_after_headers(exceeded: TokenBudgetExceeded) -> Optional[Dict[str, st
     return {"Retry-After": str(retry_after)} if retry_after is not None else None
 
 
+def _exceeded(plan: Plan, reset_at: Any) -> TokenBudgetExceeded:
+    return TokenBudgetExceeded(group=plan.plan_id, reset_at=_to_utc_datetime(reset_at))
+
+
 async def check_token_budget(user: User) -> Optional[TokenBudgetExceeded]:
-    """Resolve today's policy and window, and say whether the user is over the cap.
-
-    Read-only from the caller's point of view: ``_ensure_active_window`` may
-    roll an expired period over (a write, but never a full-document save),
-    nothing else here writes. Callers that must charge tokens still call
-    ``consume_tokens_for_user`` afterwards.
-    """
-    group, policy = _resolve_policy_for_user(user)
-    if not policy or group is None:
+    """Say whether the user's spend in this period has reached their plan's cap. Reads only."""
+    plan, cap = _cap_for(user)
+    if plan is None or cap is None:
         return None
-
-    await _ensure_active_window(user, policy)
-    max_tokens = _policy_cap_tokens(policy)
-    used = int(user.rate_limit_tokens_used or 0)
-
-    if max_tokens <= 0 or used < max_tokens:
+    start, end = period_bounds(user, plan)
+    if await period_spend_nano_usd(user.id, start) < cap:
         return None
-
-    return TokenBudgetExceeded(
-        group=group.value,
-        max_tokens=max_tokens,
-        used_tokens=used,
-        reset_at=_to_utc_datetime(user.rate_limit_period_end),
-    )
+    return _exceeded(plan, end)
 
 
 async def enforce_token_budget_or_raise(user: User) -> None:
-    """Same 429 detail text the eleven chat call sites have always raised, now with Retry-After."""
+    """429 with Retry-After when the budget is used up."""
     exceeded = await check_token_budget(user)
     if exceeded is None:
         return
@@ -285,200 +235,113 @@ async def enforce_turn_budget_or_raise(
     await enforce_token_budget_or_raise(user)
 
 
-def turn_spends_budget(
-    custom_model_id: Optional[str], prompts: Optional[Dict[str, Any]]
-) -> bool:
-    """Whether a finished agentic turn is charged to the token budget.
+_ANCHOR_FIELDS = {"rate_limit_period_start": 1, "timestamp": 1, "rate_limit_group": 1}
 
-    Always, except when the user's own model did the work. ``prompts`` are the
-    stored ones: they say when the EVE fallback model answered instead.
+
+async def charge_spend(
+    user_id: Optional[str], cost_nano_usd: int, at: Optional[datetime] = None
+) -> None:
+    """Add one call's cost to the user's period that contains *at* (default now).
+
+    Reads the user's anchor and plan, then one atomic ``$inc`` on the period
+    document. Never touches the user document.
     """
-    if not custom_model_id:
-        return True
-    prompts = prompts or {}
-    return bool(prompts.get("used_fallback_llm") or prompts.get("fallback_reason"))
-
-
-async def consume_tokens_for_user(user: User, token_count: int) -> None:
-    """Charge tokens with an atomic ``$inc``, never a full-document ``save()``.
-
-    A ``save()`` here would race and silently undo any concurrent ``$inc``
-    elsewhere on the same document (``private_document_count``) or a
-    back-office edit of ``rate_limit_group`` / ``approval_status`` made
-    between this function's read and its write.
-    """
-    if token_count <= 0:
+    if not user_id or cost_nano_usd <= 0:
         return
-
-    await add_tokens(token_count)
-    _group, policy = _resolve_policy_for_user(user)
-    if not policy:
+    try:
+        oid = ObjectId(user_id)
+    except (InvalidId, TypeError):
         return
+    doc = await User.get_collection().find_one({"_id": oid}, projection=_ANCHOR_FIELDS)
+    if doc is None:
+        logger.warning("usage_spend.unknown_user user_id=%s", user_id)
+        return
+    owner = SimpleNamespace(**{k: doc.get(k) for k in _ANCHOR_FIELDS})
+    start, end = period_bounds(owner, plans_service.plan_for(owner), at)
+    await _inc_period(str(user_id), start, end, int(cost_nano_usd))
 
-    await _ensure_active_window(user, policy)
-    doc = await User.get_collection().find_one_and_update(
-        {"_id": ObjectId(user.id)},
-        {"$inc": {"rate_limit_tokens_used": int(token_count)}},
-        projection={"rate_limit_tokens_used": 1},
-        return_document=ReturnDocument.AFTER,
-    )
-    if doc:
-        user.rate_limit_tokens_used = int(doc.get("rate_limit_tokens_used") or 0)
+
+@dataclass(frozen=True)
+class Reservation:
+    """What ``reserve_token_budget`` claimed, and in which period, for the settle."""
+
+    nano_usd: int = 0
+    period_start: Optional[datetime] = None
+    period_end: Optional[datetime] = None
 
 
 async def reserve_token_budget(
-    user: User, estimated_tokens: int
-) -> Tuple[Optional[TokenBudgetExceeded], int]:
-    """Atomically claim ``estimated_tokens`` against the cap before any upstream call.
+    user: User, estimated_nano_usd: int
+) -> Tuple[Optional[TokenBudgetExceeded], Reservation]:
+    """Atomically claim ``estimated_nano_usd`` against the cap before a gateway call.
 
-    ``check_token_budget`` on its own is a read, and a caller that forwards to
-    an upstream only after reading it is check-then-act: every request in a
-    concurrent batch can read the same stale ``used`` value and all get
-    admitted, so the cap is bypassed by however many requests the caller fires
-    at once, not just by the single soft-cap crossing the design accepts. This
-    folds the check and the claim into one conditional ``$inc``: the filter
-    only matches while ``used`` is still under the cap, so under concurrency
-    each successful reservation is what the next one's filter sees, and at
-    most one reservation can land once the cap is already met (mirroring the
-    accepted single-request soft cap instead of multiplying it by whatever
-    concurrency the caller chooses).
+    A plain check then forward is check-then-act: every request of a
+    concurrent batch could read the same stale spend and all be admitted.
+    This folds the check and the claim into one conditional ``$inc`` on the
+    period document: the filter only matches while it is still under the cap.
 
-    Returns ``(None, 0)`` when no policy applies (nothing to reserve),
-    ``(TokenBudgetExceeded, 0)`` when the cap is already met (nothing
-    reserved, caller must not proceed), or ``(None, reserved)`` on a
-    successful claim. The caller must always settle ``reserved`` afterwards
-    with ``settle_reserved_tokens``, refunding it in full on any no-charge
-    path.
+    Returns ``(None, reservation)`` with nothing claimed when no cap applies
+    (the call is still charged at settle), ``(TokenBudgetExceeded,
+    Reservation())`` when the cap is met, or ``(None, reservation)``. Either
+    reservation names the period the call started in, so the settle lands
+    there. The caller always settles afterwards with ``settle_reserved_tokens``.
     """
-    group, policy = _resolve_policy_for_user(user)
-    if not policy or group is None:
-        return None, 0
+    plan, cap = _cap_for(user)
+    start, end = period_bounds(user, plan)
+    if cap is None:
+        return None, Reservation(nano_usd=0, period_start=start, period_end=end)
 
-    await _ensure_active_window(user, policy)
-    max_tokens = _policy_cap_tokens(policy)
-    if max_tokens <= 0:
-        return None, 0
-
-    used = int(user.rate_limit_tokens_used or 0)
-    if used >= max_tokens:
-        return (
-            TokenBudgetExceeded(
-                group=group.value,
-                max_tokens=max_tokens,
-                used_tokens=used,
-                reset_at=_to_utc_datetime(user.rate_limit_period_end),
-            ),
-            0,
-        )
-
-    reserve = max(int(estimated_tokens), 1)
-    doc = await User.get_collection().find_one_and_update(
-        {
-            "_id": ObjectId(user.id),
-            "rate_limit_period_end": user.rate_limit_period_end,
-            "rate_limit_tokens_used": {"$lt": max_tokens},
-        },
-        {"$inc": {"rate_limit_tokens_used": reserve}},
-        projection={"rate_limit_tokens_used": 1},
+    amount = max(int(estimated_nano_usd), 1)
+    await _inc_period(user.id, start, end, 0)
+    doc = await UsagePeriodDoc.get_collection().find_one_and_update(
+        {"user_id": user.id, "period_start": start, SPEND_FIELD: {"$lt": cap}},
+        {"$inc": {SPEND_FIELD: amount}},
+        projection={SPEND_FIELD: 1},
         return_document=ReturnDocument.AFTER,
     )
     if doc is None:
-        # Either a concurrent reservation already pushed `used` to the cap, or
-        # the window rolled over between the read above and here (the period
-        # filter stopped matching): refuse rather than reserve against a stale
-        # window. Reload so the 429 body reports the real current state.
-        refreshed = await User.get_collection().find_one(
-            {"_id": ObjectId(user.id)},
-            projection={"rate_limit_tokens_used": 1, "rate_limit_period_end": 1},
-        )
-        used_now = int((refreshed or {}).get("rate_limit_tokens_used") or used)
-        reset_at = _to_utc_datetime((refreshed or {}).get("rate_limit_period_end")) or _to_utc_datetime(
-            user.rate_limit_period_end
-        )
-        return (
-            TokenBudgetExceeded(
-                group=group.value,
-                max_tokens=max_tokens,
-                used_tokens=used_now,
-                reset_at=reset_at,
-            ),
-            0,
-        )
-
-    user.rate_limit_tokens_used = int(doc.get("rate_limit_tokens_used") or 0)
-    return None, reserve
+        return _exceeded(plan, end), Reservation()
+    return None, Reservation(nano_usd=amount, period_start=start, period_end=end)
 
 
-async def settle_reserved_tokens(user: User, reserved: int, actual: Optional[int]) -> None:
-    """Reconcile a ``reserve_token_budget`` claim with what the request really cost.
+async def settle_reserved_tokens(
+    user: User, reservation: Reservation, actual_nano_usd: Optional[int]
+) -> None:
+    """Replace a reservation by the real cost, in one signed ``$inc``.
 
-    ``actual`` is ``None`` on every no-charge path (upstream 4xx/5xx, a
-    connection error, or the budget already refused the request): the whole
-    reservation is refunded. Otherwise the gap between the estimate reserved
-    upfront and the real ``_tokens_to_bill`` amount is applied as a signed
-    ``$inc`` (negative to refund, positive to top up), never a re-read of the
-    counter that could lose a concurrent write.
+    ``actual_nano_usd`` is ``None`` on every no-charge path (an upstream
+    error, a connection error): the reservation is refunded in full. The
+    settle lands in the period the reservation was taken in, even when the
+    call ended after it. With nothing reserved this is a plain charge.
     """
-    if reserved <= 0:
+    actual = max(int(actual_nano_usd or 0), 0)
+    reserved = max(int(reservation.nano_usd), 0)
+    if reservation.period_start is None or reservation.period_end is None:
+        if actual:
+            await charge_spend(user.id, actual)
         return
-
-    delta = (actual if actual is not None else 0) - reserved
-    if delta == 0:
-        return
-
-    doc = await User.get_collection().find_one_and_update(
-        {"_id": ObjectId(user.id)},
-        {"$inc": {"rate_limit_tokens_used": delta}},
-        projection={"rate_limit_tokens_used": 1},
-        return_document=ReturnDocument.AFTER,
-    )
-    if doc:
-        user.rate_limit_tokens_used = int(doc.get("rate_limit_tokens_used") or 0)
+    delta = actual - reserved
+    if delta:
+        await _inc_period(user.id, reservation.period_start, reservation.period_end, delta)
 
 
 async def get_token_usage_summary(user: User) -> Dict[str, Any]:
-    """Token budget snapshot; same policy resolution as enforce/consume (see ``_resolve_policy_for_user``)."""
-    group, policy = _resolve_policy_for_user(user)
+    """The ``GET /users/me/token-usage`` payload: plan, ratios and period, no money."""
+    plan, cap = _cap_for(user)
+    plan_id = plan.plan_id if plan is not None else plans_service.plan_id_for(user)
+    start, end = period_bounds(user, plan)
 
-    if not policy or group is None:
-        return _token_usage_dict(
-            unlimited=True,
-            rate_limit_group=str(user.rate_limit_group.value),
-            used_tokens=int(user.rate_limit_tokens_used or 0),
-            max_tokens=None,
-            remaining_tokens=None,
-            used_ratio=None,
-            remaining_ratio=None,
-            user=user,
-        )
-
-    await _ensure_active_window(user, policy)
-    cap = _policy_cap_tokens(policy)
-    used = int(user.rate_limit_tokens_used or 0)
-
-    if cap <= 0:
-        return _token_usage_dict(
-            unlimited=True,
-            rate_limit_group=str(group.value),
-            used_tokens=used,
-            max_tokens=None,
-            remaining_tokens=None,
-            used_ratio=None,
-            remaining_ratio=None,
-            user=user,
-        )
-
-    remaining = max(cap - used, 0)
-    used_ratio = min(max(used / cap, 0.0), 1.0)
-    remaining_ratio = min(max(remaining / cap, 0.0), 1.0)
-
-    return _token_usage_dict(
-        unlimited=False,
-        rate_limit_group=str(group.value),
-        used_tokens=used,
-        max_tokens=cap,
-        remaining_tokens=remaining,
-        used_ratio=float(used_ratio),
-        remaining_ratio=float(remaining_ratio),
-        user=user,
-    )
+    summary: Dict[str, Any] = {
+        "unlimited": cap is None,
+        "rate_limit_group": plan_id,
+        "used_ratio": None,
+        "remaining_ratio": None,
+        "period_start": start,
+        "period_end": end,
+    }
+    if cap is not None:
+        spent = await period_spend_nano_usd(user.id, start)
+        used_ratio = min(max(spent / cap, 0.0), 1.0)
+        summary["used_ratio"] = float(used_ratio)
+        summary["remaining_ratio"] = float(1.0 - used_ratio)
+    return summary
