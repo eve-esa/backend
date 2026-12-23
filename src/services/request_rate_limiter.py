@@ -86,6 +86,7 @@ from src.middlewares.auth import (
     security,
 )
 from src.observability.metrics import record_rate_limit_decision
+from src.services.api_key_usage import record_call
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +661,8 @@ def enforce_request_rate(route_class: str) -> Callable[..., Any]:
         is_key = credentials.credentials.startswith("eve_")
         principal = Principal(user.id, AUTH_TYPE_API_KEY if is_key else AUTH_TYPE_OIDC)
         await check_or_raise(principal, route_class)
+        # After the limit: a refused call is not usage.
+        await record_call(user.id, route_class)
 
     _enforce.__name__ = f"enforce_request_rate_{route_class}"
     return _enforce

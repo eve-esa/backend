@@ -18,6 +18,7 @@ from src.schemas.rate_limit import (
     config_keys_for_group,
     normalize_rate_limit_group,
 )
+from src.services.api_key_usage import add_tokens
 from src.utils.helpers import str_token_counter
 
 
@@ -309,6 +310,7 @@ async def consume_tokens_for_user(user: User, token_count: int) -> None:
     if token_count <= 0:
         return
 
+    await add_tokens(token_count)
     _group, policy = _resolve_policy_for_user(user)
     if not policy:
         return
