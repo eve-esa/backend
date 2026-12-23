@@ -2153,6 +2153,7 @@ async def _auto_mcp_servers(user_id: str) -> list[MCPServer]:
     mcp_docs = await MCPServer.find_all(
         filter_dict={
             "enabled": True,
+            "deleted_at": None,
             "$or": [{"user_id": user_id}, {"user_id": None}],
         }
     )
@@ -2215,7 +2216,8 @@ async def _prepare_agentic_request(
     # one the MCP proxy already applies (routers/mcp_proxy.py): without it any
     # authenticated user could name another user's enabled server and have it
     # attached to their own run. user_id None means a globally managed server and
-    # stays available to everybody.
+    # stays available to everybody. A soft-deleted row is left out, as in the
+    # Toolkits list and the proxy: the proxy would refuse it anyway.
     if request.auto_select:
         request.mcp_server_configs = await _auto_mcp_servers(requesting_user.id)
         logger.info(
@@ -2228,6 +2230,7 @@ async def _prepare_agentic_request(
             filter_dict={
                 "name": {"$in": request.public_mcp_servers},
                 "enabled": True,
+                "deleted_at": None,
                 "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
             }
         )
@@ -2315,6 +2318,10 @@ async def create_agentic_message(
     request. Pass server names in ``request.public_mcp_servers``; only enabled
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before generation starts.
+
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
 
     Args:
         request (GenerationRequest): Generation parameters including query, collections, and model settings.
@@ -2492,6 +2499,10 @@ async def create_agentic_message_stream(
     request. Pass server names in ``request.public_mcp_servers``; only enabled
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before streaming generation starts.
+
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
 
     Streams structured events:
     - ``tool_call``   — agent is searching (with the query used)

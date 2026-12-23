@@ -816,11 +816,12 @@ async def test_create_agentic_message_auto_select_attaches_every_usable_server_a
     owner, _ = await create_test_user_and_token()
     caller, caller_token = await create_test_user_and_token()
 
-    def server(name, user_id=None, enabled=True, user_credentials=None):
+    def server(name, user_id=None, enabled=True, user_credentials=None, deleted_at=None):
         return MCPServer(
             user_id=user_id,
             name=name,
             enabled=enabled,
+            deleted_at=deleted_at,
             config=ToolConfig(
                 url=f"https://example.com/{name}",
                 transport=ToolTransport.STREAMABLE_HTTP,
@@ -839,6 +840,7 @@ async def test_create_agentic_message_auto_select_attaches_every_usable_server_a
         server("auto-mine", user_id=caller.id),
         server("auto-other-user", user_id=owner.id),
         server("auto-disabled", enabled=False),
+        server("auto-soft-deleted", deleted_at=datetime.now(timezone.utc)),
         server("auto-needs-key", user_credentials=creds(required=True)),
         server("auto-optional-key", user_credentials=creds(required=False)),
     ]
@@ -874,11 +876,24 @@ async def test_create_agentic_message_auto_select_attaches_every_usable_server_a
         assert {"auto-global", "auto-mine", "auto-optional-key"} <= resolved
         assert "auto-other-user" not in resolved
         assert "auto-disabled" not in resolved
+        assert "auto-soft-deleted" not in resolved
         assert "auto-needs-key" not in resolved
 
         skill_names = {s.name for s in captured["skill_configs"]}
         assert "auto-skill-global" in skill_names
         assert "auto-skill-other" not in skill_names
         assert "auto-skill-disabled" not in skill_names
+
+        # A named request leaves the soft-deleted row out too.
+        resp = await async_client.post(
+            f"/conversations/{conv_id}/generate-agentic",
+            json={
+                "query": "hello again",
+                "public_mcp_servers": ["auto-global", "auto-soft-deleted"],
+            },
+            headers={"Authorization": f"Bearer {caller_token}"},
+        )
+        assert resp.status_code == 200
+        assert {s.name for s in captured["mcp_server_configs"]} == {"auto-global"}
     finally:
         await cleanup_models([*servers, *skills, owner, caller])
