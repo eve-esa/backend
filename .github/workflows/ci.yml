@@ -143,12 +143,4 @@ jobs:
         # e2e is excluded on purpose: those tests talk to real deployed services and
         # would make this check depend on an environment being up, which is exactly
         # the kind of unrelated red that teaches people to ignore a red.
-        # DIAGNOSTIC (draft PR, not for merge): the GC probe records the collector
-        # inside test_closing_a_cut_100kb_array_is_fast, then stops the session.
-        env:
-          GCPROBE_OUT: /tmp/gcprobe.txt
-        run: PYTHONPATH=.github/gcprobe pytest -m "not e2e" -p gcprobe
-
-      - name: GC probe report
-        if: always()
-        run: cat /tmp/gcprobe.txt || echo "no GC probe report"
+        run: pytest -m "not e2e"
