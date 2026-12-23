@@ -50,6 +50,15 @@ class GenerationRequest(BaseModel):
         default_factory=list,
         description="List of MCP server names to attach as tools for the agentic pipeline",
     )
+    auto_select: bool = Field(
+        default=False,
+        description=(
+            "Let the agent pick: attach every enabled MCP server and skill the "
+            "user may use. public_mcp_servers and skills are ignored when this "
+            "is true; a server whose required user credentials are not saved "
+            "yet is left out"
+        ),
+    )
     skills: List[str] = Field(
         default_factory=list,
         description="List of skill names to load for the agentic pipeline",
