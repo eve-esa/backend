@@ -41,7 +41,7 @@ import json
 import logging
 import math
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -76,6 +76,7 @@ from src.services.token_rate_limiter import (
     reserve_token_budget,
     settle_reserved_tokens,
 )
+from src.services.model_prices import call_cost_nano_usd, estimate_cost_nano_usd
 
 logger = logging.getLogger(__name__)
 
@@ -428,7 +429,7 @@ def _tokens_to_bill(
     req_body: Optional[dict],
     response_body,
 ) -> int:
-    """What ``consume_tokens_for_user`` charges for one proxied call.
+    """The tokens one proxied call is billed for (``openai_usage.billed_tokens``).
 
     Prefer what the upstream actually reported (``total_tokens``, else
     ``prompt_tokens + completion_tokens``); fall back to counting the request
@@ -449,6 +450,31 @@ def _tokens_to_bill(
     resp_texts = _response_texts_for_estimate(response_body)
     estimate = count_tokens_for_texts(*req_texts, *resp_texts) + token_array_len
     return max(estimate, 1)
+
+
+def _cost_to_bill(
+    *,
+    endpoint: Optional[str],
+    billed_tokens: int,
+    input_tokens: Optional[int],
+    output_tokens: Optional[int],
+    response_body: Any,
+) -> int:
+    """What one proxied call costs, in nano-USD.
+
+    The upstream ``usage`` priced as-is when there is one (cached tokens at
+    the cache price), else the reported counts, else ``billed_tokens`` (the
+    text estimate) at the input price.
+    """
+    usage = response_body.get("usage") if isinstance(response_body, dict) else None
+    if isinstance(usage, dict) and usage:
+        return call_cost_nano_usd(endpoint, usage)
+    if input_tokens is not None or output_tokens is not None:
+        return call_cost_nano_usd(
+            endpoint,
+            {"prompt_tokens": int(input_tokens or 0), "completion_tokens": int(output_tokens or 0)},
+        )
+    return estimate_cost_nano_usd(endpoint, billed_tokens)
 
 
 class OpenAIProxyDispatcher:
@@ -670,7 +696,10 @@ class OpenAIProxyDispatcher:
 
         req_texts, token_array_len = _request_texts_for_estimate(req_body)
         estimated_tokens = count_tokens_for_texts(*req_texts) + token_array_len
-        exceeded, reserved_tokens = await reserve_token_budget(user, estimated_tokens)
+        usage_endpoint = endpoint or parse_proxy_model(model)[0]
+        exceeded, reservation = await reserve_token_budget(
+            user, estimate_cost_nano_usd(usage_endpoint, estimated_tokens)
+        )
         if exceeded is not None:
             if permit is not None:
                 # Nothing is sent: free the probe for the next request now.
@@ -755,6 +784,7 @@ class OpenAIProxyDispatcher:
             # here regardless of status: a connection error never billed
             # anything, and the whole pre-flight claim must be refunded.
             billed_tokens = 0
+            billed_nano_usd = 0
             if status is not None and status < 400:
                 billed_tokens = _tokens_to_bill(
                     input_tokens=input_tokens,
@@ -763,12 +793,19 @@ class OpenAIProxyDispatcher:
                     req_body=req_body,
                     response_body=response_body,
                 )
+                billed_nano_usd = _cost_to_bill(
+                    endpoint=usage_endpoint,
+                    billed_tokens=billed_tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    response_body=response_body,
+                )
 
             try:
                 await settle_reserved_tokens(
                     user,
-                    reserved_tokens,
-                    billed_tokens if (status is not None and status < 400) else None,
+                    reservation,
+                    billed_nano_usd if (status is not None and status < 400) else None,
                 )
             except Exception:
                 logger.exception(
@@ -784,7 +821,7 @@ class OpenAIProxyDispatcher:
                     path=path,
                     method=method,
                     model=model,
-                    endpoint=_rate_limited_endpoint(model) or parse_proxy_model(model)[0],
+                    endpoint=usage_endpoint,
                     streaming=is_streaming,
                     request_body=req_body,
                     response_body=response_body,
@@ -795,6 +832,7 @@ class OpenAIProxyDispatcher:
                     outcome="success" if status < 400 else "error",
                     latency_ms=latency_ms,
                     billed_tokens=billed_tokens,
+                    billed_nano_usd=billed_nano_usd,
                 )
 
     @staticmethod

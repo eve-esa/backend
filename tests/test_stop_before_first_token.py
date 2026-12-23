@@ -413,37 +413,6 @@ async def test_stop_on_the_final_event_keeps_the_answer(turn, kind, monkeypatch)
     assert row.output == "".join(_TOKENS)
 
 
-@pytest.mark.parametrize("kind", ["agentic", "classic"])
-async def test_a_stop_after_the_final_event_still_charges_the_turn(
-    turn, kind, monkeypatch
-):
-    """The Stop lands while the runner charges the tokens, after ``final``."""
-    user, conversation, message = turn
-    in_charge, charged = asyncio.Event(), asyncio.Event()
-
-    async def _slow_charge(_user, _count):
-        in_charge.set()
-        await asyncio.sleep(0.1)
-        charged.set()
-
-    p1, p2 = _patch_bus(StreamBus())
-    with p1, p2, _answer_pipeline(kind, monkeypatch), patch(
-        f"{_RUNNER}.consume_tokens_for_user", _slow_charge
-    ), patch(f"{_CLASSIC}.consume_tokens_for_user", _slow_charge):
-        cm, task = _start(kind, user, conversation, message, None)
-        await asyncio.wait_for(in_charge.wait(), timeout=5)
-        # What the Stop route does.
-        target = await cm.get_message_for_conversation_async(conversation.id)
-        if target:
-            cm.cancel(target)
-        await asyncio.wait_for(task, timeout=5)
-
-    row = await Message.find_by_id_on_primary(message.id)
-    assert charged.is_set(), "the Stop cancelled the token charge"
-    assert row.stopped is False
-    assert row.output == "".join(_TOKENS)
-
-
 class _TokenSeenBus(StreamBus):
     def __init__(self):
         super().__init__()

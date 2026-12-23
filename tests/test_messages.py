@@ -7,6 +7,7 @@ from openai import AsyncOpenAI
 
 from tests.utils.utils import create_test_user_and_token
 from tests.utils.cleaner import cleanup_models
+from tests.utils.plans import seed_spend, stored_spend
 from src.database.models.mcp_server import MCPServer, ToolConfig, ToolTransport
 from src.database.models.skill import Skill
 from src.database.models.message import Message
@@ -20,10 +21,7 @@ async def mock_generate_answer(request, conversation_id=None, user_id=None):
 
 
 async def mark_user_as_rate_limited(user):
-    user.rate_limit_tokens_used = 1000
-    user.rate_limit_period_start = datetime.now(timezone.utc) - timedelta(days=1)
-    user.rate_limit_period_end = datetime.now(timezone.utc) + timedelta(days=1)
-    await user.save()
+    await seed_spend(user, spent_nano_usd=10**12)  # far past any plan's cap
 
 
 def _auth_headers(token: str):
@@ -396,7 +394,7 @@ async def test_generate_rate_limited(async_client):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
@@ -413,13 +411,15 @@ async def test_retrieve_rate_limited(async_client):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
 
 @pytest.mark.asyncio
-async def test_retrieve_consumes_tokens(async_client, monkeypatch):
+async def test_retrieve_charges_only_its_model_calls(async_client, monkeypatch):
+    """The rewrite model call is charged by the llm_usage callback; here it is
+    mocked, so nothing is charged. The query text itself costs nothing."""
     class _RagDecision:
         requery = "rewritten query"
 
@@ -443,9 +443,7 @@ async def test_retrieve_consumes_tokens(async_client, monkeypatch):
         )
         assert resp.status_code == 200
 
-        refreshed = await type(user).find_by_id(user.id)
-        assert refreshed is not None
-        assert refreshed.rate_limit_tokens_used > 0
+        assert await stored_spend(user) == (0, 0)
     finally:
         await cleanup_models([user])
 
@@ -470,7 +468,7 @@ async def test_stream_messages_rate_limited(async_client):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
@@ -504,7 +502,7 @@ async def test_stream_hallucination_rate_limited(async_client, monkeypatch):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
@@ -532,7 +530,7 @@ async def test_create_message_rate_limited(async_client):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
@@ -568,7 +566,7 @@ async def test_retry_rate_limited(async_client, monkeypatch):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 
@@ -599,7 +597,7 @@ async def test_create_agentic_message_rate_limited(
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
         # The point of this test: the 429 must pre-empt generation entirely.
         # If the budget check ever moves after the agent run, this fails loud
         # instead of the suite quietly burning an LLM call.
@@ -632,7 +630,7 @@ async def test_stream_generate_agentic_rate_limited(async_client):
             headers={"Authorization": f"Bearer {token}"},
         )
         assert resp.status_code == 429
-        assert "Token budget exceeded" in resp.json()["detail"]
+        assert "Usage limit reached" in resp.json()["detail"]
     finally:
         await cleanup_models([user])
 

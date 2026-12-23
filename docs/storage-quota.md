@@ -2,7 +2,7 @@
 
 Each user has one byte counter, `storage_bytes_used`, for the current objects under `users/{user_id}/`. Noncurrent versions are not counted: the user cannot see them, and the bucket lifecycle expires them. The counter changes only by an atomic `$inc`, on the write and on the delete. It is never written by saving the user document.
 
-The unit of `FREE_STORAGE_GB`, `PRO_STORAGE_GB`, `PRO_PLUS_STORAGE_GB` and `ULTRA_STORAGE_GB` is GiB (1024^3), the unit AWS uses for S3 billing. The plan names are the same ones as the token budget, including the aliases. A plan with no variable, or with `0`, has no cap. The `unlimited` plan never has a cap. A user who is above a cap after a downgrade keeps their files; only a new write is refused.
+The cap is `limits.storage_gb` on the user's row in the `plans` collection (see [Usage budget](usage-budget.md)). Its unit is GiB (1024^3), the unit AWS uses for S3 billing. A plan with no value, or with `0`, has no cap. An edit to the row applies within `PLANS_REFRESH_SECONDS` (60), with no deploy. A `<PLAN>_STORAGE_GB` variable is read once, when an empty `plans` collection is seeded, and never after. The `unlimited` plan never has a cap. A user who is above a cap after a downgrade keeps their files; only a new write is refused.
 
 `FEATURE_STORAGE_QUOTA` defaults to off. While it is off, bytes are still counted and nothing is refused. Turn it on only after `python -m src.commands.reconcile_storage_usage --apply` has filled the counter for that environment. The command is a dry run without `--apply`. It adds the difference between the listing and the counter it read. It does not replace the counter, so a write during the listing is not lost. A second run converges.
 

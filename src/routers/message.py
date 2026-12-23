@@ -72,8 +72,6 @@ from src.services.load_shedding import acquire_generation_slot_or_raise
 from src.services.request_rate_limiter import enforce_request_rate
 from src.services.stream_bus import get_stream_bus
 from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
     check_token_budget,
     enforce_token_budget_or_raise,
     enforce_turn_budget_or_raise,
@@ -702,7 +700,6 @@ async def create_message(
                 detail="You are not allowed to add a message to this conversation",
             )
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
 
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
@@ -793,9 +790,6 @@ async def create_message(
             )
         message.metadata = existing_metadata
         await message.save()
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -964,9 +958,6 @@ async def retry(
             message.metadata = existing_metadata
             await message.save()
             generation_persisted = True
-            await consume_tokens_for_user(
-                requesting_user, count_tokens_for_texts(message.input, answer)
-            )
             if empty_answer:
                 # Persisted above; the caller gets the failed retry's shape.
                 raise _empty_answer_http_error()
@@ -1036,9 +1027,6 @@ async def retry(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(message.input, answer)
-        )
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -1684,16 +1672,6 @@ async def stream_hallucination(
                     await message.save()
                 except Exception:
                     pass
-                try:
-                    await consume_tokens_for_user(
-                        requesting_user,
-                        count_tokens_for_texts(message.input, reason),
-                    )
-                except Exception as consume_error:
-                    logger.warning(
-                        "Failed to apply token usage for streamed hallucination: %s",
-                        consume_error,
-                    )
 
                 final_payload = {
                     "type": "final",
@@ -1792,16 +1770,6 @@ async def stream_hallucination(
             final_latency = time.perf_counter() - t2
 
             final_answer = "".join(final_answer_chunks)
-            try:
-                await consume_tokens_for_user(
-                    requesting_user,
-                    count_tokens_for_texts(message.input, final_answer),
-                )
-            except Exception as consume_error:
-                logger.warning(
-                    "Failed to apply token usage for streamed hallucination: %s",
-                    consume_error,
-                )
             total_latency = time.perf_counter() - total_start
             latencies = {
                 "detect": detect_latency,
@@ -1899,7 +1867,6 @@ async def generate(
     message = None
     try:
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
             request.public_collections,
@@ -1940,9 +1907,6 @@ async def generate(
             prompts,
             retrieved_docs,
         ) = await generate_answer(request)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
 
         documents_data = []
         if results:
@@ -2051,12 +2015,6 @@ async def retrieve(
             latencies = dict(latencies) if latencies else {}
             latencies["rewrite"] = rewrite_latency
 
-        token_usage_inputs = [original_query]
-        if requery and requery != original_query:
-            token_usage_inputs.append(requery)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(*token_usage_inputs)
-        )
 
         return {
             "retrieved_docs": results,
@@ -2366,9 +2324,6 @@ async def create_agentic_message(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(request.query, answer)
-        )
         if empty_answer:
             # Persisted above; an API client must not read it as a success.
             raise _empty_answer_http_error()

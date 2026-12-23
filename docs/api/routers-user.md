@@ -63,10 +63,12 @@ print(resp.json())
 
 ### Explanation
 
-Returns token budget and usage information for the current user.
+Returns the share of the current user's plan budget used this period.
 
 ### Notes
 
+- Only ratios and the period: `unlimited`, `rate_limit_group`, `used_ratio`, `remaining_ratio`, `period_start`, `period_end`. No money and no token counts.
+- `used_tokens`, `max_tokens` and `remaining_tokens` are deprecated and always `null`.
 - Useful for client-side quota indicators.
 
 ## Update current user

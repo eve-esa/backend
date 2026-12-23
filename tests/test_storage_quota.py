@@ -20,7 +20,7 @@ from src.database.models.artifact import Artifact, ArtifactSource
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
 from src.database.models.user import User
-from src.schemas.rate_limit import RateLimitGroup
+from tests.utils.plans import plan, use_plans
 from src.services import artifact_cleanup
 from src.services.agents.core import tool_results as tool_results_mod
 from src.services.agents.core import workspace as workspace_mod
@@ -57,10 +57,19 @@ def _auth(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def _enable(monkeypatch, gigabytes="1"):
+def _storage_cap(monkeypatch, gigabytes=None):
+    """The free plan's storage cap (None: no cap), and an unlimited plan."""
+    use_plans(
+        monkeypatch,
+        plan("free", storage_gb=gigabytes, is_default=True),
+        plan("unlimited"),
+    )
+
+
+def _enable(monkeypatch, gigabytes=1):
     monkeypatch.setattr(config, "FEATURE_STORAGE_QUOTA", True)
     monkeypatch.setattr(config, "FEATURE_ARTIFACT_UPLOADS", True)
-    monkeypatch.setenv("FREE_STORAGE_GB", gigabytes)
+    _storage_cap(monkeypatch, gigabytes)
 
 
 async def _used(user_id: str) -> int:
@@ -130,7 +139,7 @@ async def test_two_writes_cannot_both_cross_the_cap(monkeypatch):
 @pytest.mark.asyncio
 async def test_no_cap_and_unlimited_are_never_refused(monkeypatch):
     _enable(monkeypatch)
-    monkeypatch.delenv("FREE_STORAGE_GB", raising=False)
+    _storage_cap(monkeypatch, None)
     user, _ = await create_test_user_and_token()
     try:
         assert quota_bytes_for(user) is None
@@ -140,10 +149,10 @@ async def test_no_cap_and_unlimited_are_never_refused(monkeypatch):
 
         await User.get_collection().update_one(
             {"_id": ObjectId(user.id)},
-            {"$set": {"rate_limit_group": RateLimitGroup.UNLIMITED.value}},
+            {"$set": {"rate_limit_group": "unlimited"}},
         )
         fresh = await User.find_by_id(user.id)
-        monkeypatch.setenv("FREE_STORAGE_GB", "1")
+        _storage_cap(monkeypatch, 1)
         assert quota_bytes_for(fresh) is None
     finally:
         await cleanup_models([user])
@@ -152,7 +161,7 @@ async def test_no_cap_and_unlimited_are_never_refused(monkeypatch):
 @pytest.mark.asyncio
 async def test_flag_off_counts_and_does_not_refuse_or_notice(monkeypatch):
     monkeypatch.setattr(config, "FEATURE_STORAGE_QUOTA", False)
-    monkeypatch.setenv("FREE_STORAGE_GB", "1")
+    _storage_cap(monkeypatch, 1)
     user, _ = await create_test_user_and_token()
     try:
         await _set_used(user.id, GIB)
@@ -215,7 +224,7 @@ async def test_upload_counts_when_the_flag_is_off_and_delete_releases(
 ):
     monkeypatch.setattr(config, "FEATURE_STORAGE_QUOTA", False)
     monkeypatch.setattr(config, "FEATURE_ARTIFACT_UPLOADS", True)
-    monkeypatch.setenv("FREE_STORAGE_GB", "1")
+    _storage_cap(monkeypatch, 1)
     fake = FakeStorage()
     monkeypatch.setattr("src.routers.artifact.storage_service", fake)
     monkeypatch.setattr("src.services.artifact_cleanup.storage_service", fake)

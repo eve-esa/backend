@@ -1,61 +1,39 @@
-from enum import Enum
+"""Plan ids as stored on a user.
+
+A plan is a row of the ``plans`` collection (``src/services/plans.py``), so
+the set of plans is data, not code: a new row is a new plan. The user's
+``rate_limit_group`` holds the row's ``plan_id``. This module only normalises
+that string; resolving it to a row, and to the default row when no row
+matches, is ``plans.plan_for``.
+"""
+
 from typing import Any, Mapping
 
+DEFAULT_PLAN_ID = "free"
+UNLIMITED_PLAN_ID = "unlimited"
 
-class RateLimitGroup(str, Enum):
-    """Token plans. The value is the same word as the env prefix.
-
-    ``FREE_TOKENS`` is ``free``, ``PRO_TOKENS`` is ``pro``,
-    ``PRO_PLUS_TOKENS`` is ``pro_plus``, ``ULTRA_TOKENS`` is ``ultra``.
-    ``unlimited`` has no env var and no cap: it never reads a policy from config.
-    """
-
-    FREE = "free"
-    PRO = "pro"
-    PRO_PLUS = "pro_plus"
-    ULTRA = "ultra"
-    UNLIMITED = "unlimited"
-
-
-# Older rows and configs still use these. Read them as the plan above.
-# Do not write them back: the next full document replace stores the enum value.
-_LEGACY_GROUP_NAMES: dict[str, RateLimitGroup] = {
-    "default": RateLimitGroup.FREE,
-    "eve_free": RateLimitGroup.FREE,
-    "eve_standard": RateLimitGroup.PRO,
-    "eve_advanced": RateLimitGroup.PRO_PLUS,
-    "eve_enterprise": RateLimitGroup.ULTRA,
-    "pro+": RateLimitGroup.PRO_PLUS,
+# Older rows and configs still use these. Read them as the plan on the right.
+# Do not write them back: the next full document replace stores the new id.
+_LEGACY_PLAN_IDS: dict[str, str] = {
+    "default": "free",
+    "eve_free": "free",
+    "eve_standard": "pro",
+    "eve_advanced": "pro_plus",
+    "eve_enterprise": "ultra",
+    "pro+": "pro_plus",
 }
 
 
-def config_keys_for_group(group: RateLimitGroup) -> tuple[str, ...]:
-    """Canonical key first, then the old ``eve_*`` config key for that plan."""
-    legacy = tuple(
-        name
-        for name, target in _LEGACY_GROUP_NAMES.items()
-        if target is group and name.startswith("eve_")
-    )
-    return (group.value, *legacy)
+def normalize_plan_id(value: object) -> str:
+    """Lower-case plan id with legacy names mapped. Empty becomes ``free``.
 
-
-def _alias_lookup(key: str) -> RateLimitGroup | None:
-    return _LEGACY_GROUP_NAMES.get(key.strip().lower())
-
-
-def normalize_rate_limit_group(value: object) -> RateLimitGroup:
-    """Map storage or config strings to a plan. Unknown values become ``free``."""
-    s = str(value or "").strip()
+    An id with no ``plans`` row is kept as it is: the lookup falls back to the
+    default row, and the id starts working as soon as someone adds that row.
+    """
+    s = str(value or "").strip().lower()
     if not s:
-        return RateLimitGroup.FREE
-    lowered = s.lower()
-    mapped = _alias_lookup(lowered)
-    if mapped is not None:
-        return mapped
-    try:
-        return RateLimitGroup(lowered)
-    except ValueError:
-        return RateLimitGroup.FREE
+        return DEFAULT_PLAN_ID
+    return _LEGACY_PLAN_IDS.get(s, s)
 
 
 def apply_yaml_aliases(raw: str, yaml_aliases: Mapping[str, Any] | None) -> str:

@@ -74,8 +74,6 @@ class TestRunAgenticGenerationToBusHandshake:
         with patch(
             f"{_RUNNER}.generate_answer_agentic_json_stream", fake_stream
         ), patch(f"{_RUNNER}.get_stream_bus", MagicMock(return_value=bus)), patch(
-            f"{_RUNNER}.User", _absent_lookup()
-        ), patch(
             f"{_RUNNER}.Message", _absent_lookup()
         ):
             task = asyncio.create_task(
@@ -108,8 +106,6 @@ class TestRunAgenticGenerationToBusHandshake:
         with patch(
             f"{_RUNNER}.generate_answer_agentic_json_stream", fake_stream
         ), patch(f"{_RUNNER}.get_stream_bus", MagicMock(return_value=bus)), patch(
-            f"{_RUNNER}.User", _absent_lookup()
-        ), patch(
             f"{_RUNNER}.Message", _absent_lookup()
         ):
             await asyncio.wait_for(

@@ -330,6 +330,18 @@ async def ensure_indexes() -> None:
         name="catalog_platform_models_catalog_id",
         unique=True,
     )
+    # One row per plan: concurrent workers seeding an empty collection collide here.
+    await _create_index(
+        get_collection("plans"), [("plan_id", 1)], name="plans_plan_id", unique=True
+    )
+    # One spend document per user and period: two workers opening the same new
+    # period collide here, and the loser retries onto the winner's document.
+    await _create_index(
+        get_collection("usage_periods"),
+        [("user_id", 1), ("period_start", 1)],
+        name="usage_periods_user_period",
+        unique=True,
+    )
     await _create_index(
         catalog_platform_models,
         [("enabled", 1), ("sort_order", 1)],

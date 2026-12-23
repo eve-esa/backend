@@ -16,6 +16,11 @@ A row::
     endpoint      our llm_type, or "custom" for a user's own model
     status        ok | error | cancelled
     response      {"model", "usage"} as the provider sent them; None when it sent none
+    cost_nano_usd what the call cost, in nano-USD, from ``model_prices``; 0 when unpriced
+
+Writing a row also charges its cost to the user's model budget
+(``token_rate_limiter.charge_spend``), except gateway rows: the gateway
+charges through its reservation.
 
 ``response.usage`` is the provider's OpenAI ``usage`` object, unchanged, so a
 provider-specific key (Mistral's ``service_tier``) is kept. vLLM and JSC
@@ -41,7 +46,8 @@ from langchain_core.outputs import LLMResult
 from langchain_core.runnables import RunnableConfig, ensure_config
 
 from src.database.mongo import get_collection
-from src.services.api_key_usage import note_model
+from src.services.api_key_usage import add_tokens, note_model
+from src.services.model_prices import call_cost_nano_usd
 from src.utils.error_logger import (
     api_key_id_context,
     message_id_context,
@@ -188,15 +194,35 @@ _pending: set = set()
 _loop: Optional[asyncio.AbstractEventLoop] = None
 
 
-async def _insert(row: Dict[str, Any]) -> None:
+async def _insert(row: Dict[str, Any], charge: bool = False) -> None:
     try:
         await get_collection(LLM_USAGE_COLLECTION).insert_one(row)
     except Exception as exc:
         logger.warning("llm_usage: failed to record purpose=%s: %s", row.get("purpose"), exc)
+    if not charge:
+        return
+    try:
+        # Late: the budget module imports plans and config; keep this module light.
+        from src.services.token_rate_limiter import charge_spend
+
+        await charge_spend(
+            row.get("user_id"), int(row.get("cost_nano_usd") or 0), row.get("timestamp")
+        )
+    except Exception as exc:
+        logger.warning("llm_usage: failed to charge purpose=%s: %s", row.get("purpose"), exc)
+    # Apart from the charge: a failed charge must not lose the key's token count.
+    try:
+        usage = (row.get("response") or {}).get("usage") or {}
+        await add_tokens(int(usage.get("total_tokens") or 0))
+    except Exception as exc:
+        logger.warning("llm_usage: failed to count key tokens purpose=%s: %s", row.get("purpose"), exc)
 
 
-def write_row(row: Dict[str, Any]) -> None:
+def write_row(row: Dict[str, Any], *, charge: bool = False) -> None:
     """Insert *row* in the background; the model call never waits for MongoDB.
+
+    With *charge*, the row's cost is then added to the user's budget, and its
+    tokens to the API key's call row.
 
     A synchronous model call made in a worker thread has no event loop: the
     row goes to the loop the last row was written from.
@@ -208,12 +234,12 @@ def write_row(row: Dict[str, Any]) -> None:
         loop = None
     if loop is not None:
         _loop = loop
-        task = loop.create_task(_insert(row))
+        task = loop.create_task(_insert(row, charge))
         _pending.add(task)
         task.add_done_callback(_pending.discard)
         return
     if _loop is not None and _loop.is_running():
-        asyncio.run_coroutine_threadsafe(_insert(row), _loop)
+        asyncio.run_coroutine_threadsafe(_insert(row, charge), _loop)
         return
     logger.warning("llm_usage: no event loop, row dropped purpose=%s", row.get("purpose"))
 
@@ -234,6 +260,7 @@ def usage_row(
     user_id: Optional[str] = None,
     api_key_id: Optional[str] = None,
     message_id: Optional[str] = None,
+    cost_nano_usd: int = 0,
 ) -> Dict[str, Any]:
     return {
         "timestamp": timestamp,
@@ -244,6 +271,7 @@ def usage_row(
         "endpoint": endpoint,
         "status": status,
         "response": response,
+        "cost_nano_usd": int(cost_nano_usd),
     }
 
 
@@ -318,7 +346,11 @@ class LlmUsageCallback(BaseCallbackHandler):
                     user_id=run["user_id"],
                     api_key_id=run["api_key_id"],
                     message_id=run["message_id"],
-                )
+                    cost_nano_usd=call_cost_nano_usd(
+                        self.endpoint, (provider or {}).get("usage")
+                    ),
+                ),
+                charge=True,
             )
             # A call made with an API key also lists the model on that call's row.
             note_model((provider or {}).get("model") or run["model"])

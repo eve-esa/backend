@@ -1,0 +1,38 @@
+# Seed of the `plans` collection, written only when the collection is empty.
+# After that the rows in MongoDB are the source of truth: edit them there
+# (back office or mongosh), every worker picks the change up within
+# PLANS_REFRESH_SECONDS. Editing this file does not change existing rows.
+#
+# limits.model_spend_usd  model spend per period in USD, never shown to users
+# limits.storage_gb       object storage in GiB (1024^3). Not seeded from here: the
+#                         seed takes it from <PLAN>_STORAGE_GB once, if set, so an
+#                         environment without a storage cap keeps none. Add it to
+#                         a row to cap storage.
+# A limit that is missing, null or <= 0 is no cap.
+# A user on `unlimited` has no limit even if that row is missing.
+plans:
+  - plan_id: free
+    display_name: Free
+    period_months: 1
+    is_default: true
+    limits:
+      model_spend_usd: 1.0
+  - plan_id: pro
+    display_name: Pro
+    period_months: 1
+    limits:
+      model_spend_usd: 10.0
+  - plan_id: pro_plus
+    display_name: Pro+
+    period_months: 1
+    limits:
+      model_spend_usd: 30.0
+  - plan_id: ultra
+    display_name: Ultra
+    period_months: 1
+    limits:
+      model_spend_usd: 100.0
+  - plan_id: unlimited
+    display_name: Unlimited
+    period_months: 1
+    limits: {}

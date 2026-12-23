@@ -5,9 +5,10 @@ mcp:
       transport: "streamable_http"
       enabled: true
 
+# The model budget switch and plan id aliases. The plans and their caps are
+# rows of the `plans` collection (seed: plans.yaml), not config.
 token_rate_limit:
   enabled: true
-  default_group: "free"
   aliases:
     eve_free: "free"
     eve_standard: "pro"

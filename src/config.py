@@ -745,8 +745,7 @@ FEATURE_ARTIFACT_UPLOADS = getenv_or("FEATURE_ARTIFACT_UPLOADS").lower() == "tru
 
 # Per-user object storage. Counting is always on. This flag only turns on
 # refusals and the storage_quota_exceeded notice. The cap for each plan is
-# FREE_STORAGE_GB, PRO_STORAGE_GB, PRO_PLUS_STORAGE_GB and ULTRA_STORAGE_GB,
-# read where the quota is checked so a test can set them without a reload.
+# limits.storage_gb on its row in the `plans` collection (src/services/plans.py).
 FEATURE_STORAGE_QUOTA = getenv_or("FEATURE_STORAGE_QUOTA").lower() == "true"
 
 # Conversation files and sandbox API (GET /conversations/{id}/files,
@@ -919,24 +918,6 @@ class Config:
             return None
         return parsed
 
-    @staticmethod
-    def _merge_flat_group_env(
-        groups: Dict[str, Any], env_prefix: str, group_key: str, default_label: str
-    ) -> None:
-        max_tokens = Config._parse_int_env(f"{env_prefix}_TOKENS")
-        period_months = Config._parse_int_env(f"{env_prefix}_PERIOD_MONTHS")
-        if max_tokens is None and period_months is None:
-            return
-
-        existing = groups.get(group_key)
-        group = dict(existing) if isinstance(existing, dict) else {}
-        group.setdefault("label", default_label)
-        if max_tokens is not None:
-            group["max_tokens"] = max_tokens
-        if period_months is not None:
-            group["period_months"] = period_months
-        groups[group_key] = group
-
     def _apply_token_rate_limit_env_overrides(self) -> None:
         token_cfg = self.config.get("token_rate_limit")
         token_cfg = dict(token_cfg) if isinstance(token_cfg, dict) else {}
@@ -949,10 +930,6 @@ class Config:
         if enabled is not None:
             token_cfg["enabled"] = enabled
 
-        default_group = os.getenv("TOKEN_RATE_LIMIT_DEFAULT_GROUP")
-        if default_group is not None and default_group.strip():
-            token_cfg["default_group"] = default_group.strip()
-
         aliases = token_cfg.get("aliases")
         aliases = dict(aliases) if isinstance(aliases, dict) else {}
         aliases_override = self._parse_json_object_env("TOKEN_RATE_LIMIT_ALIASES")
@@ -961,21 +938,9 @@ class Config:
         if aliases:
             token_cfg["aliases"] = aliases
 
-        groups = token_cfg.get("groups")
-        groups = dict(groups) if isinstance(groups, dict) else {}
-        groups_override = self._parse_json_object_env("TOKEN_RATE_LIMIT_GROUPS")
-        if groups_override is not None:
-            groups = groups_override
-
-        self._merge_flat_group_env(groups, "FREE", "free", "Free")
-        self._merge_flat_group_env(groups, "PRO", "pro", "Pro")
-        self._merge_flat_group_env(groups, "PRO_PLUS", "pro_plus", "Pro+")
-        self._merge_flat_group_env(groups, "ULTRA", "ultra", "Ultra")
-
-        if groups:
-            token_cfg["groups"] = groups
-        else:
-            token_cfg.pop("groups", None)
+        # Caps live on the plan rows now (src/services/plans.py), not here.
+        token_cfg.pop("groups", None)
+        token_cfg.pop("default_group", None)
 
         if token_cfg:
             self.config["token_rate_limit"] = token_cfg

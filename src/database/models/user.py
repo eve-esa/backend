@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Optional, ClassVar
 from pydantic import Field, EmailStr, field_validator
 from src.database.mongo_model import MongoModel
-from src.schemas.rate_limit import RateLimitGroup, normalize_rate_limit_group
+from src.schemas.rate_limit import DEFAULT_PLAN_ID, normalize_plan_id
 
 
 class User(MongoModel):
@@ -33,20 +33,25 @@ class User(MongoModel):
     activation_code: Optional[str] = Field(
         default=None, description="6-character activation code for email verification"
     )
-    rate_limit_group: RateLimitGroup = Field(
-        default=RateLimitGroup.FREE,
-        description="Rate limit group used to select token policy from config",
+    rate_limit_group: str = Field(
+        default=DEFAULT_PLAN_ID,
+        description="The user's plan: a plan_id of the plans collection",
     )
+    # Legacy token budget. Not written any more: model spend lives in the
+    # usage_periods collection (src/services/token_rate_limiter.py). The
+    # fields stay because save() is a full replace_one: dropping one here
+    # would erase it from every stored document on the next save.
     rate_limit_tokens_used: int = Field(
         default=0,
         ge=0,
-        description="Tokens used in the current rate-limit period",
+        description="Legacy: tokens charged in the period, before the money budget",
     )
     rate_limit_period_start: Optional[datetime] = Field(
-        default=None, description="Current rate-limit period start timestamp"
+        default=None,
+        description="Legacy period start. Read as the anchor of the user's budget periods.",
     )
     rate_limit_period_end: Optional[datetime] = Field(
-        default=None, description="Current rate-limit period end timestamp"
+        default=None, description="Legacy period end. Not read."
     )
     private_document_count: int = Field(
         default=0,
@@ -80,5 +85,5 @@ class User(MongoModel):
 
     @field_validator("rate_limit_group", mode="before")
     @classmethod
-    def _normalize_rate_limit_group(cls, value: object) -> RateLimitGroup:
-        return normalize_rate_limit_group(value)
+    def _normalize_rate_limit_group(cls, value: object) -> str:
+        return normalize_plan_id(value)

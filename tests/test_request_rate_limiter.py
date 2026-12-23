@@ -758,6 +758,12 @@ async def test_lifespan_does_not_await_the_warm_up(monkeypatch):
     monkeypatch.setattr(
         server, "get_error_logger", lambda: SimpleNamespace(flush=noop)
     )
+    monkeypatch.setattr(
+        server,
+        "plans",
+        SimpleNamespace(ensure_plans_seeded=noop, start=lambda: None, stop=noop),
+    )
+    monkeypatch.setattr(server, "model_prices", SimpleNamespace(start=noop, stop=noop))
     loop = asyncio.get_running_loop()
     started = loop.time()
     async with app.router.lifespan_context(app):
