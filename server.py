@@ -25,6 +25,7 @@ from src.routers import (
     agui_router,
     artifact_router,
     bug_report_router,
+    citation_router,
     collection_router,
     conversation_router,
     custom_model_router,
@@ -93,6 +94,9 @@ def register_routers(app: FastAPI):
 
     # Bug reports from the chat
     app.include_router(bug_report_router, tags=["Bug Reports"])
+
+    # Citation metadata of a DOI, for Copy BibTeX
+    app.include_router(citation_router, tags=["Citations"])
 
     # MCP Servers
     app.include_router(mcp_server_router, tags=["MCP Servers"])
