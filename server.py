@@ -13,6 +13,7 @@ from src.config import APP_VERSION, CORS_ALLOWED_ORIGINS, configure_logging
 from src import observability
 from src.database.indexes import ensure_indexes
 from src.database.mongo import async_mongo_manager
+from src.services.api_key_usage import CallFinishMiddleware
 from src.services.document_ingest import start_workers as start_ingest_workers
 from src.services.document_ingest import stop_workers as stop_ingest_workers
 from src.services.provider_catalog import (
@@ -24,6 +25,7 @@ from src.routers import (
     agui_router,
     artifact_router,
     bug_report_router,
+    citation_router,
     collection_router,
     conversation_router,
     custom_model_router,
@@ -42,6 +44,7 @@ from src.routers import (
     user_router,
 )
 from src.routers.mcp_proxy import MCPProxyDispatcher, shutdown_mcp_proxy_lifespans
+from src.services import llm_usage
 from src.services.rerank import aclose_rerank_clients
 from src.services import model_health
 from src.services.account_notifications import mail_template_store
@@ -92,6 +95,9 @@ def register_routers(app: FastAPI):
 
     # Bug reports from the chat
     app.include_router(bug_report_router, tags=["Bug Reports"])
+
+    # Citation metadata of a DOI, for Copy BibTeX
+    app.include_router(citation_router, tags=["Citations"])
 
     # MCP Servers
     app.include_router(mcp_server_router, tags=["MCP Servers"])
@@ -212,6 +218,10 @@ def create_app(debug=False, **kwargs):
                 await get_error_logger().flush()
             except Exception:
                 logging.exception("Error log flush failed")
+            try:
+                await llm_usage.drain()
+            except Exception:
+                logging.exception("LLM usage flush failed")
             await async_mongo_manager.close()
             logging.info("Database connection closed")
             observability.shutdown()
@@ -234,6 +244,8 @@ def create_app(debug=False, **kwargs):
     app = FastAPI(debug=debug, lifespan=lifespan, **kwargs)
     app.add_exception_handler(RequestValidationError, validation_error_without_input)
 
+    # Stamps the result and duration of a call made with an API key on its usage row.
+    app.add_middleware(CallFinishMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ALLOWED_ORIGINS,

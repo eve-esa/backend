@@ -406,36 +406,6 @@ Streams hallucination detection lifecycle events.
 
 - Useful for progressive moderation/validation UX.
 
-## LLM-only generation
-
-`POST /generate-llm`
-
-::: routers.message.generate_llm
-    options:
-      show_root_heading: false
-      show_source: false
-
-### Usage
-
-```python
-resp = requests.post(
-    f"{BASE_URL}/generate-llm",
-    json={"query": "What is Earth Observation?"},
-    headers=headers,
-    timeout=60,
-)
-resp.raise_for_status()
-print(resp.json())
-```
-
-### Explanation
-
-Runs direct LLM generation (main model path) without retrieval or conversation persistence.
-
-### Notes
-
-- Useful for baseline/debug scenarios.
-
 ## One-off full generate
 
 `POST /generate`

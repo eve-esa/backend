@@ -11,6 +11,27 @@ but is not yet released is visible in the open `chore(main): release ...` pull r
 what cuts the release: merging it commits the version, creates the `vX.Y.Z` tag, publishes the GitHub
 Release and promotes staging. Production is promoted from there by an explicit dispatch.
 
+## [1.10.0](https://github.com/eve-esa/backend/compare/v1.9.1...v1.10.0) (2026-12-21)
+
+
+### Added
+
+* **documents:** parse documents on attach, with progress and previews ([#435](https://github.com/eve-esa/backend/issues/435)) ([847aba1](https://github.com/eve-esa/backend/commit/847aba1f5621f046a24f358d1c79868b1509d44b))
+* **documents:** parse uploads through document-parser over SQS ([#414](https://github.com/eve-esa/backend/issues/414)) ([2515daf](https://github.com/eve-esa/backend/commit/2515dafcca9badd6c25659a62c81b5eb262656d1))
+* **documents:** read conversation documents in the sandbox, and store a message's documents ([#429](https://github.com/eve-esa/backend/issues/429)) ([4cadfbe](https://github.com/eve-esa/backend/commit/4cadfbea2db0aba6fafd9bd8b419acea13ab6200))
+* **models:** check Blablador model health every 15 minutes ([#440](https://github.com/eve-esa/backend/issues/440)) ([20d6995](https://github.com/eve-esa/backend/commit/20d6995f6864942f34d6853a62a4046268860c9c))
+* **models:** do not apply the token limit to users' own models ([#441](https://github.com/eve-esa/backend/issues/441)) ([ce51de8](https://github.com/eve-esa/backend/commit/ce51de8b41dd09c8463cf8bdd279868ce848bf03))
+* **sandbox:** add agentcore runtime provider ([#445](https://github.com/eve-esa/backend/issues/445)) ([64cfe40](https://github.com/eve-esa/backend/commit/64cfe4077d905fa943c62a920b0b0c25be6b0827))
+
+
+### Fixed
+
+* **agents:** answer questions about small attached PDFs ([#438](https://github.com/eve-esa/backend/issues/438)) ([6da98bc](https://github.com/eve-esa/backend/commit/6da98bcdc8bb430eb27c8a5472ff68a8e789a6e8))
+* **collections:** update the open access document count to about 275,000 ([#434](https://github.com/eve-esa/backend/issues/434)) ([573b239](https://github.com/eve-esa/backend/commit/573b2390f6e83805ba17508d847d6c447fbdccf1))
+* **deps:** pin agents to v0.5.8 ([#451](https://github.com/eve-esa/backend/issues/451)) ([18fe798](https://github.com/eve-esa/backend/commit/18fe79865deefebdd2bb5f6d5e98ecec2ae68e10))
+* **documents:** ground upload overviews in parsed content ([#436](https://github.com/eve-esa/backend/issues/436)) ([b0c9b1e](https://github.com/eve-esa/backend/commit/b0c9b1e2e03561640e4ca148a70ede5a7391f862))
+* **sandbox:** stop rewriting the agent prompt ([#446](https://github.com/eve-esa/backend/issues/446)) ([808d3c6](https://github.com/eve-esa/backend/commit/808d3c61bb976bffee0901799b7c4cbf08748cf2))
+
 ## [1.9.1](https://github.com/eve-esa/backend/compare/v1.9.0...v1.9.1) (2026-12-03)
 
 

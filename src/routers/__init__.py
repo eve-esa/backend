@@ -5,6 +5,7 @@ from .document import router as document_router
 from .document_draft import router as document_draft_router
 from .artifact import router as artifact_router
 from .bug_report import router as bug_report_router
+from .citation import router as citation_router
 from .message import router as message_router
 from .conversation import router as conversation_router
 from .user import router as user_router
@@ -27,6 +28,7 @@ __all__ = [
     "document_draft_router",
     "artifact_router",
     "bug_report_router",
+    "citation_router",
     "message_router",
     "conversation_router",
     "user_router",

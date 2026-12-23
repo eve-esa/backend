@@ -1,11 +1,13 @@
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, Iterable, Optional, Tuple
 from langchain_core.output_parsers import PydanticOutputParser
 from pydantic import BaseModel, Field
 
-from src.core.llm_manager import LLMManager
+from src.core.llm_manager import LLMManager, endpoint_timeout
+from src.services.llm_usage import llm_purpose
 from src.utils.redaction import redact_secrets
 from src.utils.template_loader import get_template
 
@@ -193,6 +195,77 @@ def _tool_evidence_block(tool_evidence: str) -> str:
     )
 
 
+def _chunk_text(chunk: Any) -> str:
+    """The answer text of one stream chunk; text parts joined when content is a list."""
+    content = getattr(chunk, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+async def stream_answer(
+    llm_manager: Any,
+    prompt: str,
+    llm_type: Optional[str] = None,
+    first_token_timeout: Optional[float] = None,
+) -> AsyncIterator[str]:
+    """Stream the alternative answer to *prompt* from *llm_type*, else the fallback model.
+
+    The fallback model answers the same prompt, and only when the first one
+    yields no text: it failed, timed out before its first text, or ended
+    empty. A failure after text was streamed is raised, so the client never
+    gets two answers joined.
+
+    The first text must arrive within *first_token_timeout*, by default the
+    endpoint's own budget (``endpoint_timeout``): RunPod cold-starts and the
+    JSC models reason before they answer.
+    """
+    stream = None
+    first = ""
+    try:
+        stream = llm_manager.get_client_for_model(llm_type).astream(
+            prompt, config=llm_purpose("hallucination_answer")
+        ).__aiter__()
+        budget = first_token_timeout if first_token_timeout is not None else endpoint_timeout(llm_type)
+        async with asyncio.timeout(budget):
+            while not first:
+                first = _chunk_text(await stream.__anext__())
+    except StopAsyncIteration:
+        logger.warning("hallucination.answer_empty llm_type=%s, using the fallback model", llm_type)
+    except Exception as exc:
+        logger.warning(
+            "hallucination.answer_failed llm_type=%s error=%s, using the fallback model",
+            llm_type,
+            type(exc).__name__,
+        )
+
+    if first:
+        yield first
+        async for chunk in stream:
+            text = _chunk_text(chunk)
+            if text:
+                yield text
+        return
+
+    if stream is not None and hasattr(stream, "aclose"):
+        try:
+            await stream.aclose()
+        except Exception:
+            pass
+    async for chunk in llm_manager.get_fallback_llm().astream(
+        prompt, config=llm_purpose("hallucination_answer")
+    ):
+        text = _chunk_text(chunk)
+        if text:
+            yield text
+
+
 def hallucination_answer_prompt(query: str, now: Optional[datetime] = None) -> str:
     """The alternative-answer prompt, with the clock at *now* (default: now)."""
     template = get_template(
@@ -305,11 +378,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(RewriteResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_rewrite")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(RewriteResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_rewrite")
+            )
         return response.question, response.rewritten_question
 
     async def detect(
@@ -339,11 +416,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(HallucinationResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_detect")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(HallucinationResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_detect")
+            )
         return response.label, response.reason
 
     async def llm_response(
@@ -356,11 +437,15 @@ class HallucinationDetector:
         try:
             llm = self.llm_manager.get_client_for_model(llm_type)
             structured_model = llm.with_structured_output(LLMResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_answer")
+            )
         except Exception:
             llm = self.llm_manager.get_fallback_llm()
             structured_model = llm.with_structured_output(LLMResult)
-            response = await structured_model.ainvoke(prompt)
+            response = await structured_model.ainvoke(
+                prompt, config=llm_purpose("hallucination_answer")
+            )
         return response.response
 
     async def run(

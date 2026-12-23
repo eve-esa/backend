@@ -16,7 +16,6 @@ from src.config import (
     AGENTIC_TURN_DEADLINE,
     CLASSIC_GENERATION_TIMEOUT,
     IS_PROD,
-    MODEL_TIMEOUT,
 )
 from src.core.llm_manager import LLMType
 from src.database.models.co2eq_comparison import CO2EQComparison
@@ -66,9 +65,9 @@ from src.services.hallucination_detector import (
     build_tool_evidence,
     hallucination_answer_prompt,
     load_new_turn_history_prefix,
+    stream_answer,
 )
 from src.services.langfuse_scores import schedule_feedback_scores
-from src.services.llm_inference import invoke_llm_and_consume_tokens
 from src.services.load_shedding import acquire_generation_slot_or_raise
 from src.services.request_rate_limiter import enforce_request_rate
 from src.services.stream_bus import get_stream_bus
@@ -471,12 +470,6 @@ class HallucinationDetectResponse(BaseModel):
     rewritten_question: Optional[str] = None
     final_answer: Optional[str] = None
     latencies: Optional[Dict[str, Optional[float]]] = None
-
-
-class GenerateLLMRequest(BaseModel):
-    """Request body for LLM-only generation (EVE-Instruct v5, no RAG, no conversation)."""
-
-    query: str = Field(..., description="User prompt to send to the LLM")
 
 
 @router.get("/conversations/messages/average-latencies")
@@ -1473,7 +1466,7 @@ async def get_source_logs(
         raise HTTPException(status_code=500, detail="Server error")
 
 
-# Not load shed yet: the hallucination routes below, /generate and /generate-llm
+# Not load shed yet: the hallucination routes below and /generate
 # call models without a generation slot, as does the /v1 OpenAI proxy
 # (routers/openai_proxy.py). Follow-up, logged in the backlog.
 @router.post(
@@ -1519,6 +1512,8 @@ async def hallucination_detect(
         raise HTTPException(
             status_code=400, detail="Message does not belong to this conversation"
         )
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     try:
         total_start = time.perf_counter()
@@ -1635,6 +1630,8 @@ async def stream_hallucination(
             status_code=400, detail="Message does not belong to this conversation"
         )
     await enforce_token_budget_or_raise(requesting_user)
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     async def _generator():
         import json
@@ -1759,6 +1756,7 @@ async def stream_hallucination(
             rewritten_request.user_id = requesting_user.id
 
             context = ""
+            results = []
             retrieved_docs = []
             rag_latencies = {}
             try:
@@ -1785,48 +1783,11 @@ async def stream_hallucination(
             yield f"data: {json.dumps({'type': 'status', 'content': 'Generating answer...'})}\n\n"
             final_answer_chunks = []
             t2 = time.perf_counter()
-            # Try primary provider streaming first with a first-token timeout, then fallback to Mistral
-            llm = detector.llm_manager.get_client_for_model(
-                message.request_input.llm_type
-            )
-            used_stream = False
-            try:
-                astream = llm.astream(prompt)
-                # Enforce first token timeout similar to generate_answer
-                llm_instruct_timeout = MODEL_TIMEOUT
-                async with asyncio.timeout(llm_instruct_timeout):
-                    first = await astream.__anext__()
-                    first_text = getattr(first, "content", None)
-                    if first_text:
-                        final_answer_chunks.append(first_text)
-                        yield f"data: {json.dumps({'type': 'token', 'content': first_text})}\n\n"
-                # Continue without timeout
-                async for token in astream:
-                    text = getattr(token, "content", None)
-                    if not text:
-                        continue
-                    final_answer_chunks.append(text)
-                    yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
-                used_stream = True
-            except Exception:
-                used_stream = False
-
-            # Fallback to Mistral streaming if needed
-            if not used_stream:
-                logger.info("Hallucination Falling back to Mistral streaming")
-                async for (
-                    token,
-                    _prompt,
-                ) in detector.llm_manager.generate_answer_mistral_stream(
-                    query=rewritten_question or message.input,
-                    context=context or "",
-                    temperature=getattr(message.request_input, "temperature", 0.3),
-                    conversation_context="",
-                ):
-                    if not token:
-                        continue
-                    final_answer_chunks.append(str(token))
-                    yield f"data: {json.dumps({'type': 'token', 'content': str(token)})}\n\n"
+            async for text in stream_answer(
+                detector.llm_manager, prompt, llm_type=message.request_input.llm_type
+            ):
+                final_answer_chunks.append(text)
+                yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
 
             final_latency = time.perf_counter() - t2
 
@@ -1898,35 +1859,6 @@ async def stream_hallucination(
     response.headers["Connection"] = "keep-alive"
     response.headers["X-Accel-Buffering"] = "no"
     return response
-
-
-# Not load shed yet, with /generate: see the note above hallucination_detect.
-@router.post(
-    "/generate-llm",
-    dependencies=[CHAT_RATE_LIMIT],
-)
-async def generate_llm(
-    request: GenerateLLMRequest,
-    requesting_user: User = Depends(get_current_user),
-) -> dict:
-    """
-    Call EVE-Instruct (v5) (Main model) with a single query. No RAG, no conversation context.
-
-    Body: query. Returns the model reply only.
-    """
-    try:
-        content = await invoke_llm_and_consume_tokens(
-            user=requesting_user,
-            model=LLMType.Main.value,
-            messages=[HumanMessage(content=request.query)],
-            prompt_for_token_count=request.query,
-        )
-        return {"answer": content}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("generate_llm failed: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post(

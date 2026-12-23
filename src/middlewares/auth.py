@@ -10,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from src.database.models.api_key import ApiKey
 from src.database.models.user import User
+from src.services.api_key_usage import set_calling_key
 from src.services.approval import (
     PENDING_APPROVAL_DETAIL,
     ApprovalPending,
@@ -18,6 +19,7 @@ from src.services.approval import (
 )
 from src.services.identity import resolve_user_id
 from src.services.oidc import IdentityProviderUnavailable, verify_access_token
+from src.utils.error_logger import set_api_key_context, set_user_context
 
 security = HTTPBearer()
 logger = logging.getLogger(__name__)
@@ -161,14 +163,20 @@ async def get_auth_context(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> AuthContext:
     token = credentials.credentials
+    set_calling_key(None)
     try:
         if token.startswith("eve_"):
             user, key_id = await _get_user_from_api_key(token)
+            set_calling_key(key_id)
+            # Model calls in this request record which key paid for them.
+            set_api_key_context(key_id)
+            set_user_context(user.id)
             return AuthContext(user, Principal(user.id, AUTH_TYPE_API_KEY, key_id))
 
         # The resolver raises PermissionError, which FastAPI has no handler for: left
         # unhandled every rejected token would answer 500 instead of 401.
         principal = await resolve_principal_from_bearer_token(token)
+        set_api_key_context(principal.api_key_id)
     except ApprovalPending:
         # Before the PermissionError branch on purpose: 401 would loop the
         # browser through a sign-in that cannot fix anything.
@@ -191,6 +199,8 @@ async def get_auth_context(
         user = await User.find_by_id_on_primary(principal.user_id)
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # Model calls and error logs in this request carry the user.
+    set_user_context(user.id)
     return AuthContext(user, principal)
 
 

@@ -69,6 +69,9 @@ _SENTENCE_END = re.compile(r"[.!?](?=\s)|\n")
 _TILE = re.compile(r"_T(\d{2}[A-Z]{3})_")
 _LEVEL = re.compile(r"-(l[0-9][a-z]?)(?:-|$)", re.IGNORECASE)
 _SLUG_SEPARATORS = re.compile(r"[^a-z0-9]+")
+# A four-digit year anywhere in a publication date: "2026-05-08" and the
+# Scholar Gateway's "08 May 2026" both carry one.
+_DATE_YEAR = re.compile(r"(?<!\d)(1[5-9]\d{2}|20\d{2})(?!\d)")
 # Providers of the user's own files: no slug, the UI names them "Your files".
 _PRIVATE_PROVIDERS = frozenset({"my-collections", "conversation"})
 
@@ -433,8 +436,9 @@ def source_from_document(
     published = merged.get("publicationDate") or merged.get("published")
     if isinstance(published, str):
         meta["published"] = published
-        if "year" not in meta and published[:4].isdigit():
-            meta["year"] = int(published[:4])
+        date_year = _DATE_YEAR.search(published)
+        if "year" not in meta and date_year:
+            meta["year"] = int(date_year.group(1))
     venue = _first(merged.get("journal"), merged.get("journalTitle"), merged.get("venue"))
     if isinstance(venue, str):
         meta["venue"] = venue
