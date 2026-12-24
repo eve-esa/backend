@@ -3370,13 +3370,21 @@ def _build_agentic_latencies(
     setup_latencies: Dict[str, float],
     first_token_latency: Any = None,
     include_first_token: bool = False,
+    document_wait_s: float = 0.0,
 ) -> Dict[str, Optional[float]]:
-    """Latencies persisted on the message as ``metadata.latencies``."""
+    """Latencies persisted on the message as ``metadata.latencies``.
+
+    *document_wait_s* is the time the client held the turn before the request,
+    uploading and parsing the documents sent with it: the user waited for it,
+    so the turn time counts it and a reload shows the same total as the live
+    clock.
+    """
     # Backoffice reads these from metadata.latencies.
     # These add up to total_latency:
-    # setup_mcp_tool_loading_s, setup_checkpointer_s, setup_loading_history_s,
-    # setup_llm_resolve_s, setup_graph_compile_s, setup_sandbox_s (each omitted
-    # when that step did not run), generation_latency, and other_latency_s
+    # setup_documents_s, setup_mcp_tool_loading_s, setup_checkpointer_s,
+    # setup_loading_history_s, setup_llm_resolve_s, setup_graph_compile_s,
+    # setup_sandbox_s (each omitted when that step did not run),
+    # generation_latency, and other_latency_s
     # (whatever is left:
     # agent selection, callbacks, artifact stubs).
     # These add up to generation_latency, so they are not added on top of it:
@@ -3384,6 +3392,11 @@ def _build_agentic_latencies(
     # at zero). first_token_latency is the time until the first token, not a
     # slice of the total. fallback_latency_s is added afterwards by
     # _FallbackUse.merge_latencies.
+    if document_wait_s > 0:
+        total_latency += document_wait_s
+        if isinstance(first_token_latency, (int, float)):
+            first_token_latency += document_wait_s
+        setup_latencies = {"setup_documents_s": document_wait_s, **setup_latencies}
     latencies: Dict[str, Optional[float]] = {}
     if include_first_token:
         latencies["first_token_latency"] = first_token_latency
@@ -3550,6 +3563,7 @@ async def generate_answer_agentic(
             generation_latency=generation,
             node_latencies={},
             setup_latencies={},
+            document_wait_s=request.document_wait_seconds,
         )
         return answer, [], False, latencies, metadata, [], []
 
@@ -3883,6 +3897,7 @@ async def generate_answer_agentic(
                     generation_latency=gen_latency,
                     node_latencies=node_latencies,
                     setup_latencies=setup_latencies,
+                    document_wait_s=request.document_wait_seconds,
                 ),
                 rag_tool_names,
             )
@@ -4156,6 +4171,7 @@ async def generate_answer_agentic_stream_helper(
                     setup_latencies=setup_latencies,
                     first_token_latency=first_token_latency,
                     include_first_token=True,
+                    document_wait_s=request.document_wait_seconds,
                 ),
                 rag_tool_names,
             )
