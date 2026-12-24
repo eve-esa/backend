@@ -34,6 +34,7 @@ from src.services.account_notifications import (
 )
 from src.services.approval import APPROVAL_PENDING, next_approval_status
 from src.services.oidc import fetch_userinfo
+from src.services.plans import default_plan_id
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +175,7 @@ async def _insert_user(
         first_name=profile.get("given_name") or None,
         last_name=profile.get("family_name") or None,
         approval_status=approval_status,
+        rate_limit_group=default_plan_id(),
     )
     document = user.to_dict()
     document["_id"] = user_id
