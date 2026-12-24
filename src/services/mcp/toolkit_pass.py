@@ -143,10 +143,10 @@ def toolkit_token_for_turn(
     if token is None:
         if not _warned_unset:
             _warned_unset = True
+            # No value in the message: CodeQL reads anything named *SECRET* as one.
             logger.warning(
-                "toolkit_pass.disabled reason=TOOLKIT_PASS_SECRET unset or shorter than %d "
-                "action=using the login token",
-                MIN_SECRET_LENGTH,
+                "toolkit_pass.disabled reason=TOOLKIT_PASS_SECRET unset or too short "
+                "action=using the login token"
             )
         return bearer_token
     return token
