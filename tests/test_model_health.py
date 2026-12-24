@@ -278,6 +278,38 @@ async def test_a_probe_reaches_a_second_worker_through_the_database(monkeypatch)
     assert not model_health.is_down("eve_jsc")
 
 
+async def test_every_stored_probe_writes_one_log_line(caplog):
+    caplog.set_level("INFO", logger="src.services.model_health")
+    rows = [
+        model_health._row("eve_jsc", "alias-eve", NOW, latency_ms=120, status_code=503, error="HTTP 503"),
+        model_health._row("jsc_large", "alias-mistral-large", NOW, ok=True, latency_ms=80, status_code=200),
+    ]
+    await model_health.store(_Db(), rows)
+
+    lines = {
+        getattr(r, "eve.model"): r
+        for r in caplog.records
+        if r.getMessage().startswith("model_health.probe ")
+    }
+    assert set(lines) == {"eve_jsc", "jsc_large"}
+    down, up = lines["eve_jsc"], lines["jsc_large"]
+    assert getattr(down, "eve.model_name") == "alias-eve"
+    assert getattr(down, "eve.model_health.ok") is False
+    assert getattr(down, "eve.model_health.latency_ms") == 120
+    assert getattr(down, "http.response.status_code") == 503
+    assert getattr(down, "eve.model_health.error") == "HTTP 503"
+    assert getattr(up, "eve.model_health.ok") is True
+    assert not hasattr(up, "eve.model_health.error")
+
+
+async def test_a_probe_without_a_status_code_omits_it(caplog):
+    caplog.set_level("INFO", logger="src.services.model_health")
+    row = model_health._row("eve_jsc", "alias-eve", NOW, latency_ms=5000, error="ConnectTimeout")
+    await model_health.store(_Db(), [row])
+    (line,) = [r for r in caplog.records if r.getMessage().startswith("model_health.probe ")]
+    assert not hasattr(line, "http.response.status_code")
+
+
 class _IndexedCollection:
     name = "model_health_checks"
 

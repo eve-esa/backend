@@ -306,6 +306,34 @@ async def store(db: Any, rows: List[Dict[str, Any]]) -> None:
             {"_id": row["llm_type"]}, {"$set": update}, upsert=True
         )
         _remember(row["llm_type"], row["model_name"], row["ok"], row["timestamp"], row["error"])
+        _log_probe(row)
+
+
+def _log_probe(row: Dict[str, Any]) -> None:
+    """One ``model_health.probe`` INFO line per stored probe, for the dashboards.
+
+    Attributes: ``eve.model`` (the llm_type), ``eve.model_name``,
+    ``eve.model_health.ok``, ``eve.model_health.latency_ms``, and
+    ``http.response.status_code`` and ``eve.model_health.error`` when set.
+    """
+    attributes: Dict[str, Any] = {
+        "eve.model": row["llm_type"],
+        "eve.model_name": row["model_name"],
+        "eve.model_health.ok": bool(row["ok"]),
+        "eve.model_health.latency_ms": int(row["latency_ms"]),
+    }
+    if row.get("status_code") is not None:
+        attributes["http.response.status_code"] = int(row["status_code"])
+    if row.get("error"):
+        attributes["eve.model_health.error"] = str(row["error"])
+    logger.info(
+        "model_health.probe model=%s ok=%s latency_ms=%d status=%s",
+        row["llm_type"],
+        bool(row["ok"]),
+        int(row["latency_ms"]),
+        row.get("status_code"),
+        extra=attributes,
+    )
 
 
 def _remember(
