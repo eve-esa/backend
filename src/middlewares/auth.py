@@ -248,5 +248,10 @@ async def get_toolkit_user(
         raise HTTPException(status_code=401, detail=str(exc))
     user = await User.find_by_id(principal.user_id)
     if not user:
+        # A secondary may not hold the row yet, as in get_auth_context.
+        user = await User.find_by_id_on_primary(principal.user_id)
+    if not user:
         raise HTTPException(status_code=401, detail="User not found")
+    # Model calls (the /retrieve requery), error logs and traces carry the user.
+    set_user_context(user.id)
     return user

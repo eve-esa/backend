@@ -20,9 +20,9 @@ from fastapi.security import HTTPAuthorizationCredentials
 from src.middlewares import auth
 from src.services.agents.core.interceptors import ErrorLoggingInterceptor, ToolkitCallError
 from src.services.approval import ApprovalPending
-from src.services.mcp import toolkit_pass
+from src.services.mcp import proxy_url, toolkit_pass
 from src.services.mcp.call_errors import describe_call_failure
-from src.utils.error_logger import message_id_context
+from src.utils.error_logger import message_id_context, user_id_context
 from src.utils.redaction import redact_secrets
 
 pytestmark = pytest.mark.no_db
@@ -36,7 +36,7 @@ _SECRET = "s" * 48
 def enabled(monkeypatch):
     monkeypatch.setattr(toolkit_pass, "TOOLKIT_PASS_SECRET", _SECRET)
     monkeypatch.setattr(toolkit_pass, "AGENTIC_TURN_DEADLINE", 1800)
-    monkeypatch.setattr(toolkit_pass, "backend_mcp_proxy_url", lambda _name: "http://gateway")
+    monkeypatch.setattr(toolkit_pass, "mcp_gateway_configured", lambda: True)
     monkeypatch.setattr(toolkit_pass, "_warned_unset", False)
     monkeypatch.setattr(auth, "assert_user_approved", AsyncMock())
     # A login token is only good until it expires; a pass is never a login token.
@@ -87,8 +87,21 @@ def test_an_api_key_or_a_missing_caller_is_left_alone(token, user_id):
     assert toolkit_pass.toolkit_token_for_turn(token, user_id) == token
 
 
+@pytest.mark.parametrize(
+    ("internal", "public", "configured"),
+    [("", "", False), (" ", None, False), ("http://backend:8000", "", True), ("", "https://eve/api", True)],
+)
+def test_the_gateway_counts_as_configured_with_either_base_url(
+    monkeypatch, internal, public, configured
+):
+    monkeypatch.setattr(proxy_url, "MCP_PROXY_INTERNAL_BASE_URL", internal)
+    monkeypatch.setattr(proxy_url, "MCP_PROXY_BASE_URL", public)
+    assert proxy_url.mcp_gateway_configured() is configured
+    assert (proxy_url.backend_mcp_proxy_url("effis") is not None) is configured
+
+
 def test_without_a_gateway_the_login_token_is_kept(monkeypatch):
-    monkeypatch.setattr(toolkit_pass, "backend_mcp_proxy_url", lambda _name: None)
+    monkeypatch.setattr(toolkit_pass, "mcp_gateway_configured", lambda: False)
     assert toolkit_pass.toolkit_token_for_turn(_LOGIN, _USER) == _LOGIN
 
 
@@ -116,6 +129,42 @@ async def test_the_gateway_and_retrieve_take_it_after_the_login_token_expired():
         assert await auth.get_toolkit_user(_credentials(token)) is user
     with pytest.raises(PermissionError):
         await auth.resolve_toolkit_principal(_LOGIN)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_sets_the_user_for_model_calls_logs_and_traces():
+    token = toolkit_pass.issue_toolkit_pass(_USER, "turn")
+    user = SimpleNamespace(id=_USER)
+    user_id_context.set(None)
+    with patch.object(auth.User, "find_by_id", AsyncMock(return_value=user)):
+        await auth.get_toolkit_user(_credentials(token))
+    # llm_usage rows, error logs and traces read the user from this context.
+    assert user_id_context.get() == _USER
+
+
+@pytest.mark.asyncio
+async def test_a_pass_finds_a_user_the_secondary_does_not_hold_yet():
+    token = toolkit_pass.issue_toolkit_pass(_USER, "turn")
+    user = SimpleNamespace(id=_USER)
+    on_primary = AsyncMock(return_value=user)
+    with (
+        patch.object(auth.User, "find_by_id", AsyncMock(return_value=None)),
+        patch.object(auth.User, "find_by_id_on_primary", on_primary),
+    ):
+        assert await auth.get_toolkit_user(_credentials(token)) is user
+    on_primary.assert_awaited_once_with(_USER)
+
+
+@pytest.mark.asyncio
+async def test_a_pass_for_a_deleted_user_is_refused():
+    token = toolkit_pass.issue_toolkit_pass(_USER, "turn")
+    with (
+        patch.object(auth.User, "find_by_id", AsyncMock(return_value=None)),
+        patch.object(auth.User, "find_by_id_on_primary", AsyncMock(return_value=None)),
+        pytest.raises(HTTPException) as refused,
+    ):
+        await auth.get_toolkit_user(_credentials(token))
+    assert refused.value.status_code == 401
 
 
 @pytest.mark.asyncio

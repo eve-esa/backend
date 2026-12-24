@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from src.config import AGENTIC_TURN_DEADLINE, TOOLKIT_PASS_SECRET
-from src.services.mcp.proxy_url import backend_mcp_proxy_url
+from src.services.mcp.proxy_url import mcp_gateway_configured
 from src.utils.error_logger import message_id_context
 
 logger = logging.getLogger(__name__)
@@ -136,7 +136,7 @@ def toolkit_token_for_turn(
         return bearer_token
     if is_toolkit_pass(bearer_token):
         return bearer_token
-    if backend_mcp_proxy_url("any") is None:
+    if not mcp_gateway_configured():
         return bearer_token
     turn_id = message_id_context.get() or secrets.token_hex(12)
     token = issue_toolkit_pass(user_id, turn_id)
