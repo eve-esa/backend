@@ -13,7 +13,7 @@ Plans are rows in the `plans` MongoDB collection, one row per plan:
 | `period_months` | Length of one budget period |
 | `limits.model_spend_usd` | Model spend per period, in USD |
 | `limits.storage_gb` | Object storage, in GiB (see [Storage quota](storage-quota.md)) |
-| `is_default` | The plan of a user whose plan id matches no row |
+| `is_default` | The plan new users get, and the plan of a user whose plan id matches no row. Set it on one row only |
 
 A limit that is missing, `null` or `<= 0` is no cap. `limits` accepts other keys, so a new limit can be added to the rows before code reads it.
 
@@ -26,6 +26,8 @@ A user's plan id is resolved in this order:
 2. The legacy names: `eve_free`, `eve_standard`, `eve_advanced` and `eve_enterprise` resolve to `free`, `pro`, `pro_plus` and `ultra`.
 3. The row with that `plan_id`.
 4. Otherwise the `is_default` row, else `free`.
+
+A new account stores the `plan_id` of the `is_default` row (else `free`) when it is created. Moving `is_default` to another row changes the plan of accounts created after that, within `PLANS_REFRESH_SECONDS`. Existing users keep the plan they have.
 
 ## Prices
 

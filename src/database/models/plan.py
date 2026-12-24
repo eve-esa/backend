@@ -30,7 +30,8 @@ class PlanDoc(MongoModel):
     period_months: int = Field(default=1, ge=1, description="Length of one budget period")
     limits: PlanLimits = Field(default_factory=PlanLimits)
     is_default: bool = Field(
-        default=False, description="Plan of a user whose plan id has no row. One row only."
+        default=False,
+        description="Plan of new users, and of a user whose plan id has no row. One row only.",
     )
 
     collection_name: ClassVar[str] = "plans"
