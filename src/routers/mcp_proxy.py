@@ -32,7 +32,7 @@ from src.database.mongo import get_collection
 from src.middlewares.auth import (
     Principal,
     extract_bearer_token,
-    resolve_principal_from_bearer_token,
+    resolve_toolkit_principal,
 )
 from src.services.approval import PENDING_APPROVAL_DETAIL, ApprovalPending
 from src.services.mcp.auth import CognitoTokenProvider, get_cognito_token_provider
@@ -810,7 +810,7 @@ class MCPProxyDispatcher:
         if not token:
             raise PermissionError("Missing or malformed Authorization header")
 
-        principal = await resolve_principal_from_bearer_token(token)
+        principal = await resolve_toolkit_principal(token)
         user_id = principal.user_id
 
         cache_key = (server_name, user_id)

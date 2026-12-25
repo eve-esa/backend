@@ -134,6 +134,7 @@ from src.services.mcp.tool_loader import (
     load_mcp_tools_for_servers as _load_mcp_tools_for_servers,
     unavailable_servers,
 )
+from src.services.mcp.toolkit_pass import toolkit_token_for_turn
 from src.services.stream_bus import get_stream_bus
 from src.utils.error_logger import persist_policy_event
 from src.utils.redaction import redact_secrets
@@ -1484,7 +1485,9 @@ async def _build_tools(
         try:
             mcp_tools = await _load_mcp_tools_for_servers(
                 request.mcp_server_configs,
-                mcp_proxy_bearer_token=request.mcp_proxy_bearer_token,
+                mcp_proxy_bearer_token=toolkit_token_for_turn(
+                    request.mcp_proxy_bearer_token, request.mcp_user_id
+                ),
                 mcp_user_id=request.mcp_user_id,
             )
             mcp_client = getattr(mcp_tools, "_mcp_client", None)

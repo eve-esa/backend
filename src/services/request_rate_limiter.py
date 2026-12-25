@@ -643,7 +643,9 @@ async def check_or_raise(principal: Principal, route_class: str) -> Optional[Dec
     raise RateLimiterUnavailable()
 
 
-def enforce_request_rate(route_class: str) -> Callable[..., Any]:
+def enforce_request_rate(
+    route_class: str, current_user: Callable[..., Any] = get_current_user
+) -> Callable[..., Any]:
     """FastAPI dependency factory: ``Depends(enforce_request_rate("chat"))``.
 
     Depends on :func:`get_current_user`, which FastAPI resolves once per
@@ -651,11 +653,12 @@ def enforce_request_rate(route_class: str) -> Callable[..., Any]:
     an API key's ``last_used_at`` stamped once. The bearer only tells a session
     from an ``eve_`` key, for the ``subject_kind`` attribute; the bucket is the
     user's either way. Not for a route that depends on ``get_auth_context``:
-    that one would resolve the caller a second time.
+    that one would resolve the caller a second time. A route whose caller comes
+    from another dependency passes it as ``current_user`` for the same reason.
     """
 
     async def _enforce(
-        user: User = Depends(get_current_user),
+        user: User = Depends(current_user),
         credentials: HTTPAuthorizationCredentials = Depends(security),
     ) -> None:
         is_key = credentials.credentials.startswith("eve_")

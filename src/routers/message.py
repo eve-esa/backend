@@ -26,7 +26,7 @@ from src.services.mcp import user_credentials
 from src.database.models.skill import Skill
 from src.database.models.message import Message
 from src.database.models.user import User
-from src.middlewares.auth import get_bearer_token, get_current_user
+from src.middlewares.auth import get_bearer_token, get_current_user, get_toolkit_user
 from src.schemas.co2 import CO2EquivalenceComparison, CO2EquivalenceResult
 from src.schemas.generation_request import GenerationRequest
 from src.schemas.message import CreateMessageResponse, MessageUpdate
@@ -103,7 +103,7 @@ router = APIRouter()
 # after get_current_user (cached per request) and before the body runs, so a
 # refused request takes no generation slot and spends no token budget.
 CHAT_RATE_LIMIT = Depends(enforce_request_rate("chat"))
-RETRIEVE_RATE_LIMIT = Depends(enforce_request_rate("retrieve"))
+RETRIEVE_RATE_LIMIT = Depends(enforce_request_rate("retrieve", get_toolkit_user))
 
 # How long a retry waits for the generation it pre-empts to unwind. Two runs
 # on one conversation write to the same checkpoint thread.
@@ -1934,7 +1934,7 @@ async def generate(
     dependencies=[RETRIEVE_RATE_LIMIT],
 )
 async def retrieve(
-    request: GenerationRequest, requesting_user: User = Depends(get_current_user)
+    request: GenerationRequest, requesting_user: User = Depends(get_toolkit_user)
 ) -> dict:
     """
     Run the entire retrieval pipeline and return all documents.
