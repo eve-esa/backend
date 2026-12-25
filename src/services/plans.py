@@ -10,7 +10,8 @@ read from synchronous code. Until the first load, the cache holds the seed
 file, so a script or a test that never starts the loop still sees plans.
 
 A plan id with no row resolves to the row marked ``is_default`` (else
-``free``), the same way an unknown group used to fall back to the default.
+``free``), the same way an unknown group used to fall back to the default. A
+new account is created on that same row's plan.
 """
 
 from __future__ import annotations
@@ -130,6 +131,12 @@ def default_plan() -> Optional[Plan]:
         if plan.is_default:
             return plan
     return _plans.get(DEFAULT_PLAN_ID)
+
+
+def default_plan_id() -> str:
+    """The plan id a new account is created with."""
+    plan = default_plan()
+    return plan.plan_id if plan is not None else DEFAULT_PLAN_ID
 
 
 def _aliases() -> Dict[str, Any]:
