@@ -11,6 +11,31 @@ but is not yet released is visible in the open `chore(main): release ...` pull r
 what cuts the release: merging it commits the version, creates the `vX.Y.Z` tag, publishes the GitHub
 Release and promotes staging. Production is promoted from there by an explicit dispatch.
 
+## [1.11.0](https://github.com/eve-esa/backend/compare/v1.10.0...v1.11.0) (2026-12-25)
+
+
+### Added
+
+* **agentic:** add auto select for toolkits and skills, and list subagents ([#450](https://github.com/eve-esa/backend/issues/450)) ([1572d1e](https://github.com/eve-esa/backend/commit/1572d1e737b701d085b739e3ade03918ce1f9ded))
+* **citations:** look up a DOI's citation metadata for Copy BibTeX ([#459](https://github.com/eve-esa/backend/issues/459)) ([c58e889](https://github.com/eve-esa/backend/commit/c58e88909ed9b42b0b23e3dbc36b26e30f9c59a9))
+* **plans:** give new users the default plan ([#466](https://github.com/eve-esa/backend/issues/466)) ([3b74c73](https://github.com/eve-esa/backend/commit/3b74c73e91968892031b308e8527d532e62722d7))
+* record and report usage per API key ([#447](https://github.com/eve-esa/backend/issues/447)) ([50b75a8](https://github.com/eve-esa/backend/commit/50b75a8b628cf6015e0f56467334aa40cb4f14c0))
+* **usage:** cap model spend in money per plan ([#464](https://github.com/eve-esa/backend/issues/464)) ([06e0c63](https://github.com/eve-esa/backend/commit/06e0c63f6544415715c716af9a9d25b45deb8f90))
+* **usage:** log every model call to llm_usage ([#452](https://github.com/eve-esa/backend/issues/452)) ([e9a568c](https://github.com/eve-esa/backend/commit/e9a568c0917610eb0d787d5d00b13f6b7668925b))
+
+
+### Fixed
+
+* **agents:** count the document wait in the stored turn time ([#465](https://github.com/eve-esa/backend/issues/465)) ([cce0519](https://github.com/eve-esa/backend/commit/cce0519324b4023d8fc5f17a77e278fffa4e8210))
+* **hallucination:** stream the fallback answer ([#453](https://github.com/eve-esa/backend/issues/453)) ([293b5f9](https://github.com/eve-esa/backend/commit/293b5f990f8c26d33f47e0e068093ee2fef7476b))
+* **mcp:** cache tool discovery failures ([#449](https://github.com/eve-esa/backend/issues/449)) ([57e1f19](https://github.com/eve-esa/backend/commit/57e1f195da3e1c266aa076b14635bfbf0bec28c3))
+* **mcp:** keep toolkit calls working when the login token expires ([#457](https://github.com/eve-esa/backend/issues/457)) ([95367c2](https://github.com/eve-esa/backend/commit/95367c24acf0f33da1b94d8152b2b48e9af972eb))
+
+
+### Changed
+
+* **messages:** drop /generate-llm endpoint ([#448](https://github.com/eve-esa/backend/issues/448)) ([d0d87a3](https://github.com/eve-esa/backend/commit/d0d87a34388d41a136044f80afaa52e4f6a94223))
+
 ## [1.10.0](https://github.com/eve-esa/backend/compare/v1.9.1...v1.10.0) (2026-12-21)
 
 
