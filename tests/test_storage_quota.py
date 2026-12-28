@@ -36,6 +36,7 @@ from src.services.mcp.artifact_ingestion import (
     ArtifactInterceptor,
 )
 from src.services.mcp.conversation_artifacts import file_path_for, object_key
+from src.services.storage import StorageService
 from src.services.storage_quota import (
     GIB,
     STORAGE_QUOTA_CODE,
@@ -517,6 +518,140 @@ async def test_recount_endpoint_applies_the_listing(async_client, monkeypatch):
         assert await _used(user.id) == 5 * GIB
     finally:
         await cleanup_models([user])
+
+
+# ---------------- bytes per conversation ----------------
+
+def _conversation_key(user_id, folder, name):
+    return f"users/{user_id}/conversations/{folder}/{name}"
+
+
+@pytest.mark.asyncio
+async def test_conversation_storage_lists_the_largest_first(async_client, monkeypatch):
+    user, token = await create_test_user_and_token()
+    other, _ = await create_test_user_and_token()
+    small = await Conversation.create(user_id=user.id, name="Small")
+    large = await Conversation.create(user_id=user.id, name="Large")
+    empty = await Conversation.create(user_id=user.id, name="No files")
+    foreign = await Conversation.create(user_id=other.id, name="Not mine")
+    fake = FakeStorage()
+    monkeypatch.setattr("src.services.storage_quota.storage_service", fake)
+    for folder, name, size in [
+        (small.id, "workspace/a.txt", 10),
+        (large.id, "workspace/a.bin", 300),
+        (large.id, "artifacts/x/b.png", 200),
+        # No row the user could delete: a draft, a deleted chat, another owner's id.
+        ("drafts", "uploads/d1/original.pdf", 1000),
+        (str(ObjectId()), "workspace/left.bin", 1000),
+        (foreign.id, "workspace/c.bin", 1000),
+    ]:
+        await fake.put_object(_conversation_key(user.id, folder, name), b"x" * size, "x/y")
+    # Outside conversations/: a private collection document.
+    await fake.put_object(f"users/{user.id}/documents/d/original.pdf", b"x" * 1000, "x/y")
+    try:
+        resp = await async_client.get(
+            "/users/me/storage-usage/conversations", headers=_auth(token)
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [(c["id"], c["name"], c["size_bytes"]) for c in body["conversations"]] == [
+            (large.id, "Large", 500),
+            (small.id, "Small", 10),
+        ]
+        assert body["conversations"][0]["created_at"]
+        assert (body["total_count"], body["total_bytes"]) == (2, 510)
+
+        resp = await async_client.get(
+            "/users/me/storage-usage/conversations?limit=1", headers=_auth(token)
+        )
+        body = resp.json()
+        assert [c["id"] for c in body["conversations"]] == [large.id]
+        assert (body["total_count"], body["total_bytes"]) == (2, 510)
+    finally:
+        await cleanup_models([user, other, small, large, empty, foreign])
+
+
+@pytest.mark.asyncio
+async def test_conversation_storage_drops_a_deleted_conversation(async_client, monkeypatch):
+    user, token = await create_test_user_and_token()
+    conversation = await Conversation.create(user_id=user.id, name="Big")
+    fake = FakeStorage()
+    monkeypatch.setattr("src.services.storage_quota.storage_service", fake)
+    monkeypatch.setattr("src.services.artifact_cleanup.storage_service", fake)
+    await fake.put_object(
+        _conversation_key(user.id, conversation.id, "stray.bin"), b"x" * 40, "x/y"
+    )
+    await _set_used(user.id, 100)
+    url = "/users/me/storage-usage/conversations"
+    try:
+        listed = (await async_client.get(url, headers=_auth(token))).json()
+        assert listed["conversations"][0]["size_bytes"] == 40
+
+        resp = await async_client.delete(
+            f"/conversations/{conversation.id}", headers=_auth(token)
+        )
+        assert resp.status_code == 200
+        # What the list promised is what the counter got back.
+        assert await _used(user.id) == 60
+        listed = (await async_client.get(url, headers=_auth(token))).json()
+        assert listed == {"conversations": [], "total_count": 0, "total_bytes": 0}
+    finally:
+        await cleanup_models([user])
+
+
+@pytest.mark.asyncio
+async def test_conversation_storage_answers_503_when_the_listing_fails(
+    async_client, monkeypatch
+):
+    user, token = await create_test_user_and_token()
+
+    class _Down:
+        async def sum_conversations(self, user_id):
+            raise RuntimeError("s3 down")
+
+    monkeypatch.setattr("src.services.storage_quota.storage_service", _Down())
+    try:
+        resp = await async_client.get(
+            "/users/me/storage-usage/conversations", headers=_auth(token)
+        )
+        assert resp.status_code == 503
+        assert "s3 down" not in resp.text
+    finally:
+        await cleanup_models([user])
+
+
+@pytest.mark.no_db
+def test_sum_conversations_adds_every_page_per_folder():
+    pages = {
+        None: {
+            "Contents": [
+                {"Key": "users/u1/conversations/c1/a", "Size": 1},
+                {"Key": "users/u1/conversations/c1/sub/", "Size": 9},
+                {"Key": "users/u1/conversations/c2/a", "Size": 5},
+            ],
+            "IsTruncated": True,
+            "NextContinuationToken": "t2",
+        },
+        "t2": {
+            "Contents": [
+                {"Key": "users/u1/conversations/c2/b", "Size": 7},
+                {"Key": "users/u1/conversations/loose.bin", "Size": 9},
+            ],
+            "IsTruncated": False,
+        },
+    }
+
+    class _Client:
+        def list_objects_v2(self, **params):
+            assert params["Prefix"] == "users/u1/conversations/"
+            return pages[params.get("ContinuationToken")]
+
+    service = StorageService()
+    service._s3 = _Client()
+    assert service.sum_conversations_sync("u1") == {"c1": 1, "c2": 12}
+    for bad in ("", "u1/conversations/c1"):
+        with pytest.raises(ValueError):
+            service.sum_conversations_sync(bad)
 
 
 # ---------------- reconcile ----------------
