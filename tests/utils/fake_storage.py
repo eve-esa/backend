@@ -73,6 +73,15 @@ class FakeStorage:
         ]
         return rows[:max_keys], len(rows) > max_keys
 
+    async def sum_conversations(self, user_id):
+        prefix = f"users/{user_id}/conversations/"
+        totals = {}
+        for key, obj in self.objects.items():
+            if key.startswith(prefix):
+                folder = key[len(prefix):].split("/", 1)[0]
+                totals[folder] = totals.get(folder, 0) + len(obj["body"])
+        return totals
+
     async def delete_prefix(self, prefix, max_keys=10_000):
         doomed = [k for k in self.objects if k.startswith(prefix)][:max_keys]
         total = 0

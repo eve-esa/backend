@@ -94,6 +94,27 @@ class StorageUsageResponse(BaseModel):
     max_gb: float | None = None
 
 
+class ConversationStorageItem(BaseModel):
+    """One conversation and the bytes of the files it holds."""
+
+    id: str
+    name: str
+    created_at: datetime | None = None
+    size_bytes: int
+
+
+class ConversationStorageResponse(BaseModel):
+    """The current user's conversations that hold files, largest first.
+
+    ``conversations`` is cut at the requested limit. ``total_count`` and
+    ``total_bytes`` cover all of them.
+    """
+
+    conversations: list[ConversationStorageItem]
+    total_count: int
+    total_bytes: int
+
+
 class TokenUsageResponse(BaseModel):
     """How much of the plan's model budget the current period has used.
 

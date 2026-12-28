@@ -70,6 +70,27 @@ A workspace sync runs after the answer, so that stream is already closed. The ne
 
 `used_gb` and `max_gb` are GiB rounded to 2 decimals. `used_bytes` is never negative. `unlimited` is true when the plan has no cap, and the cap fields are then null.
 
+## `GET /users/me/storage-usage/conversations`
+
+The conversations that hold files, largest first, so a user can choose what to delete. `limit` is 1 to 200, default 50.
+
+```json
+{
+  "conversations": [
+    {
+      "id": "665f1c2e9b1e8a0012345678",
+      "name": "Flood maps for Valencia",
+      "created_at": "2026-12-01T09:30:00",
+      "size_bytes": 734003200
+    }
+  ],
+  "total_count": 1,
+  "total_bytes": 734003200
+}
+```
+
+Sizes come from a listing of `users/{user_id}/conversations/`, not from the counter. `total_count` and `total_bytes` cover every conversation with files, not only the ones returned. A conversation with no files is left out, and so are document drafts. `size_bytes` is the most a delete can free: an artifact that another conversation still shows is moved, not deleted. A failed listing is **503**.
+
 ## Conversation delete
 
 Deleting a conversation removes the whole prefix `users/{user_id}/conversations/{conversation_id}/`. An artifact that another of the owner's conversations still shows is moved, object and row, into that conversation first. The bytes of every removed object are subtracted from the counter.

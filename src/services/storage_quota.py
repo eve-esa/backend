@@ -23,6 +23,7 @@ from fastapi import HTTPException
 from pymongo import ReturnDocument
 
 from src import config
+from src.database.models.conversation import Conversation
 from src.database.models.user import User
 from src.database.mongo import async_mongo_manager
 from src.services.storage import storage_service
@@ -305,4 +306,42 @@ async def get_storage_usage_summary(user: User) -> dict[str, Any]:
         "used_ratio": min(used / cap, 1.0),
         "used_gb": gib(used),
         "max_gb": gib(cap),
+    }
+
+
+async def list_conversation_storage(user_id: str, limit: int) -> dict[str, Any]:
+    """The user's conversations that hold files, largest first.
+
+    Sizes come from the bucket listing, so they are what a delete can give
+    back. An artifact that another conversation still shows is moved there on
+    delete and frees nothing, so the size is an upper bound. A folder with no
+    conversation row (drafts, leftovers) is left out: the user cannot delete it
+    from a list of conversations. ``total_count`` and ``total_bytes`` cover
+    every conversation found, not only the ``limit`` returned.
+    """
+    sizes = await storage_service.sum_conversations(user_id)
+    ids = [ObjectId(key) for key, size in sizes.items() if size > 0 and ObjectId.is_valid(key)]
+    if not ids:
+        return {"conversations": [], "total_count": 0, "total_bytes": 0}
+    # Primary: the list is read again right after a delete, and a lagging
+    # secondary would still return the deleted row.
+    docs = (
+        await Conversation.get_primary_collection()
+        .find({"_id": {"$in": ids}, "user_id": user_id}, {"name": 1, "timestamp": 1})
+        .to_list(length=None)
+    )
+    rows = [
+        {
+            "id": str(doc["_id"]),
+            "name": doc.get("name") or "",
+            "created_at": doc.get("timestamp"),
+            "size_bytes": sizes[str(doc["_id"])],
+        }
+        for doc in docs
+    ]
+    rows.sort(key=lambda row: (-row["size_bytes"], row["id"]))
+    return {
+        "conversations": rows[:limit],
+        "total_count": len(rows),
+        "total_bytes": sum(row["size_bytes"] for row in rows),
     }

@@ -23,6 +23,7 @@ from src.schemas.auth import (
     CreateApiKeyResponse,
 )
 from src.schemas.user import (
+    ConversationStorageResponse,
     StorageUsageResponse,
     TokenUsageResponse,
     UpdateUserRequest,
@@ -49,6 +50,7 @@ from src.services.api_key_usage import (
 from src.services.storage_quota import (
     apply_storage_listing_delta,
     get_storage_usage_summary,
+    list_conversation_storage,
     read_storage_listing,
 )
 from src.services.token_rate_limiter import get_token_usage_summary
@@ -119,6 +121,24 @@ async def recount_my_storage_usage(user: User = Depends(get_current_user)) -> St
         raise HTTPException(status_code=503, detail="Could not list your stored files.") from exc
     fresh = await User.find_by_id_on_primary(user.id)
     return StorageUsageResponse.model_validate(await get_storage_usage_summary(fresh or user))
+
+
+@router.get("/me/storage-usage/conversations", response_model=ConversationStorageResponse)
+async def get_my_conversation_storage(
+    limit: int = Query(50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+) -> ConversationStorageResponse:
+    """The conversations that hold the most stored bytes, largest first.
+
+    For choosing what to delete with ``DELETE /conversations/{id}``. A
+    conversation with no stored files is not listed: deleting it frees nothing.
+    """
+    try:
+        found = await list_conversation_storage(user.id, limit)
+    except Exception as exc:
+        logger.warning("storage.conversations_failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Could not list your stored files.") from exc
+    return ConversationStorageResponse.model_validate(found)
 
 
 @router.get("/me/token-usage", response_model=TokenUsageResponse)
