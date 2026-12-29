@@ -46,6 +46,7 @@ from langchain_core.outputs import LLMResult
 from langchain_core.runnables import RunnableConfig, ensure_config
 
 from src.database.mongo import get_collection
+from src.observability.metrics import record_llm_cost
 from src.services.api_key_usage import add_tokens, note_model
 from src.services.model_prices import call_cost_nano_usd
 from src.utils.error_logger import (
@@ -222,12 +223,16 @@ def write_row(row: Dict[str, Any], *, charge: bool = False) -> None:
     """Insert *row* in the background; the model call never waits for MongoDB.
 
     With *charge*, the row's cost is then added to the user's budget, and its
-    tokens to the API key's call row.
+    tokens to the API key's call row. The ``eve.llm.cost`` metric counts every
+    priced row, gateway rows too.
 
     A synchronous model call made in a worker thread has no event loop: the
     row goes to the loop the last row was written from.
     """
     global _loop
+    record_llm_cost(
+        row.get("endpoint"), row.get("purpose") or UNLABELLED, row.get("cost_nano_usd")
+    )
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:

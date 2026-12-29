@@ -26,7 +26,7 @@ import uuid
 import weakref
 from dataclasses import dataclass
 from datetime import timezone
-from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, NamedTuple, Optional, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -786,6 +786,41 @@ class EndpointHealth:
                     row["last_error"] = f"{row['last_error']}; {circuit['last_error']}"
                 rows[llm_type] = row
             return rows
+
+    def open_endpoints(self, llm_types: Iterable[str]) -> Dict[str, bool]:
+        """Whether the fleet skips each of *llm_types* now, for metrics.
+
+        The verdict of :meth:`is_open`, read without side effects: it never
+        takes a probe lease, writes nothing and leaves the caches alone, so it
+        is safe on the exporter thread. True inside a cooldown or a rate limit
+        window, and after one while a worker's probe is out. Reads the store
+        in one command; this process's state answers when it cannot.
+        """
+        names = sorted(set(llm_types))
+        client = self._store.get_client() if self._store is not None and names else None
+        if client is not None:
+            keys = []
+            for name in names:
+                key = self._key(name)
+                keys += [key, f"{key}:probe", *self._window_keys(name)]
+            try:
+                values = client.mget(keys)
+            except Exception as exc:  # noqa: BLE001 - a readout must not raise
+                logger.debug("Endpoint breaker readout failed: %s", type(exc).__name__)
+            else:
+                now_ms = self._wall() * 1000
+                verdicts = {}
+                for i, name in enumerate(names):
+                    circuit, probe, window, lease = values[4 * i : 4 * i + 4]
+                    opened_ms = _opened_ms(circuit)
+                    limited = _decode_window(window)
+                    verdicts[name] = (
+                        opened_ms is not None
+                        and (now_ms < opened_ms + self._cooldown_s * 1000 or probe is not None)
+                    ) or (limited is not None and (now_ms < limited.until_ms or lease is not None))
+                return verdicts
+        rows = self.snapshot()
+        return {name: bool(rows.get(name, {}).get("open")) for name in names}
 
     # ─── per-process state ───────────────────────────────────────────────────
 

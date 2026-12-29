@@ -32,6 +32,7 @@ from src.database.mongo import get_collection
 from src.middlewares.auth import (
     Principal,
     extract_bearer_token,
+    note_refused_request,
     resolve_toolkit_principal,
 )
 from src.services.approval import PENDING_APPROVAL_DETAIL, ApprovalPending
@@ -616,9 +617,11 @@ class MCPProxyDispatcher:
                     try:
                         resolved = await self._resolve_proxy(scope, server_name)
                     except PermissionError as exc:
+                        note_refused_request(exc, scope)
                         await self._send_error(send, 401, str(exc))
                         return
-                    except ApprovalPending:
+                    except ApprovalPending as exc:
+                        note_refused_request(exc, scope)
                         # Same body the REST routes answer with, so a client can
                         # branch on the code whichever door it came through.
                         await self._send_json(

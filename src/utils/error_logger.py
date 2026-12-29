@@ -18,7 +18,9 @@ from src.observability.context import record_kind
 from src.utils.redaction import REDACTED as _REDACTED  # noqa: F401
 from src.utils.redaction import redact_secrets, redact_value  # noqa: F401
 
-# Graph failures also become an event on the current span plus a WARNING log.
+# These kinds also become an event on the current span plus a WARNING log:
+# graph failures, MCP server loading and the classic RAG pipeline. frontend is
+# left out: the browser exports its own exceptions.
 _SPAN_EVENT_KINDS = frozenset(
     {
         "timeout",
@@ -27,8 +29,28 @@ _SPAN_EVENT_KINDS = frozenset(
         "error_handler",
         "fallback",
         "tool_error",
+        "mcp_load",
+        "rag",
     }
 )
+
+
+def _kind_extra(
+    error_extra: Optional[Dict[str, Any]], error_doc: ErrorLog
+) -> Optional[Dict[str, Any]]:
+    """``error_extra`` plus the RAG ``component`` and ``pipeline_stage``, when set."""
+    stages = {
+        key: value
+        for key, value in (
+            ("component", error_doc.component),
+            ("pipeline_stage", error_doc.pipeline_stage),
+        )
+        if value
+    }
+    if not stages:
+        return error_extra
+    return {**(error_extra or {}), **stages}
+
 
 logger = logging.getLogger(__name__)
 
@@ -176,9 +198,9 @@ class ErrorLogger:
         ``rag``, ``frontend``, …). A ``policy=`` argument is accepted as an
         alias and stored as ``kind``.
 
-        Agentic kinds are always inserted into Mongo ``error_logs``. They are
-        also recorded by ``record_kind``: an event on the current span (none
-        when telemetry is off) and a WARNING log line.
+        Every kind is inserted into Mongo ``error_logs``. The kinds in
+        ``_SPAN_EVENT_KINDS`` are also recorded by ``record_kind``: an event on
+        the current span (none when telemetry is off) and a WARNING log line.
         """
         try:
             error_doc = self._create_error_document(
@@ -202,7 +224,7 @@ class ErrorLogger:
                     graph=error_doc.graph,
                     source=error_doc.source,
                     description=error_doc.description,
-                    extra=error_extra,
+                    extra=_kind_extra(error_extra, error_doc),
                 )
 
             async with self._buffer_lock:
