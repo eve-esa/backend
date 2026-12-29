@@ -416,6 +416,7 @@ def _outcomes(caplog) -> list:
         if r.getMessage().startswith("document_ingest.finished")
     ]
 
+
 async def test_a_failed_job_logs_its_outcome_once(async_client, world, caplog):
     caplog.set_level("INFO", logger=document_ingest.__name__)
     user, headers, coll = await _setup(async_client)
@@ -434,6 +435,7 @@ async def test_a_failed_job_logs_its_outcome_once(async_client, world, caplog):
     finally:
         await _cleanup(user, coll)
 
+
 async def test_a_partly_failed_job_is_done_and_counts_the_failed_file(async_client, world, caplog):
     caplog.set_level("INFO", logger=document_ingest.__name__)
     user, headers, coll = await _setup(async_client)
@@ -448,6 +450,28 @@ async def test_a_partly_failed_job_is_done_and_counts_the_failed_file(async_clie
         [outcome] = _outcomes(caplog)
         assert (outcome["status"], outcome["files"], outcome["failed_files"]) == ("done", 2, 1)
         assert "error_code" not in outcome
+    finally:
+        await _cleanup(user, coll)
+
+async def test_an_error_after_the_close_keeps_the_job_closed(async_client, world, caplog, monkeypatch):
+    caplog.set_level("INFO", logger=document_ingest.__name__)
+    user, headers, coll = await _setup(async_client)
+    try:
+        body = (await _upload(async_client, headers, coll)).json()
+        await process_job(await claim_next_job())
+        await _expire_parse_deadline(body["job_id"])  # the parser never answers
+
+        async def unreachable(_collection_id):
+            raise ConnectionError("primary stepped down")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(document_ingest.Collection, "find_by_id_on_primary", unreachable)
+            await process_job(await claim_next_job())
+
+        assert (await _job(async_client, headers, body["job_id"]))["status"] == "failed"
+        assert await claim_next_job() is None  # not back in the queue
+        [outcome] = _outcomes(caplog)
+        assert outcome["status"] == "failed"
     finally:
         await _cleanup(user, coll)
 

@@ -430,12 +430,17 @@ def log_outcome(job: DocumentIngestJob, status: str, error_code: Optional[str] =
         logger.debug("document_ingest.finished not logged", exc_info=True)
 
 async def _finish(job: DocumentIngestJob, status: str, **fields) -> None:
-    """Close the job. The originals stay: they belong to the documents now."""
-    await DocumentIngestJob.get_collection().update_one(
-        {"_id": ObjectId(job.id)},
+    """Close the job, once. The originals stay: they belong to the documents now.
+
+    A job already closed keeps its result: an error after the close must not turn a done job
+    into a failed one, nor log a second outcome.
+    """
+    closed = await DocumentIngestJob.get_collection().update_one(
+        {"_id": ObjectId(job.id), **_OPEN_JOBS},
         {"$set": {"status": status, "finished_at": _now(), "lease_expires_at": None, **fields}},
     )
-    log_outcome(job, status, fields.get("error_code"))
+    if closed.modified_count == 1:
+        log_outcome(job, status, fields.get("error_code"))
 
 
 async def _drop_documents(job: DocumentIngestJob, document_ids: List[str]) -> None:
@@ -588,8 +593,9 @@ async def process_job(job: DocumentIngestJob) -> None:
                     type(cleanup).__name__,
                 )
             return
+        # Only an open job: an error raised after the close must not run it again.
         await DocumentIngestJob.get_collection().update_one(
-            {"_id": ObjectId(job.id)},
+            {"_id": ObjectId(job.id), **_OPEN_JOBS},
             {
                 "$set": {
                     "status": JOB_QUEUED,
