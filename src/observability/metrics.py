@@ -1,11 +1,11 @@
-"""OTLP metrics: event loop lag and in-flight generations, per worker.
+"""OTLP metrics: event loop lag, in-flight generations and open circuits, per worker.
 
 Built by :func:`src.observability.init_telemetry` only when an OTLP endpoint is
 set, so with telemetry off nothing here imports the SDK. The meter provider is
 private to EVE: it is not registered as the global one, so the client
 instrumentations keep emitting spans only and add no HTTP metric series.
 
-Two observable gauges, both read on the exporter thread at each collection:
+Three observable gauges, all read on the exporter thread at each collection:
 
 - ``eve.event_loop.lag_seconds``: the longest delay since the previous
   collection between the moment the loop should have woken a short sleep and
@@ -13,6 +13,10 @@ Two observable gauges, both read on the exporter thread at each collection:
   bound parse) shows up here as seconds; a healthy loop stays in milliseconds.
 - ``eve.generations.in_flight``: the slots held in this worker's generation
   limiter (:mod:`src.services.load_shedding`), next to its cap.
+- ``eve.llm.circuit_open``: 1 while this worker holds an LLM endpoint's circuit
+  or rate limit window open, by ``eve.llm.endpoint``. 0 once it closes; an
+  endpoint that never failed here has no series. A circuit another worker
+  opened shows on that worker, so read the maximum over the workers.
 
 One counter, added to on the request path:
 
@@ -24,15 +28,17 @@ One counter, added to on the request path:
 
 import asyncio
 import logging
+import sys
 import threading
 import time
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Dict, Iterable, Optional, Set
 
 logger = logging.getLogger(__name__)
 
 METER_NAME = "eve.backend"
 LOOP_LAG_METRIC = "eve.event_loop.lag_seconds"
 IN_FLIGHT_METRIC = "eve.generations.in_flight"
+CIRCUIT_METRIC = "eve.llm.circuit_open"
 RATE_LIMIT_METRIC = "eve.rate_limit.decisions"
 EXPORT_INTERVAL_MILLIS = 15_000
 # The probe sleeps this long and records how late it woke. Short on purpose: a
@@ -142,10 +148,20 @@ def _default_limiter():
     return get_generation_limiter()
 
 
+def _default_circuits() -> Dict[str, Dict[str, Any]]:
+    """The shared manager's circuits; empty before the first answer builds it.
+
+    Looked up, never imported or built: this runs on the exporter thread.
+    """
+    module = sys.modules.get("src.services.generate_answer")
+    manager = getattr(module, "_shared_llm_manager", None)
+    return manager.health_snapshot() if manager is not None else {}
+
 def register_instruments(
     meter_provider,
     monitor: Optional[LoopLagMonitor] = None,
     limiter_getter: Optional[Callable[[], object]] = None,
+    circuits_getter: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> None:
     """Create the gauges and the counter on ``meter_provider``. Tests pass their own sources."""
     global _rate_limit_counter
@@ -153,6 +169,8 @@ def register_instruments(
 
     monitor = monitor or _monitor
     limiter_getter = limiter_getter or _default_limiter
+    circuits_getter = circuits_getter or _default_circuits
+    seen_endpoints: Set[str] = set()
     meter = meter_provider.get_meter(METER_NAME)
 
     def loop_lag(_options: CallbackOptions) -> Iterable[Observation]:
@@ -164,6 +182,14 @@ def register_instruments(
         yield Observation(
             limiter.in_flight, {"eve.generations.limit": int(limiter.limit)}
         )
+
+    def circuits(_options: CallbackOptions) -> Iterable[Observation]:
+        rows = circuits_getter()
+        # A success drops the row: keep reporting 0, or the last 1 would stand.
+        seen_endpoints.update(rows)
+        for endpoint in sorted(seen_endpoints):
+            is_open = bool(rows.get(endpoint, {}).get("open"))
+            yield Observation(int(is_open), {"eve.llm.endpoint": endpoint})
 
     meter.create_observable_gauge(
         LOOP_LAG_METRIC,
@@ -177,6 +203,12 @@ def register_instruments(
         unit="{generation}",
         description="Answer generations holding a load-shedding slot in this worker",
     )
+    meter.create_observable_gauge(
+        CIRCUIT_METRIC,
+        callbacks=[circuits],
+        unit="1",
+        description="1 while this worker holds the LLM endpoint's circuit or rate limit window open",
+    )
     _rate_limit_counter = meter.create_counter(
         RATE_LIMIT_METRIC,
         unit="{request}",
@@ -189,6 +221,7 @@ def build_meter_provider(
     reader=None,
     monitor: Optional[LoopLagMonitor] = None,
     limiter_getter: Optional[Callable[[], object]] = None,
+    circuits_getter: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ):
     """MeterProvider with the EVE gauges; OTLP HTTP every 15 s unless ``reader``.
 
@@ -208,5 +241,5 @@ def build_meter_provider(
             OTLPMetricExporter(), export_interval_millis=EXPORT_INTERVAL_MILLIS
         )
     provider = MeterProvider(resource=resource, metric_readers=[reader])
-    register_instruments(provider, monitor, limiter_getter)
+    register_instruments(provider, monitor, limiter_getter, circuits_getter)
     return provider

@@ -14,7 +14,9 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.resources import Resource
 
 from src import observability
+from src.core.llm_health import EndpointHealth
 from src.observability.metrics import (
+    CIRCUIT_METRIC,
     IN_FLIGHT_METRIC,
     LOOP_LAG_METRIC,
     LoopLagMonitor,
@@ -128,6 +130,43 @@ async def test_in_flight_gauge_equals_held_slots():
     finally:
         provider.shutdown()
 
+
+def _circuits(reader):
+    return {
+        p.attributes["eve.llm.endpoint"]: p.value for p in _points(reader, CIRCUIT_METRIC)
+    }
+
+class _RateLimited(Exception):
+    status_code = 429
+
+def test_circuit_gauge_follows_the_breaker():
+    now = [1000.0]
+    health = EndpointHealth(30, clock=lambda: now[0], wall_clock=lambda: now[0])
+    reader = InMemoryMetricReader()
+    provider = build_meter_provider(RESOURCE, reader=reader, circuits_getter=health.snapshot)
+    try:
+        assert _circuits(reader) == {}  # nothing has failed yet
+        health.record_failure("eve_jsc", RuntimeError("down"))
+        health.record_failure("jsc_large", _RateLimited())
+        assert _circuits(reader) == {"eve_jsc": 1, "jsc_large": 1}
+        health.record_success("eve_jsc")
+        assert _circuits(reader) == {"eve_jsc": 0, "jsc_large": 1}
+        now[0] += 86_400  # past the longest window
+        assert _circuits(reader) == {"eve_jsc": 0, "jsc_large": 0}
+    finally:
+        provider.shutdown()
+
+def test_circuit_gauge_never_builds_a_manager(monkeypatch):
+    from src.services import generate_answer
+
+    monkeypatch.setattr(generate_answer, "_shared_llm_manager", None)
+    reader = InMemoryMetricReader()
+    provider = build_meter_provider(RESOURCE, reader=reader)
+    try:
+        assert _circuits(reader) == {}
+        assert generate_answer._shared_llm_manager is None
+    finally:
+        provider.shutdown()
 
 async def test_shutdown_flushes_and_never_raises(clean_state, caplog):
     reader = InMemoryMetricReader()

@@ -19,8 +19,9 @@ exporter itself travels there and URLs carry keys), not openai (LangChain
 covers LLM calls), not FastAPIInstrumentor (misses the /v1 and /mcp
 dispatchers and would double the server span), not FastAPI's native
 telemetry (``create_app`` switches it off: it would add a second exporter to
-these providers and a second server span). Metrics: two gauges per
-worker, event loop lag and in-flight generations (:mod:`src.observability.metrics`);
+these providers and a second server span). Metrics: three gauges per
+worker, event loop lag, in-flight generations and open LLM circuits
+(:mod:`src.observability.metrics`);
 the lag probe starts with :func:`start_runtime_metrics` from the app lifespan.
 """
 
