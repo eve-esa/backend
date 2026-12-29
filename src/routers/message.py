@@ -76,7 +76,7 @@ from src.services.token_rate_limiter import (
     enforce_token_budget_or_raise,
     enforce_turn_budget_or_raise,
 )
-from src.observability.context import current_trace_id
+from src.observability.context import current_trace_id, note_feedback
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -1137,6 +1137,11 @@ async def update_message(
             message.hallucination["was_copied"] = request.hallucination_was_copied
 
         await message.save()
+        note_feedback(
+            message,
+            thumbs=request.feedback,
+            hallucination=request.hallucination_feedback,
+        )
         # Off by default; without a trace_id there is nothing to attach to.
         schedule_feedback_scores(message)
 

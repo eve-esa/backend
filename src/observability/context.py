@@ -458,6 +458,29 @@ def add_span_event(span: Any, name: str, attributes: Optional[Dict[str, Any]] = 
         pass
 
 
+def note_feedback(message: Any, *, thumbs: Any = None, hallucination: Any = None) -> None:
+    """Put a vote on the request span of the feedback route. Never raises.
+
+    ``eve.feedback.thumbs`` and ``eve.feedback.hallucination`` are ``positive``
+    or ``negative``, each only when this request carries it, with
+    ``eve.message_id`` and the endpoint that answered (``eve.llm.answered``).
+    The written reason is the user's text and stays in Mongo and Langfuse.
+    """
+    try:
+        span = trace.get_current_span()
+        if not span.is_recording() or (thumbs is None and hallucination is None):
+            return
+        metadata = getattr(message, "metadata", None) or {}
+        values = {
+            "eve.feedback.thumbs": getattr(thumbs, "value", thumbs),
+            "eve.feedback.hallucination": getattr(hallucination, "value", hallucination),
+            MESSAGE_ID: str(message.id),
+            "eve.llm.answered": (metadata.get("endpoint") or {}).get("answered"),
+        }
+        span.set_attributes({k: v for k, v in values.items() if v is not None})
+    except Exception:  # pragma: no cover - defensive
+        pass
+
 # ─── kind events ──────────────────────────────────────────────────────────────
 
 
