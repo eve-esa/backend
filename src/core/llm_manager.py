@@ -1040,6 +1040,10 @@ class LLMManager:
         """Per-endpoint circuit state, for operational readouts."""
         return self._health.snapshot()
 
+    def skipped_endpoints(self) -> Dict[str, bool]:
+        """Whether the fleet skips each endpoint now. Read only, for the metrics gauge."""
+        return self._health.open_endpoints(_KNOWN_LLM_TYPES)
+
     def get_model(self) -> ChatOpenAI:
         """Public accessor for the primary ChatOpenAI client with fallback to Fallback."""
         try:

@@ -22,6 +22,7 @@ from src.observability.metrics import (
     LoopLagMonitor,
     build_meter_provider,
 )
+from tests.test_llm_health import _Clock, _FakeRedis
 from src.services.load_shedding import GenerationLimiter
 
 pytestmark = pytest.mark.no_db
@@ -136,25 +137,91 @@ def _circuits(reader):
         p.attributes["eve.llm.endpoint"]: p.value for p in _points(reader, CIRCUIT_METRIC)
     }
 
+
 class _RateLimited(Exception):
     status_code = 429
 
-def test_circuit_gauge_follows_the_breaker():
-    now = [1000.0]
-    health = EndpointHealth(30, clock=lambda: now[0], wall_clock=lambda: now[0])
-    reader = InMemoryMetricReader()
-    provider = build_meter_provider(RESOURCE, reader=reader, circuits_getter=health.snapshot)
-    try:
-        assert _circuits(reader) == {}  # nothing has failed yet
-        health.record_failure("eve_jsc", RuntimeError("down"))
-        health.record_failure("jsc_large", _RateLimited())
-        assert _circuits(reader) == {"eve_jsc": 1, "jsc_large": 1}
-        health.record_success("eve_jsc")
-        assert _circuits(reader) == {"eve_jsc": 0, "jsc_large": 1}
-        now[0] += 86_400  # past the longest window
-        assert _circuits(reader) == {"eve_jsc": 0, "jsc_large": 0}
-    finally:
+_ENDPOINTS = ("eve_jsc", "jsc_large", "fallback")
+
+@pytest.fixture
+def circuit_reader():
+    """``read(health)``: the gauge values a worker with that breaker exports."""
+    providers = []
+
+    def attach(health):
+        reader = InMemoryMetricReader()
+        providers.append(
+            build_meter_provider(
+                RESOURCE,
+                reader=reader,
+                circuits_getter=lambda: health.open_endpoints(_ENDPOINTS),
+            )
+        )
+        return lambda: _circuits(reader)
+
+    yield attach
+    for provider in providers:
         provider.shutdown()
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_circuit_gauge_follows_the_breaker(circuit_reader, shared):
+    clock = _Clock()
+    store = _FakeRedis(clock) if shared else None
+    health = EndpointHealth(30, clock=clock, wall_clock=clock, redis_client=store)
+    read = circuit_reader(health)
+    assert read() == {}  # nothing has failed yet
+    health.record_failure("eve_jsc", RuntimeError("down"))
+    health.record_failure("jsc_large", _RateLimited())
+    assert read() == {"eve_jsc": 1, "jsc_large": 1}
+    health.record_success("eve_jsc")
+    assert read() == {"eve_jsc": 0, "jsc_large": 1}
+    clock.now += 86_400  # past the longest window
+    assert read() == {"eve_jsc": 0, "jsc_large": 0}
+
+def test_circuit_gauge_reads_the_fleet_and_takes_no_lease(circuit_reader):
+    clock = _Clock()
+    store = _FakeRedis(clock)
+
+    def worker():
+        return EndpointHealth(
+            30, clock=clock, wall_clock=clock, redis_client=store, probe_s=20, refresh_s=0
+        )
+
+    first, second = worker(), worker()
+    first.record_failure("eve_jsc", RuntimeError("down"))
+    # Another worker, also one started after the failure, reports it.
+    read_first, read_second = circuit_reader(first), circuit_reader(second)
+    assert read_first() == read_second() == {"eve_jsc": 1}
+
+    clock.now += 31  # half-open: nobody probes yet, the next turn may
+    store.calls.clear()
+    assert read_second() == {"eve_jsc": 0}
+    assert store.calls == ["mget"]  # read only: the probe is still free
+    assert not first.is_open("eve_jsc")  # takes it
+    assert read_first() == read_second() == {"eve_jsc": 1}  # the others wait for it
+
+    first.record_success("eve_jsc")
+    assert read_first() == read_second() == {"eve_jsc": 0}
+
+def test_circuit_gauge_uses_local_state_while_the_store_is_down(circuit_reader):
+    clock = _Clock()
+    store = _FakeRedis(clock)
+    health = EndpointHealth(30, clock=clock, wall_clock=clock, redis_client=store)
+    read = circuit_reader(health)
+    store.down = True
+    health.record_failure("eve_jsc", RuntimeError("down"))
+    assert read() == {"eve_jsc": 1}
+    clock.now += 31
+    assert read() == {"eve_jsc": 0}
+
+def test_the_manager_reads_every_endpoint():
+    from src.core.llm_manager import LLMManager
+
+    manager = LLMManager(health=EndpointHealth(30))
+    manager._health.record_failure("fallback", RuntimeError("down"))
+    verdicts = manager.skipped_endpoints()
+    assert {"main", "eve_jsc", "jsc_large"} <= set(verdicts)
+    assert [name for name, is_open in verdicts.items() if is_open] == ["fallback"]
 
 def test_circuit_gauge_never_builds_a_manager(monkeypatch):
     from src.services import generate_answer
@@ -167,6 +234,7 @@ def test_circuit_gauge_never_builds_a_manager(monkeypatch):
         assert generate_answer._shared_llm_manager is None
     finally:
         provider.shutdown()
+
 
 async def test_shutdown_flushes_and_never_raises(clean_state, caplog):
     reader = InMemoryMetricReader()
