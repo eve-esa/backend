@@ -76,7 +76,7 @@ from src.services.token_rate_limiter import (
     enforce_token_budget_or_raise,
     enforce_turn_budget_or_raise,
 )
-from src.observability.context import current_trace_id
+from src.observability.context import current_trace_id, log_turn_latencies
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -790,6 +790,7 @@ async def create_message(
             )
         message.metadata = existing_metadata
         await message.save()
+        log_turn_latencies(message.id, latencies, documents_data)
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -958,6 +959,7 @@ async def retry(
             message.metadata = existing_metadata
             await message.save()
             generation_persisted = True
+            log_turn_latencies(message.id, latencies, documents)
             if empty_answer:
                 # Persisted above; the caller gets the failed retry's shape.
                 raise _empty_answer_http_error()
@@ -1027,6 +1029,7 @@ async def retry(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
+        log_turn_latencies(message.id, latencies, documents_data)
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -2324,6 +2327,7 @@ async def create_agentic_message(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
+        log_turn_latencies(message.id, latencies, documents)
         if empty_answer:
             # Persisted above; an API client must not read it as a success.
             raise _empty_answer_http_error()
