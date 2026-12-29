@@ -8,6 +8,7 @@ from src.core.llm_health import EndpointHealth
 from src.core.llm_manager import LLMManager
 from src.services import model_health
 from src.utils import jsc_reranker
+from tests.test_llm_health import _Clock, _FakeRedis
 
 pytestmark = pytest.mark.no_db
 
@@ -333,7 +334,7 @@ async def test_retrieval_models_are_logged_but_never_stored(monkeypatch, caplog)
 
     _mock_http(monkeypatch, handler)
     db = _Db()
-    await model_health.tick(db)
+    await model_health.tick(db, EndpointHealth(120))
 
     assert set(db[model_health.STATUS_COLLECTION].docs) == {"eve_jsc", "jsc_large"}
     assert len(db[model_health.CHECKS_COLLECTION].rows) == 2
@@ -353,48 +354,123 @@ async def test_retrieval_models_are_logged_but_never_stored(monkeypatch, caplog)
     assert getattr(lines["jsc_reranker"], "http.response.status_code") == 503
 
 
-async def test_retrieval_probes_wait_for_a_rate_limit_window(monkeypatch):
-    _retrieval_models(monkeypatch)
+def _chat_rows(*status_codes):
+    return [
+        model_health._row(llm_type, "alias", NOW, ok=code == 200, status_code=code)
+        for llm_type, code in zip(("eve_jsc", "jsc_large"), status_codes)
+    ]
+
+def _answers(monkeypatch, **by_endpoint):
+    """Answer /embeddings and /rerank with the given responses; returns the calls made."""
     calls = []
+    good = {
+        "embeddings": httpx.Response(200, json={"data": [{"embedding": [0.1]}]}),
+        "rerank": httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.5}]}),
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(request.url.path)
-        return httpx.Response(200, json={"data": [], "results": []})
+        endpoint = request.url.path.rsplit("/", 1)[1]
+        calls.append(endpoint)
+        return {**good, **by_endpoint}[endpoint]
 
     _mock_http(monkeypatch, handler)
+    return calls
+
+async def test_retrieval_probes_wait_for_a_rate_limit_window(monkeypatch):
+    _retrieval_models(monkeypatch)
+    calls = _answers(monkeypatch)
     health = EndpointHealth(120)
     health.record_rate_limit("jsc_large", "60")
-    assert await model_health.probe_reported(health) == []
+    assert await model_health.probe_reported(health, _chat_rows(200, 200)) == []
 
     jsc_reranker.note_rate_limited("20")
-    assert await model_health.probe_reported() == []
+    assert await model_health.probe_reported(EndpointHealth(120), _chat_rows(200, 200)) == []
     assert calls == []
 
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [],
+        _chat_rows(200),  # the other chat probe was refused or throttled
+        _chat_rows(None, None),  # no HTTP answer: nothing known about the key
+    ],
+)
+async def test_retrieval_probes_need_the_chat_probes_to_clear_the_key(monkeypatch, rows):
+    _retrieval_models(monkeypatch)
+    calls = _answers(monkeypatch)
+    assert await model_health.probe_reported(EndpointHealth(120), rows) == []
+    assert calls == []
+
+async def test_a_down_chat_model_does_not_stop_the_retrieval_probes(monkeypatch):
+    _retrieval_models(monkeypatch)
+    calls = _answers(monkeypatch)
+    rows = await model_health.probe_reported(EndpointHealth(120), _chat_rows(503, None))
+    assert [row["ok"] for row in rows] == [True, True]
+    assert calls == ["embeddings", "rerank"]
+
+async def test_retrieval_probes_need_a_breaker_to_remember_a_throttle(monkeypatch):
+    _retrieval_models(monkeypatch)
+    calls = _answers(monkeypatch)
+    assert await model_health.probe_reported(None, _chat_rows(200, 200)) == []
+    assert calls == []
+
+@pytest.mark.parametrize(
+    "throttle",
+    [
+        httpx.Response(429, headers={"Retry-After": "20"}),
+        httpx.Response(200, text="slow down", headers={"content-type": "text/plain"}),
+    ],
+)
+async def test_a_throttled_embedder_ends_the_round_for_every_worker(monkeypatch, throttle):
+    _retrieval_models(monkeypatch)
+    calls = _answers(monkeypatch, embeddings=throttle)
+    clock = _Clock()
+    store = _FakeRedis(clock)
+    first = EndpointHealth(120, clock=clock, wall_clock=clock, redis_client=store)
+    assert await model_health.probe_reported(first, _chat_rows(200, 200)) == []
+    assert calls == ["embeddings"]
+
+    other_worker = EndpointHealth(120, clock=clock, wall_clock=clock, redis_client=store)
+    assert await model_health.probe_reported(other_worker, _chat_rows(200, 200)) == []
+    assert calls == ["embeddings"]
+    # Report only: the chat models stay available.
+    assert not other_worker.is_open("eve_jsc")
+
+async def test_an_answer_after_the_window_closes_it(monkeypatch):
+    _retrieval_models(monkeypatch)
+    _answers(monkeypatch)
+    now = [1000.0]
+    health = EndpointHealth(120, clock=lambda: now[0], wall_clock=lambda: now[0])
+    health.record_rate_limit("jsc_embedding", "60")
+    now[0] += 61
+    rows = await model_health.probe_reported(health, _chat_rows(200, 200))
+    assert [row["llm_type"] for row in rows] == ["jsc_embedding", "jsc_reranker"]
+    assert "jsc_embedding" not in health.snapshot()
 
 async def test_a_429_from_the_reranker_opens_its_backoff(monkeypatch):
     _retrieval_models(monkeypatch)
     monkeypatch.setattr("src.config.JSC_EMBEDDING_API_KEY", "")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, headers={"Retry-After": "20"})
-
-    _mock_http(monkeypatch, handler)
-    assert await model_health.probe_reported() == []
+    _answers(monkeypatch, rerank=httpx.Response(429, headers={"Retry-After": "20"}))
+    health = EndpointHealth(120)
+    assert await model_health.probe_reported(health, _chat_rows(200, 200)) == []
     assert jsc_reranker.backoff_remaining() > 0
+    assert health.is_rate_limited("jsc_reranker")
 
-
-async def test_a_retrieval_answer_without_its_field_is_down(monkeypatch):
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {"embeddings": httpx.Response(200, json={"results": []})},
+        {"embeddings": httpx.Response(200, json={"data": []})},
+        {"rerank": httpx.Response(200, json={"results": [{"index": 0}]})},
+    ],
+)
+async def test_a_retrieval_answer_the_client_cannot_read_is_down(monkeypatch, answers):
     _retrieval_models(monkeypatch)
-    monkeypatch.setattr("src.config.JSC_RERANKER_API_KEY", "")
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"results": []})
-
-    _mock_http(monkeypatch, handler)
-    (row,) = await model_health.probe_reported()
-    assert row["llm_type"] == "jsc_embedding"
-    assert not row["ok"] and row["error"] == "unexpected response shape"
-
+    _answers(monkeypatch, **answers)
+    rows = await model_health.probe_reported(EndpointHealth(120), _chat_rows(200, 200))
+    (down,) = [row for row in rows if not row["ok"]]
+    assert down["llm_type"] == ("jsc_embedding" if "embeddings" in answers else "jsc_reranker")
+    assert down["error"] == "unexpected response shape"
 
 async def test_a_probe_without_a_status_code_omits_it(caplog):
     caplog.set_level("INFO", logger="src.services.model_health")

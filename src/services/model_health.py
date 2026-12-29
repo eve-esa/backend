@@ -28,8 +28,10 @@ The same tick also probes the Blablador retrieval models, the embedder
 (``POST /embeddings``) and the reranker (``POST /rerank``), with their own
 keys. Report only: their result is a ``model_health.probe`` log line for the
 dashboards, never a ``model_status`` row, so chain resolution and ``/models``
-never act on it. Blablador rate-limits per key, so they are skipped while a
-chat model or the reranker is in a rate limit window.
+never act on it. Blablador rate-limits per key and lengthens a block for every
+request it receives during it, so they go out only when this tick's chat probes
+all got a verdict, one at a time, and stop at the first throttled answer. That
+answer opens a window of its own in the breaker, shared by every worker.
 """
 
 from __future__ import annotations
@@ -298,16 +300,48 @@ async def probe_models(health: Any = None) -> List[Dict[str, Any]]:
     return [row for row in rows if row is not None]
 
 
-def _blablador_rate_limited(health: Any) -> bool:
-    if jsc_reranker.backoff_remaining() > 0:
-        return True
-    return health is not None and any(health.is_rate_limited(t) for t in monitored_models())
+def _key_is_clear(rows: List[Dict[str, Any]]) -> bool:
+    """True when this tick's chat probes show that Blablador is not throttling us.
 
+    Every environment shares the key but not the breaker store, so a window
+    opened elsewhere is invisible here. The chat probes are the test: each one
+    got a verdict (a refused or throttled one gives no row) and at least one
+    verdict is an HTTP response.
+    """
+    return len(rows) == len(monitored_models()) and any(
+        row["status_code"] is not None for row in rows
+    )
+
+def _chat_rate_limited(health: Any) -> bool:
+    return jsc_reranker.backoff_remaining() > 0 or any(
+        health.is_rate_limited(llm_type) for llm_type in monitored_models()
+    )
+
+def _retrieval_answer_ok(endpoint: str, body: Any) -> bool:
+    """The fields the embedding and rerank clients read, for the one input sent."""
+    field = "data" if endpoint == "embeddings" else "results"
+    items = body.get(field) if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+        return False
+    if endpoint == "embeddings":
+        vector = items[0].get("embedding")
+        return isinstance(vector, list) and bool(vector)
+    return "index" in items[0] and isinstance(items[0].get("relevance_score"), (int, float))
 
 async def _probe_reported(
-    client: httpx.AsyncClient, llm_type: str, endpoint: str, model_name: str, key: str
+    client: httpx.AsyncClient,
+    llm_type: str,
+    endpoint: str,
+    model_name: str,
+    key: str,
+    health: Any,
 ) -> Optional[Dict[str, Any]]:
+    """One retrieval probe, or None when Blablador throttles it or its window is open."""
     started = datetime.now(timezone.utc)
+    try:
+        permit = health.admit(llm_type)
+    except EndpointRateLimited:
+        return None
     if endpoint == "embeddings":
         payload: Dict[str, Any] = {"model": model_name, "input": "ping"}
     else:
@@ -323,26 +357,27 @@ async def _probe_reported(
         latency = int(round((time.monotonic() - t0) * 1000))
         return _row(llm_type, model_name, started, latency_ms=latency, error=_sanitize(exc))
     latency = int(round((time.monotonic() - t0) * 1000))
-    if response.status_code == 429:
-        if endpoint == "rerank":
-            jsc_reranker.note_rate_limited(response.headers.get("retry-after"))
-        logger.warning("Model health: %s rate limited, no result", llm_type)
-        return None
     content_type = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
-    if response.is_success and content_type == "text/plain":
-        logger.warning("Model health: %s throttled (200 text/plain), no result", llm_type)
+    if response.status_code == 429 or (response.is_success and content_type == "text/plain"):
+        # Shared, so the worker that wins the next tick keeps out too.
+        retry_after = response.headers.get("retry-after")
+        health.record_rate_limit(llm_type, retry_after)
+        if endpoint == "rerank":
+            jsc_reranker.note_rate_limited(retry_after)
+        logger.warning(
+            "Model health: %s throttled (HTTP %d), no result", llm_type, response.status_code
+        )
         return None
     ok = False
     error = f"HTTP {response.status_code}"
     if response.is_success:
         try:
-            body = response.json()
-            # The fields the embedding and rerank clients read.
-            field = "data" if endpoint == "embeddings" else "results"
-            ok = isinstance(body, dict) and isinstance(body.get(field), list)
+            ok = _retrieval_answer_ok(endpoint, response.json())
             error = "" if ok else "unexpected response shape"
         except ValueError:
             error = "response is not JSON"
+    if ok and permit.probe:
+        health.close_rate_limit_window(llm_type, permit.started_at)
     return _row(
         llm_type,
         model_name,
@@ -353,22 +388,27 @@ async def _probe_reported(
         error=error,
     )
 
+async def probe_reported(health: Any, chat_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Probe the retrieval models, only while nothing says the key is throttled.
 
-async def probe_reported(health: Any = None) -> List[Dict[str, Any]]:
-    """Probe every retrieval model once, unless Blablador is rate limiting the key."""
+    *chat_rows* are this tick's :func:`probe_models` rows. One model at a time:
+    the first throttled one ends the round. Without a breaker (*health* None)
+    a throttle could not be remembered, so nothing is sent.
+    """
     models = reported_models()
-    if not (config.EVE_JSC_BASE_URL and models) or _blablador_rate_limited(health):
+    if health is None or not (config.EVE_JSC_BASE_URL and models and _key_is_clear(chat_rows)):
         return []
+    rows: List[Dict[str, Any]] = []
     timeout = httpx.Timeout(config.MODEL_HEALTH_TIMEOUT_S)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        rows = await asyncio.gather(
-            *[
-                _probe_reported(client, llm_type, endpoint, name, key)
-                for llm_type, (endpoint, name, key) in models.items()
-            ]
-        )
-    return [row for row in rows if row is not None]
-
+        for llm_type, (endpoint, name, key) in models.items():
+            if _chat_rate_limited(health):
+                break
+            row = await _probe_reported(client, llm_type, endpoint, name, key, health)
+            if row is None:
+                break
+            rows.append(row)
+    return rows
 
 async def claim_probe(db: Any, now: Optional[datetime] = None) -> bool:
     """Take the deployment-wide probe lease. True for exactly one worker per interval."""
@@ -481,8 +521,7 @@ async def tick(db: Any, health: Any = None) -> None:
     if await claim_probe(db):
         rows = await probe_models(health)
         await store(db, rows)
-        # After the chat probes: a 429 they got closes the key for these too.
-        reported = await probe_reported(health)
+        reported = await probe_reported(health, rows)
         for row in reported:
             _log_probe(row)
         for row in rows + reported:
