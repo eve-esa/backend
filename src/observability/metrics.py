@@ -18,12 +18,15 @@ Three observable gauges, all read on the exporter thread at each collection:
   endpoint that never failed here has no series. A circuit another worker
   opened shows on that worker, so read the maximum over the workers.
 
-One counter, added to on the request path:
+Two counters, added to on the request path:
 
 - ``eve.rate_limit.decisions``: one per request rate limit decision
   (:mod:`src.services.request_rate_limiter`), with ``class``, ``decision``
   (allowed, limited, skipped_store_down), ``mode`` and ``subject_kind``. No
   user, key or address ever goes into an attribute.
+- ``eve.llm.cost``: US dollars per priced model call, the ``cost_nano_usd`` of
+  its ``llm_usage`` row, by ``eve.llm.endpoint`` and ``purpose``. A call with
+  no price adds nothing, so a self-hosted model never shows as free.
 """
 
 import asyncio
@@ -40,6 +43,7 @@ LOOP_LAG_METRIC = "eve.event_loop.lag_seconds"
 IN_FLIGHT_METRIC = "eve.generations.in_flight"
 CIRCUIT_METRIC = "eve.llm.circuit_open"
 RATE_LIMIT_METRIC = "eve.rate_limit.decisions"
+COST_METRIC = "eve.llm.cost"
 EXPORT_INTERVAL_MILLIS = 15_000
 # The probe sleeps this long and records how late it woke. Short on purpose: a
 # block only shows when it covers a wake-up, so a 1 s probe would miss most
@@ -117,8 +121,9 @@ def get_loop_lag_monitor() -> LoopLagMonitor:
     return _monitor
 
 
-# Set by register_instruments; None while metrics are off, so recording is a no-op.
+# Both set by register_instruments; None while metrics are off, so recording is a no-op.
 _rate_limit_counter = None
+_cost_counter = None
 
 
 def record_rate_limit_decision(
@@ -142,6 +147,19 @@ def record_rate_limit_decision(
         logger.debug("rate limit counter add failed", exc_info=True)
 
 
+def record_llm_cost(endpoint: Optional[str], purpose: str, cost_nano_usd: int) -> None:
+    """Add one model call's cost. No-op when unpriced or metrics are off; never raises."""
+    counter = _cost_counter
+    if counter is None or not cost_nano_usd or cost_nano_usd < 0:
+        return
+    try:
+        counter.add(
+            cost_nano_usd / 1e9,
+            {"eve.llm.endpoint": endpoint or "unknown", "purpose": purpose},
+        )
+    except Exception:  # noqa: BLE001 - a metric must never fail a request
+        logger.debug("llm cost counter add failed", exc_info=True)
+
 def _default_limiter():
     from src.services.load_shedding import get_generation_limiter
 
@@ -163,8 +181,8 @@ def register_instruments(
     limiter_getter: Optional[Callable[[], object]] = None,
     circuits_getter: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
 ) -> None:
-    """Create the gauges and the counter on ``meter_provider``. Tests pass their own sources."""
-    global _rate_limit_counter
+    """Create the gauges and the counters on ``meter_provider``. Tests pass their own sources."""
+    global _rate_limit_counter, _cost_counter
     from opentelemetry.metrics import CallbackOptions, Observation
 
     monitor = monitor or _monitor
@@ -213,6 +231,11 @@ def register_instruments(
         RATE_LIMIT_METRIC,
         unit="{request}",
         description="Request rate limit decisions by class, decision, mode and subject kind",
+    )
+    _cost_counter = meter.create_counter(
+        COST_METRIC,
+        unit="{USD}",
+        description="Cost of priced model calls by endpoint and purpose",
     )
 
 

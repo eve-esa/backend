@@ -15,8 +15,10 @@ from opentelemetry.sdk.resources import Resource
 
 from src import observability
 from src.core.llm_health import EndpointHealth
+from src.observability import metrics
 from src.observability.metrics import (
     CIRCUIT_METRIC,
+    COST_METRIC,
     IN_FLIGHT_METRIC,
     LOOP_LAG_METRIC,
     LoopLagMonitor,
@@ -165,6 +167,41 @@ def test_circuit_gauge_never_builds_a_manager(monkeypatch):
     try:
         assert _circuits(reader) == {}
         assert generate_answer._shared_llm_manager is None
+    finally:
+        provider.shutdown()
+
+async def test_cost_counter_adds_each_priced_row(monkeypatch):
+    from src.services import llm_usage
+
+    async def insert(row, charge=False):
+        return None
+
+    monkeypatch.setattr(llm_usage, "_insert", insert)
+    monkeypatch.setattr(metrics, "_cost_counter", None)
+    monkeypatch.setattr(metrics, "_rate_limit_counter", None)
+
+    def write(endpoint, purpose, cost):
+        llm_usage.write_row(
+            llm_usage.usage_row(
+                timestamp=None, purpose=purpose, endpoint=endpoint, status="ok",
+                response=None, user_id="someone", cost_nano_usd=cost,
+            )
+        )
+
+    write("fallback", "agent_step", 5_000_000)  # metrics off: nothing to add to
+    reader = InMemoryMetricReader()
+    provider = build_meter_provider(RESOURCE, reader=reader, circuits_getter=dict)
+    try:
+        write("fallback", "agent_step", 1_500_000)
+        write("fallback", "agent_step", 500_000)
+        write("fallback", "gateway", 1_000_000)
+        write("custom", "agent_step", 0)  # no price: not reported as free
+        points = {tuple(sorted(p.attributes.items())): p.value for p in _points(reader, COST_METRIC)}
+        assert points == {
+            (("eve.llm.endpoint", "fallback"), ("purpose", "agent_step")): pytest.approx(0.002),
+            (("eve.llm.endpoint", "fallback"), ("purpose", "gateway")): pytest.approx(0.001),
+        }
+        await llm_usage.drain()
     finally:
         provider.shutdown()
 
