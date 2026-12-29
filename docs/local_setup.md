@@ -98,13 +98,13 @@ The API and interactive docs should now be available at:
 
 - `http://localhost:8000/docs`
 
-To run the test suite, give the free tier a token budget, otherwise the rate limit tests fail and reach the real model:
+To run the test suite:
 
 ```bash
-FREE_TOKENS=100 FREE_PERIOD_MONTHS=1 pytest -m "not e2e"
+pytest -m "not e2e"
 ```
 
-In the Docker setup: `docker compose exec -T -e FREE_TOKENS=100 -e FREE_PERIOD_MONTHS=1 backend pytest -m "not e2e"`.
+In the Docker setup: `docker compose exec -T backend pytest -m "not e2e"`. The budget tests set their own plans, so no budget variable is needed.
 
 ---
 
@@ -173,9 +173,6 @@ REDIS_URL=redis://127.0.0.1:6379/0
 
 APP_ENVIRONMENT=dev
 
-# Test gate only: a token budget for the free tier
-# FREE_TOKENS=100
-# FREE_PERIOD_MONTHS=1
 ```
 
 | Variable | Required | Description / Default |
@@ -263,9 +260,10 @@ APP_ENVIRONMENT=dev
 | `API_KEY_CREATE_MAX_PER_HOUR` | No | Rolling-hour cap on key creations per user (default `30`); `0` disables the throttle. |
 | `FEATURE_BUG_REPORT_RATE_LIMIT` | No | Bug report rate limit (default `true`). `false` or `0` lets `POST /bug-reports` take any number of reports and ignores `BUG_REPORT_MAX_PER_HOUR`; local compose and dev set it to `false`. |
 | `BUG_REPORT_MAX_PER_HOUR` | No | Rolling-hour cap on bug reports per user while `FEATURE_BUG_REPORT_RATE_LIMIT` is on (default `5`); `0` or negative means unlimited. |
-| `FREE_TOKENS` / `FREE_PERIOD_MONTHS` | No | Token budget and period of the free tier, overriding `config.yaml`. The test gate sets `100` and `1`. |
 | `FEATURE_STORAGE_QUOTA` | No | `true` refuses a write that would pass the user's storage cap and sends the `storage_quota_exceeded` notice. Default off. Counting stays on either way. See [Storage quota](storage-quota.md). |
-| `FREE_STORAGE_GB` / `PRO_STORAGE_GB` / `PRO_PLUS_STORAGE_GB` / `ULTRA_STORAGE_GB` | No | Cap for that plan, in GiB (1024^3). Unset, `0`, or a bad value means no cap. `unlimited` is never capped. |
+| `FREE_STORAGE_GB` / `PRO_STORAGE_GB` / `PRO_PLUS_STORAGE_GB` / `ULTRA_STORAGE_GB` | No | Read once, to seed `limits.storage_gb` when the `plans` collection is empty. After that, edit the plan row. |
+| `PLANS_REFRESH_SECONDS` | No | How often each worker reloads the `plans` rows (default `60`). |
+| `MODEL_PRICES_REFRESH_SECONDS` | No | How often each worker refreshes model prices from OpenRouter (default `21600`). |
 
 ---
 

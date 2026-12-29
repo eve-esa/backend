@@ -6,6 +6,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    field_validator,
     model_validator,
 )
 
@@ -17,6 +18,9 @@ from src.constants import (
     DEFAULT_SCORE_THRESHOLD,
     DEFAULT_TEMPERATURE,
 )
+
+# The client stops waiting for a parse after 65 minutes (frontend MAX_WAIT_MS).
+MAX_DOCUMENT_WAIT_SECONDS = 65 * 60
 
 
 class GenerationRequest(BaseModel):
@@ -49,6 +53,15 @@ class GenerationRequest(BaseModel):
     public_mcp_servers: List[str] = Field(
         default_factory=list,
         description="List of MCP server names to attach as tools for the agentic pipeline",
+    )
+    auto_select: bool = Field(
+        default=False,
+        description=(
+            "Let the agent pick: attach every enabled MCP server and skill the "
+            "user may use. public_mcp_servers and skills are ignored when this "
+            "is true; a server whose required user credentials are not saved "
+            "yet is left out"
+        ),
     )
     skills: List[str] = Field(
         default_factory=list,
@@ -86,6 +99,28 @@ class GenerationRequest(BaseModel):
             "User-owned custom model ID. When set, overrides llm_type for agentic generation."
         ),
     )
+    document_wait_seconds: float = Field(
+        default=0.0,
+        description=(
+            "Seconds the client held the turn before this request, uploading "
+            "and parsing the documents sent with it. Added to the stored turn "
+            "time (metadata.latencies), so a reload shows the time the user "
+            "waited. Negative values count as 0, longer ones as "
+            "MAX_DOCUMENT_WAIT_SECONDS."
+        ),
+    )
+
+    @field_validator("document_wait_seconds", mode="before")
+    @classmethod
+    def clamp_document_wait(cls, value: Any) -> float:
+        # Display only: a bad value must never cost the turn a 422.
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if seconds != seconds:  # NaN
+            return 0.0
+        return min(max(seconds, 0.0), MAX_DOCUMENT_WAIT_SECONDS)
 
     @model_validator(mode="after")
     def validate_year_ranges(self) -> "GenerationRequest":

@@ -718,7 +718,6 @@ async def _route_turn(graph, tools=()):
             stack.enter_context(patch(target, MagicMock(return_value=cm)))
         stack.enter_context(patch("src.routers.message.get_stream_bus", MagicMock(return_value=bus)))
         stack.enter_context(patch(f"{_RUNNER}.get_stream_bus", MagicMock(return_value=bus)))
-        stack.enter_context(patch.object(runner_module.User, "find_by_id", AsyncMock(return_value=None)))
         stack.enter_context(patch.object(runner_module.Message, "find_by_id", AsyncMock(return_value=None)))
         stack.enter_context(patch(f"{_RUNNER}.persist_runner_cancel", AsyncMock()))
         cancel_event = cm.create("m1")

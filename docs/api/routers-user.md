@@ -63,10 +63,12 @@ print(resp.json())
 
 ### Explanation
 
-Returns token budget and usage information for the current user.
+Returns the share of the current user's plan budget used this period.
 
 ### Notes
 
+- Only ratios and the period: `unlimited`, `rate_limit_group`, `used_ratio`, `remaining_ratio`, `period_start`, `period_end`. No money and no token counts.
+- `used_tokens`, `max_tokens` and `remaining_tokens` are deprecated and always `null`.
 - Useful for client-side quota indicators.
 
 ## Update current user
@@ -115,6 +117,9 @@ curl walkthrough live in [API keys](api-keys.md); this page only links the endpo
 
 - `POST /users/api-keys`: create a key. Body optional, every field optional.
 - `GET /users/api-keys[?include_revoked=true]`: list this user's keys.
+- `GET /users/api-keys/usage`: requests and tokens of the user's keys per key and type, per day and per model, for the budget period, the last 7 or 30 days or two dates, filtered by key and model.
+- `GET /users/api-keys/usage/log`: the calls made with the user's keys, one by one, filtered and paged.
+- `GET /users/api-keys/usage/log.csv`: the same calls as a CSV file.
 - `DELETE /users/api-keys/{id}`: revoke a key, cascading to its children.
 
 ## Full API reference

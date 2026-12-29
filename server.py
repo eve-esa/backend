@@ -13,6 +13,7 @@ from src.config import APP_VERSION, CORS_ALLOWED_ORIGINS, configure_logging
 from src import observability
 from src.database.indexes import ensure_indexes
 from src.database.mongo import async_mongo_manager
+from src.services.api_key_usage import CallFinishMiddleware
 from src.services.document_ingest import start_workers as start_ingest_workers
 from src.services.document_ingest import stop_workers as stop_ingest_workers
 from src.services.provider_catalog import (
@@ -24,6 +25,7 @@ from src.routers import (
     agui_router,
     artifact_router,
     bug_report_router,
+    citation_router,
     collection_router,
     conversation_router,
     custom_model_router,
@@ -35,6 +37,7 @@ from src.routers import (
     internal_notifications_router,
     mcp_server_router,
     skill_router,
+    subagent_router,
     migration_router,
     message_router,
     sandbox_router,
@@ -44,6 +47,7 @@ from src.routers.mcp_proxy import MCPProxyDispatcher, shutdown_mcp_proxy_lifespa
 from src.services import llm_usage
 from src.services.rerank import aclose_rerank_clients
 from src.services import model_health
+from src.services import model_prices, plans
 from src.services.account_notifications import mail_template_store
 from src.core.vector_store_manager import aclose_qdrant_read_clients
 from src.services.request_rate_limiter import (
@@ -93,9 +97,13 @@ def register_routers(app: FastAPI):
     # Bug reports from the chat
     app.include_router(bug_report_router, tags=["Bug Reports"])
 
+    # Citation metadata of a DOI, for Copy BibTeX
+    app.include_router(citation_router, tags=["Citations"])
+
     # MCP Servers
     app.include_router(mcp_server_router, tags=["MCP Servers"])
     app.include_router(skill_router, tags=["Skills"])
+    app.include_router(subagent_router, tags=["Subagents"])
 
     # Custom models
     app.include_router(custom_model_router, tags=["Custom Models"])
@@ -142,6 +150,7 @@ def create_app(debug=False, **kwargs):
         await async_mongo_manager.connect()
         await ensure_indexes()
         await ensure_provider_catalog_seeded()
+        await plans.ensure_plans_seeded()
         load_model_metadata()
         logging.info("Database connection established")
         observability.start_runtime_metrics()
@@ -165,6 +174,11 @@ def create_app(debug=False, **kwargs):
         except Exception:
             logging.exception("Model health check failed to start")
         try:
+            plans.start()
+            await model_prices.start()
+        except Exception:
+            logging.exception("Plan or price refresh failed to start")
+        try:
             # Waits for the first pack at most 5 s; mail uses the bundled copy until then.
             await mail_template_store.start()
         except Exception:
@@ -185,6 +199,11 @@ def create_app(debug=False, **kwargs):
                 await model_health.stop()
             except Exception:
                 logging.exception("Model health check shutdown failed")
+            try:
+                await plans.stop()
+                await model_prices.stop()
+            except Exception:
+                logging.exception("Plan or price refresh shutdown failed")
             try:
                 await stop_request_rate_limiter_warm_up(app.state.rate_limit_warm_up)
             except Exception as exc:
@@ -237,6 +256,8 @@ def create_app(debug=False, **kwargs):
     app = FastAPI(debug=debug, lifespan=lifespan, **kwargs)
     app.add_exception_handler(RequestValidationError, validation_error_without_input)
 
+    # Stamps the result and duration of a call made with an API key on its usage row.
+    app.add_middleware(CallFinishMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=CORS_ALLOWED_ORIGINS,

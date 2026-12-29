@@ -7,6 +7,7 @@ The route cases (disconnect reason, one cancel) are in ``test_agui_disconnect``.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import time
 from typing import Any, Dict, List
@@ -181,9 +182,16 @@ def test_closing_a_cut_100kb_array_is_fast():
     assert len(doc) > 100_000
     cut = doc[: len(doc) - 7]
 
-    started = time.perf_counter()
-    closed = close_json_prefix(cut)
-    elapsed = time.perf_counter() - started
+    # A full collection of the test-suite heap takes ~285 ms on a CI runner and
+    # can land in the window; it is not close_json_prefix's time.
+    gc.collect()
+    gc.disable()
+    try:
+        started = time.perf_counter()
+        closed = close_json_prefix(cut)
+        elapsed = time.perf_counter() - started
+    finally:
+        gc.enable()
 
     assert closed is not None
     assert json.loads(closed)[0] == {"id": 0, "name": "scene-0"}

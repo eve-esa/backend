@@ -26,9 +26,14 @@ async def test_get_current_user(async_client):
 
 
 @pytest.mark.asyncio
-async def test_get_my_token_usage(async_client):
+async def test_get_my_token_usage(async_client, monkeypatch):
+    """A percentage of the plan, never money and never tokens."""
+    from tests.utils.plans import plan, seed_spend, use_plans
+
+    use_plans(monkeypatch, plan("free", spend_usd=1e-7, is_default=True))
     user, token = await create_test_user_and_token()
     try:
+        await seed_spend(user, spent_nano_usd=25, total_nano_usd=900)
         response = await async_client.get(
             "/users/me/token-usage",
             headers={"Authorization": f"Bearer {token}"},
@@ -36,21 +41,16 @@ async def test_get_my_token_usage(async_client):
 
         assert response.status_code == 200
         body = response.json()
-        assert body["rate_limit_group"] == user.rate_limit_group.value
-        assert body["used_tokens"] == 0
-        if body["unlimited"]:
-            assert body["max_tokens"] is None
-            assert body["remaining_tokens"] is None
-            assert body["used_ratio"] is None
-            assert body["remaining_ratio"] is None
-        else:
-            assert isinstance(body["max_tokens"], int)
-            assert body["max_tokens"] > 0
-            assert body["remaining_tokens"] == body["max_tokens"]
-            assert body["used_ratio"] == 0.0
-            assert body["remaining_ratio"] == 1.0
+        assert body["rate_limit_group"] == user.rate_limit_group
+        assert body["unlimited"] is False
+        assert body["used_ratio"] == 0.25
+        assert body["remaining_ratio"] == 0.75
+        assert body["used_tokens"] is None
+        assert body["max_tokens"] is None
+        assert body["remaining_tokens"] is None
         assert body["period_start"] is not None
         assert body["period_end"] is not None
+        assert not any("spend" in key or "usd" in key for key in body)
     finally:
         await cleanup_models([user])
 
@@ -111,7 +111,7 @@ async def test_update_user_names_does_not_clobber_other_fields(async_client):
     user, token = await create_test_user_and_token()
     try:
         await User.get_collection().update_one(
-            {"_id": ObjectId(user.id)}, {"$inc": {"rate_limit_tokens_used": 42}}
+            {"_id": ObjectId(user.id)}, {"$inc": {"storage_bytes_used": 42}}
         )
 
         response = await async_client.patch(
@@ -122,7 +122,7 @@ async def test_update_user_names_does_not_clobber_other_fields(async_client):
         assert response.status_code == 200
 
         stored = await User.get_collection().find_one({"_id": ObjectId(user.id)})
-        assert stored["rate_limit_tokens_used"] == 42
+        assert stored["storage_bytes_used"] == 42
         assert stored["first_name"] == "Patched"
     finally:
         await cleanup_models([user])

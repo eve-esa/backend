@@ -23,6 +23,7 @@ from src.database.models.message import Message
 from src.routers import agui as agui_route
 from tests.agui.validator import validate_transcript
 from tests.utils.cleaner import cleanup_models
+from tests.utils.plans import seed_spend
 from tests.utils.utils import create_test_user_and_token
 
 TRACE = "4481c48c462beed158f2fe9a26f5b456"
@@ -210,10 +211,7 @@ async def test_foreign_conversation_answers_404(async_client, flag_on, runner, o
 
 async def test_spent_budget_answers_429_before_the_stream(async_client, flag_on, runner, owner):
     user, token, conversation = owner
-    user.rate_limit_tokens_used = 1000
-    user.rate_limit_period_start = datetime.now(timezone.utc) - timedelta(days=1)
-    user.rate_limit_period_end = datetime.now(timezone.utc) + timedelta(days=1)
-    await user.save()
+    await seed_spend(user, spent_nano_usd=10**12)  # far past any plan's cap
     fake = runner([f_status(), f_token("x"), f_final("x")])
 
     response = await post(async_client, conversation.id, token, run_input(conversation.id))

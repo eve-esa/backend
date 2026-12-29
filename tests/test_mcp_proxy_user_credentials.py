@@ -126,7 +126,7 @@ async def _call(
     principal = Principal(user_id, AUTH_TYPE_API_KEY, "key-1")
     hf = headers_for if headers_for is not None else AsyncMock(return_value=dict(_HEADERS))
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_collection", return_value=collection), patch(
         f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()
     ), patch(f"{_PROXY}.build_proxy_app", AsyncMock(return_value=proxy_app)), patch(
@@ -290,7 +290,7 @@ async def test_the_lookup_skips_soft_deleted_rows():
     principal = Principal(_USER_A, AUTH_TYPE_API_KEY, "key-1")
     scope = {"headers": [(b"authorization", f"Bearer {_TOKEN}".encode())]}
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_collection", return_value=collection), patch(
         f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()
     ), patch(f"{_PROXY}.build_proxy_app", AsyncMock(return_value=object())):
@@ -380,7 +380,7 @@ async def test_concurrent_calls_of_two_users_each_send_only_their_own_headers():
         }
         await MCPProxyDispatcher(main_app=None)(scope, receive, send)
 
-    with patch(f"{_PROXY}.resolve_principal_from_bearer_token", principal_for), patch(
+    with patch(f"{_PROXY}.resolve_toolkit_principal", principal_for), patch(
         f"{_PROXY}.get_collection", return_value=collection
     ), patch(f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()), patch(
         f"{_PROXY}.build_proxy_app", AsyncMock(return_value=proxy_app)

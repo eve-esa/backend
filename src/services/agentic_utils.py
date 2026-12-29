@@ -37,6 +37,7 @@ def is_agentic_generation_request(
         request.custom_model_id
         or request.agent
         or request.public_mcp_servers
+        or request.auto_select
         or request.skills
     ):
         return True

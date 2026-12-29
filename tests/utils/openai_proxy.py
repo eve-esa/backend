@@ -146,29 +146,10 @@ def json_handler(status: int, payload: dict):
 async def seed_active_window(
     user: User,
     *,
-    used_tokens: int,
+    spent_nano_usd: int = 0,
     period_months: int = 1,
 ) -> None:
-    """Give ``user`` an already-active, non-expired rate-limit window in Mongo.
+    """Give ``user`` a current budget period that has already spent ``spent_nano_usd``."""
+    from tests.utils.plans import seed_spend
 
-    Writing straight to the collection (bypassing ``consume_tokens_for_user``)
-    lets a test start a request already at, near, or over a cap without the
-    proxy's own ``_ensure_active_window`` rolling a fresh, empty window over
-    whatever the test just set.
-    """
-    now = datetime.now(timezone.utc)
-    period_start = now - timedelta(minutes=1)
-    period_end = now + timedelta(days=30 * period_months)
-    await User.get_collection().update_one(
-        {"_id": ObjectId(user.id)},
-        {
-            "$set": {
-                "rate_limit_period_start": period_start,
-                "rate_limit_period_end": period_end,
-                "rate_limit_tokens_used": used_tokens,
-            }
-        },
-    )
-    user.rate_limit_period_start = period_start
-    user.rate_limit_period_end = period_end
-    user.rate_limit_tokens_used = used_tokens
+    await seed_spend(user, spent_nano_usd=spent_nano_usd)

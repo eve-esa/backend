@@ -1,13 +1,14 @@
-"""Turns on the user's own model and the EVE token budget.
+"""Turns on the user's own model and the EVE model budget.
 
 The user pays their provider, so the budget neither blocks nor counts those
-turns. EVE's fallback model costs EVE tokens: its answer is charged, and it may
-not answer for a custom model once the budget is spent.
+turns: their model's calls are priced at 0 (``model_prices.FREE_ENDPOINTS``).
+EVE's fallback model costs EVE money: its calls are charged, and it may not
+answer for a custom model once the budget is spent.
 """
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -21,30 +22,21 @@ from src.services.agents.core.runner import (
     run_agentic_generation_to_bus,
 )
 from src.services.stream_bus import StreamBus
-from src.services.token_rate_limiter import turn_spends_budget
+from src.services.model_prices import call_cost_nano_usd
+from tests.utils.plans import SMALL_PRICES, plan, seed_spend, stored_spend, use_plans, use_prices
 from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
 
 _RUNNER = "src.services.agents.core.runner"
 _UNKNOWN_MODEL = "65a000000000000000000000"
-_SETTINGS = {
-    "enabled": True,
-    "default_group": "free",
-    "groups": {"free": {"max_tokens": 100, "period_months": 1}},
-}
 
 
 @pytest.fixture
 async def owner(monkeypatch):
     """A user with a conversation, a custom model and a spent budget."""
-    monkeypatch.setattr(
-        "src.services.token_rate_limiter._rate_limit_settings", lambda: _SETTINGS
-    )
+    use_plans(monkeypatch, plan("free", spend_usd=1e-7, is_default=True))
     user, token = await create_test_user_and_token()
-    user.rate_limit_tokens_used = 1000
-    user.rate_limit_period_start = datetime.now(timezone.utc) - timedelta(days=1)
-    user.rate_limit_period_end = datetime.now(timezone.utc) + timedelta(days=1)
-    await user.save()
+    await seed_spend(user, spent_nano_usd=1000)
     conversation = Conversation(user_id=user.id, name="own model")
     await conversation.save()
     model = await UserCustomModel.create(
@@ -94,7 +86,7 @@ async def test_a_route_that_ignores_the_custom_model_stays_limited(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("used, allowed", [(0, True), (1000, False)])
 async def test_the_eve_fallback_is_off_once_the_budget_is_spent(owner, used, allowed):
-    owner.user.rate_limit_tokens_used = used
+    await seed_spend(owner.user, spent_nano_usd=used)
     request = await _prepare_agentic_request(
         GenerationRequest(query="hi", custom_model_id=owner.model.id), owner.user
     )
@@ -115,51 +107,36 @@ def test_the_graph_compiles_without_a_fallback_when_it_is_not_allowed(allowed):
     assert compiled is (platform if allowed else None)
 
 
-@pytest.mark.parametrize(
-    "custom_model_id, prompts, spends",
-    [
-        (None, None, True),
-        ("m1", None, False),
-        ("m1", {"used_fallback_llm": False}, False),
-        ("m1", {"used_fallback_llm": True}, True),
-        # Cut while the fallback was answering: only the reason is stored.
-        ("m1", {"fallback_reason": "401: bad key"}, True),
-    ],
-)
-def test_turn_spends_budget(custom_model_id, prompts, spends):
-    assert turn_spends_budget(custom_model_id, prompts) is spends
+@pytest.mark.no_db
+def test_only_eve_model_calls_cost_money(monkeypatch):
+    """Per call, not per turn: the user's model is free, the EVE fallback is not."""
+    use_prices(monkeypatch, fallback=SMALL_PRICES)
+    usage = {"prompt_tokens": 100, "completion_tokens": 10}
+    assert call_cost_nano_usd("custom", usage) == 0
+    assert call_cost_nano_usd("fallback", usage) > 0
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "custom, used_fallback, charged",
-    [(False, False, True), (True, False, False), (True, True, True)],
-)
-async def test_the_runner_charges_only_eve_answers(
-    owner, custom, used_fallback, charged
-):
+async def test_the_runner_charges_nothing_at_the_end_of_a_turn(owner):
+    """The turn's calls were charged as they ran; the runner adds nothing."""
     message = await Message.create(
         conversation_id=owner.conversation.id,
         input="a question",
         output="an answer",
-        metadata={"prompts": {"used_fallback_llm": used_fallback}},
+        metadata={"prompts": {"used_fallback_llm": True}},
     )
 
     async def _stream(**_kwargs):
         yield 'data: {"type": "final"}\n\n'
 
+    await seed_spend(owner.user, spent_nano_usd=0)
     with patch(
         f"{_RUNNER}.generate_answer_agentic_json_stream", _stream
-    ), patch(f"{_RUNNER}.get_stream_bus", return_value=StreamBus()), patch(
-        f"{_RUNNER}.consume_tokens_for_user", new_callable=AsyncMock
-    ) as consume:
+    ), patch(f"{_RUNNER}.get_stream_bus", return_value=StreamBus()):
         await run_agentic_generation_to_bus(
-            request=GenerationRequest(
-                query="a question",
-                custom_model_id=owner.model.id if custom else None,
-            ),
+            request=GenerationRequest(query="a question", custom_model_id=owner.model.id),
             conversation_id=owner.conversation.id,
             message_id=message.id,
             user_id=owner.user.id,
         )
-    assert consume.await_count == (1 if charged else 0)
+    assert (await stored_spend(owner.user))[0] == 0

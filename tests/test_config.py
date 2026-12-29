@@ -13,6 +13,7 @@ from src.constants import (
 
 
 TOKEN_LIMIT_ENV_KEYS = (
+    "FEATURE_TOKEN_RATE_LIMIT",
     "TOKEN_RATE_LIMIT_ENABLED",
     "TOKEN_RATE_LIMIT_DEFAULT_GROUP",
     "TOKEN_RATE_LIMIT_ALIASES",
@@ -33,30 +34,8 @@ def _clear_token_limit_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
 
 
-def test_token_rate_limit_groups_not_required_in_yaml(tmp_path, monkeypatch):
-    _clear_token_limit_env(monkeypatch)
-
-    config_file = tmp_path / "config.yaml"
-    config_file.write_text(
-        "\n".join(
-            [
-                "token_rate_limit:",
-                "  enabled: true",
-                '  default_group: "eve_free"',
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    cfg = Config(str(config_file))
-    token_cfg = cfg.get("token_rate_limit", default={})
-
-    assert token_cfg["enabled"] is True
-    assert token_cfg["default_group"] == "eve_free"
-    assert "groups" not in token_cfg
-
-
-def test_token_rate_limit_env_overrides_yaml(tmp_path, monkeypatch):
+def test_token_rate_limit_keeps_only_the_switch_and_the_aliases(tmp_path, monkeypatch):
+    """Caps are plan rows now: config groups, default_group and FREE_TOKENS do nothing."""
     _clear_token_limit_env(monkeypatch)
     monkeypatch.setenv("TOKEN_RATE_LIMIT_ENABLED", "false")
     monkeypatch.setenv("TOKEN_RATE_LIMIT_DEFAULT_GROUP", "eve_enterprise")
@@ -65,6 +44,7 @@ def test_token_rate_limit_env_overrides_yaml(tmp_path, monkeypatch):
         "TOKEN_RATE_LIMIT_GROUPS",
         '{"eve_enterprise":{"label":"VIP","max_tokens":300000,"period_months":1}}',
     )
+    monkeypatch.setenv("FREE_TOKENS", "1234")
 
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
@@ -73,6 +53,8 @@ def test_token_rate_limit_env_overrides_yaml(tmp_path, monkeypatch):
                 "token_rate_limit:",
                 "  enabled: true",
                 '  default_group: "eve_free"',
+                "  groups:",
+                "    free: {max_tokens: 5}",
                 "  aliases:",
                 '    free: "eve_free"',
             ]
@@ -83,34 +65,7 @@ def test_token_rate_limit_env_overrides_yaml(tmp_path, monkeypatch):
     cfg = Config(str(config_file))
     token_cfg = cfg.get("token_rate_limit", default={})
 
-    assert token_cfg["enabled"] is False
-    assert token_cfg["default_group"] == "eve_enterprise"
-    assert token_cfg["aliases"] == {"vip": "eve_enterprise"}
-    assert token_cfg["groups"]["eve_enterprise"]["max_tokens"] == 300000
-
-
-def test_token_rate_limit_flat_group_env_overrides(tmp_path, monkeypatch):
-    _clear_token_limit_env(monkeypatch)
-    monkeypatch.setenv(
-        "TOKEN_RATE_LIMIT_GROUPS",
-        '{"eve_free":{"label":"Free","max_tokens":100,"period_months":12}}',
-    )
-    monkeypatch.setenv("FREE_TOKENS", "1234")
-    monkeypatch.setenv("FREE_PERIOD_MONTHS", "2")
-    monkeypatch.setenv("PRO_PLUS_TOKENS", "9999")
-    monkeypatch.setenv("PRO_PLUS_PERIOD_MONTHS", "3")
-
-    config_file = tmp_path / "config.yaml"
-    config_file.write_text("token_rate_limit:\n  enabled: true\n", encoding="utf-8")
-
-    cfg = Config(str(config_file))
-    token_cfg = cfg.get("token_rate_limit", default={})
-
-    assert token_cfg["groups"]["free"]["max_tokens"] == 1234
-    assert token_cfg["groups"]["free"]["period_months"] == 2
-    assert token_cfg["groups"]["eve_free"]["max_tokens"] == 100
-    assert token_cfg["groups"]["pro_plus"]["max_tokens"] == 9999
-    assert token_cfg["groups"]["pro_plus"]["period_months"] == 3
+    assert token_cfg == {"enabled": False, "aliases": {"vip": "eve_enterprise"}}
 
 
 # ── Blank-vs-absent env values ────────────────────────────────────────────────

@@ -9,7 +9,7 @@ import logging
 import mimetypes
 import uuid
 from datetime import datetime
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Iterator, Optional
 
 import boto3
 from botocore.config import Config as BotoConfig
@@ -471,18 +471,13 @@ class StorageService:
         """Async ``delete_prefix_sync``: the boto calls run in the threadpool."""
         return await run_in_threadpool(self.delete_prefix_sync, prefix, max_keys)
 
-    def sum_prefix_sync(self, prefix: str) -> int:
-        """Sum the current size of every object under ``users/<id>/``.
+    def _iter_object_sizes(self, prefix: str) -> Iterator[tuple[str, int]]:
+        """``(key, size)`` of every current object under ``prefix``.
 
-        Refuses any other prefix. Pages until the listing ends, so a user
-        with more than one page is counted in full. Noncurrent versions are
-        not listed, and they are not part of the quota.
+        Pages until the listing ends. Noncurrent versions are not listed, and
+        they are not part of the quota.
         """
-        parts = prefix.split("/")
-        if len(parts) != 3 or parts[0] != "users" or not parts[1] or parts[2] != "":
-            raise ValueError("refusing to sum outside one user's prefix")
         client = self._client()
-        total = 0
         token = None
         while True:
             params = {"Bucket": S3_BUCKET_NAME, "Prefix": prefix, "MaxKeys": 1000}
@@ -493,16 +488,50 @@ class StorageService:
                 key = item.get("Key")
                 if not key or key.endswith("/"):
                     continue
-                total += int(item.get("Size") or 0)
+                yield key, int(item.get("Size") or 0)
             if not page.get("IsTruncated"):
-                return total
+                return
             token = page.get("NextContinuationToken")
             if not token:
-                return total
+                return
+
+    def sum_prefix_sync(self, prefix: str) -> int:
+        """Sum the current size of every object under ``users/<id>/``.
+
+        Refuses any other prefix. Pages until the listing ends, so a user
+        with more than one page is counted in full. Noncurrent versions are
+        not listed, and they are not part of the quota.
+        """
+        parts = prefix.split("/")
+        if len(parts) != 3 or parts[0] != "users" or not parts[1] or parts[2] != "":
+            raise ValueError("refusing to sum outside one user's prefix")
+        return sum(size for _key, size in self._iter_object_sizes(prefix))
 
     async def sum_prefix(self, prefix: str) -> int:
         """Async ``sum_prefix_sync``."""
         return await run_in_threadpool(self.sum_prefix_sync, prefix)
+
+    def sum_conversations_sync(self, user_id: str) -> dict[str, int]:
+        """Stored bytes per folder under ``users/<id>/conversations/``.
+
+        The folder name is the conversation id, except for ``drafts``, which
+        holds documents not sent yet. S3 has no size per folder: a listing
+        with ``Delimiter`` returns the folder names only, so every object is
+        listed and summed here.
+        """
+        if not user_id or "/" in user_id:
+            raise ValueError("refusing to sum outside one user's prefix")
+        prefix = f"users/{user_id}/conversations/"
+        totals: dict[str, int] = {}
+        for key, size in self._iter_object_sizes(prefix):
+            folder, separator, _rest = key[len(prefix):].partition("/")
+            if folder and separator:
+                totals[folder] = totals.get(folder, 0) + size
+        return totals
+
+    async def sum_conversations(self, user_id: str) -> dict[str, int]:
+        """Async ``sum_conversations_sync``."""
+        return await run_in_threadpool(self.sum_conversations_sync, user_id)
 
     async def generate_presigned_get(
         self,

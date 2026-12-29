@@ -79,6 +79,7 @@ docs/                 # Site content (this page, api references)
 - Messages (generation/streaming + examples): [routers-message](api/routers-message.md)
 - Generation failures (error codes, 429 and Retry-After): [generation-errors](api/generation-errors.md)
 - Bug reports (`POST /bug-reports`, rate limit, log event): [bug-reports](api/bug-reports.md)
+- Citation metadata of a DOI for Copy BibTeX (`GET /citations/metadata`): [citations](api/citations.md)
 - Conversation sandbox (idle reuse, providers, Redis): [sandbox](sandbox.md)
 - Queryable history (search and read stored messages): [queryable-history](queryable-history.md)
 

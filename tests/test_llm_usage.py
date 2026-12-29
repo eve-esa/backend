@@ -6,6 +6,7 @@ from typing import Any, Dict, List
 
 import httpx
 import pytest
+from unittest.mock import AsyncMock, MagicMock
 from langchain_core.messages import AIMessageChunk
 from langchain_core.runnables import RunnableLambda
 
@@ -34,7 +35,7 @@ MISTRAL_USAGE = {
 @pytest.fixture
 def rows(monkeypatch) -> List[Dict[str, Any]]:
     written: List[Dict[str, Any]] = []
-    monkeypatch.setattr(llm_usage, "write_row", written.append)
+    monkeypatch.setattr(llm_usage, "write_row", lambda row, charge=False: written.append(row))
     return written
 
 
@@ -342,3 +343,126 @@ async def test_a_gateway_call_writes_an_llm_usage_row(rows, monkeypatch):
     assert (row["purpose"], row["endpoint"], row["status"]) == ("gateway", "eve_jsc", "ok")
     assert (row["user_id"], row["api_key_id"], row["message_id"]) == ("u1", "k1", None)
     assert row["response"] == {"model": "mistral-medium-latest", "usage": VLLM_USAGE}
+
+
+# ── cost and charge ─────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def written(monkeypatch) -> List[Any]:
+    """``(row, charge)`` for each row written."""
+    calls: List[Any] = []
+    monkeypatch.setattr(
+        llm_usage, "write_row", lambda row, charge=False: calls.append((row, charge))
+    )
+    return calls
+
+
+async def test_a_model_call_row_carries_its_cost_and_is_charged(written, monkeypatch):
+    from tests.utils.plans import SMALL_PRICES, use_prices
+
+    use_prices(monkeypatch, main=SMALL_PRICES)
+    llm = _client(_streaming_handler(_vllm_stream()))
+
+    async for _ in llm.astream("hi"):
+        pass
+
+    [(row, charge)] = written
+    assert row["cost_nano_usd"] == 6 * 75 + 3 * 200
+    assert charge is True
+
+
+async def test_a_users_own_model_call_costs_nothing(written, monkeypatch):
+    from tests.utils.plans import SMALL_PRICES, use_prices
+
+    use_prices(monkeypatch, main=SMALL_PRICES, custom=SMALL_PRICES)
+    llm = _client(_streaming_handler(_vllm_stream()), endpoint="custom")
+
+    async for _ in llm.astream("hi"):
+        pass
+
+    [(row, _charge)] = written
+    assert row["cost_nano_usd"] == 0
+
+
+async def test_a_gateway_row_stores_the_settled_cost_without_charging_it(written, monkeypatch):
+    class _Collection:
+        async def insert_one(self, doc):
+            return type("R", (), {"inserted_id": "x"})()
+
+    monkeypatch.setattr(openai_usage, "get_collection", lambda _name: _Collection())
+
+    await openai_usage.track_usage(
+        user_id="u1",
+        caller_type="api_key",
+        path="/v1/chat/completions",
+        method="POST",
+        model="eve/eve-esa/EVE-Instruct",
+        endpoint="eve",
+        response_body=_completion(VLLM_USAGE),
+        outcome="success",
+        latency_ms=1.0,
+        billed_nano_usd=1234,
+    )
+
+    [(row, charge)] = written
+    assert row["cost_nano_usd"] == 1234
+    assert charge is False
+
+
+async def test_writing_a_charged_row_adds_its_cost_to_the_user():
+    from tests.utils.cleaner import cleanup_models
+    from tests.utils.plans import seed_spend, stored_spend
+    from tests.utils.utils import create_test_user_and_token
+
+    user, _ = await create_test_user_and_token()
+    try:
+        await seed_spend(user, spent_nano_usd=5, total_nano_usd=50)
+        row = llm_usage.usage_row(
+            timestamp=llm_usage.datetime.now(llm_usage.timezone.utc),
+            purpose="agent_step",
+            endpoint="main",
+            status="ok",
+            response={"model": "m", "usage": VLLM_USAGE},
+            user_id=user.id,
+            cost_nano_usd=100,
+        )
+        await llm_usage._insert(dict(row), charge=True)
+        assert await stored_spend(user) == (105, 150)
+
+        await llm_usage._insert(dict(row))  # not charged: a gateway row
+        assert await stored_spend(user) == (105, 150)
+    finally:
+        await llm_usage.get_collection(llm_usage.LLM_USAGE_COLLECTION).delete_many(
+            {"user_id": user.id}
+        )
+        await cleanup_models([user])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_charge_still_counts_the_key_tokens(monkeypatch):
+    """The API key's token count does not depend on the budget charge succeeding."""
+    counted = []
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("usage_periods down")
+
+    async def _count(tokens):
+        counted.append(tokens)
+
+    monkeypatch.setattr("src.services.token_rate_limiter.charge_spend", _boom)
+    monkeypatch.setattr(llm_usage, "add_tokens", _count)
+    monkeypatch.setattr(llm_usage, "get_collection", lambda _name: MagicMock(insert_one=AsyncMock()))
+    row = llm_usage.usage_row(
+        timestamp=llm_usage.datetime.now(llm_usage.timezone.utc),
+        purpose="agent_step",
+        endpoint="main",
+        status="ok",
+        response={"model": "m", "usage": VLLM_USAGE},
+        user_id="65a000000000000000000001",
+        cost_nano_usd=100,
+    )
+
+    await llm_usage._insert(row, charge=True)
+
+    assert counted == [VLLM_USAGE["total_tokens"]]

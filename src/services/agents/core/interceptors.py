@@ -17,6 +17,7 @@ import re
 import time
 from typing import Any, Optional, Tuple
 
+from src.services.mcp.call_errors import describe_call_failure
 from src.services.agents.core.repeat_guard import (
     begin_tool_call,
     finish_tool_call,
@@ -38,6 +39,10 @@ except Exception:
 
 class ToolReturnedError(Exception):
     """MCP tool completed but reported failure in the result payload."""
+
+
+class ToolkitCallError(Exception):
+    """A toolkit call that failed on the way, with a text a person can read."""
 
 
 # Tight heuristic for tools that return auth/HTTP failures as plain text.
@@ -166,7 +171,8 @@ class ErrorLoggingInterceptor:
 
     Follows the ``ToolCallInterceptor`` protocol from ``langchain-mcp-adapters``.
     Exceptions are logged as ``kind=tool_error`` / ``signal=exception`` then
-    re-raised (the tools node still swallows them). Returned failures
+    re-raised (the tools node still swallows them), an ExceptionGroup as a
+    :class:`ToolkitCallError` with a readable text. Returned failures
     (``isError``, structured ``{error: ...}``, 401-ish text) are logged and
     the result is returned so the graph continues.
 
@@ -201,6 +207,13 @@ class ErrorLoggingInterceptor:
                 signal="exception",
                 elapsed=elapsed,
             )
+            # The MCP client wraps a failed request in an ExceptionGroup whose
+            # text is "unhandled errors in a TaskGroup". The graph shows the
+            # exception's text to the user and the model, so raise one that
+            # says what happened, as call_tool_on_server does for the direct
+            # tool API (call_errors). Other exceptions already read well.
+            if isinstance(exc, ExceptionGroup):
+                raise ToolkitCallError(describe_call_failure(exc)) from exc
             raise
 
         elapsed = time.perf_counter() - start

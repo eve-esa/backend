@@ -13,14 +13,14 @@ import logging
 import os
 import re
 import time
-from typing import List
+from typing import List, Optional
 from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field
 
 from src import config
-from src.config import EVE_JSC_BASE_URL, FEATURE_JSC_MODEL, IS_PROD
+from src.config import EVE_JSC_BASE_URL, FALLBACK_MODEL_NAME, FEATURE_JSC_MODEL, IS_PROD
 from src.database.models.catalog_platform_model import CatalogPlatformModelDoc
 from src.database.models.catalog_provider import (
     CatalogProviderDoc,
@@ -111,6 +111,50 @@ def _read_yaml_seed() -> dict:
         return yaml.safe_load(file) or {}
 
 
+def _fallback_openrouter_id(raw: dict) -> Optional[str]:
+    """The OpenRouter id of the model ``FALLBACK_MODEL_NAME`` names, if the YAML maps it."""
+    ids = raw.get("fallback_openrouter_ids")
+    if not isinstance(ids, dict):
+        return None
+    openrouter_id = ids.get(FALLBACK_MODEL_NAME)
+    if not openrouter_id:
+        logger.warning(
+            "provider_catalog.fallback_unpriced model=%s action=add it to fallback_openrouter_ids",
+            FALLBACK_MODEL_NAME,
+        )
+        return None
+    return str(openrouter_id)
+
+
+def _openrouter_ids(raw: dict) -> dict:
+    ids = raw.get("openrouter_ids")
+    out = {str(k): str(v) for k, v in ids.items() if v} if isinstance(ids, dict) else {}
+    fallback = _fallback_openrouter_id(raw)
+    if fallback:
+        out["fallback"] = fallback
+    return out
+
+
+async def _backfill_openrouter_ids() -> None:
+    """Set ``openrouter_id`` on platform rows that have none. Never overwrites one,
+
+    except on ``fallback``: its model is ``FALLBACK_MODEL_NAME``, so its price
+    follows that variable whenever it changes.
+    """
+    try:
+        ids = _openrouter_ids(_read_yaml_seed())
+        collection = CatalogPlatformModelDoc.get_collection()
+        for llm_type, openrouter_id in ids.items():
+            missing = {"openrouter_id": {"$in": [None, ""]}}
+            other = {"openrouter_id": {"$ne": openrouter_id}}
+            await collection.update_many(
+                {"llm_type": llm_type, **(other if llm_type == "fallback" else missing)},
+                {"$set": {"openrouter_id": openrouter_id}},
+            )
+    except Exception as exc:
+        logger.warning("provider_catalog.openrouter_backfill_failed error=%s", type(exc).__name__)
+
+
 async def ensure_provider_catalog_seeded() -> None:
     """Seed the platform models when empty and apply the provider YAML.
 
@@ -131,6 +175,7 @@ async def ensure_provider_catalog_seeded() -> None:
                 description=item.get("description"),
                 enabled=True,
                 sort_order=index,
+                openrouter_id=_openrouter_ids(raw).get(item["llm_type"]),
             )
             try:
                 await doc.save()
@@ -143,6 +188,8 @@ async def ensure_provider_catalog_seeded() -> None:
             "Seeded %d platform model(s) into catalog_platform_models",
             len(raw.get("platform", [])),
         )
+
+    await _backfill_openrouter_ids()
 
     # Late: the sync module imports this one.
     from src.services.provider_catalog_sync import apply_provider_catalog

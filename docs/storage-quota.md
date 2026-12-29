@@ -2,7 +2,7 @@
 
 Each user has one byte counter, `storage_bytes_used`, for the current objects under `users/{user_id}/`. Noncurrent versions are not counted: the user cannot see them, and the bucket lifecycle expires them. The counter changes only by an atomic `$inc`, on the write and on the delete. It is never written by saving the user document.
 
-The unit of `FREE_STORAGE_GB`, `PRO_STORAGE_GB`, `PRO_PLUS_STORAGE_GB` and `ULTRA_STORAGE_GB` is GiB (1024^3), the unit AWS uses for S3 billing. The plan names are the same ones as the token budget, including the aliases. A plan with no variable, or with `0`, has no cap. The `unlimited` plan never has a cap. A user who is above a cap after a downgrade keeps their files; only a new write is refused.
+The cap is `limits.storage_gb` on the user's row in the `plans` collection (see [Usage budget](usage-budget.md)). Its unit is GiB (1024^3), the unit AWS uses for S3 billing. A plan with no value, or with `0`, has no cap. An edit to the row applies within `PLANS_REFRESH_SECONDS` (60), with no deploy. A `<PLAN>_STORAGE_GB` variable is read once, when an empty `plans` collection is seeded, and never after. The `unlimited` plan never has a cap. A user who is above a cap after a downgrade keeps their files; only a new write is refused.
 
 `FEATURE_STORAGE_QUOTA` defaults to off. While it is off, bytes are still counted and nothing is refused. Turn it on only after `python -m src.commands.reconcile_storage_usage --apply` has filled the counter for that environment. The command is a dry run without `--apply`. It adds the difference between the listing and the counter it read. It does not replace the counter, so a write during the listing is not lost. A second run converges.
 
@@ -69,6 +69,27 @@ A workspace sync runs after the answer, so that stream is already closed. The ne
 ```
 
 `used_gb` and `max_gb` are GiB rounded to 2 decimals. `used_bytes` is never negative. `unlimited` is true when the plan has no cap, and the cap fields are then null.
+
+## `GET /users/me/storage-usage/conversations`
+
+The conversations that hold files, largest first, so a user can choose what to delete. `limit` is 1 to 200, default 50.
+
+```json
+{
+  "conversations": [
+    {
+      "id": "665f1c2e9b1e8a0012345678",
+      "name": "Flood maps for Valencia",
+      "created_at": "2026-12-01T09:30:00",
+      "size_bytes": 734003200
+    }
+  ],
+  "total_count": 1,
+  "total_bytes": 734003200
+}
+```
+
+Sizes come from a listing of `users/{user_id}/conversations/`, not from the counter. `total_count` and `total_bytes` cover every conversation with files, not only the ones returned. A conversation with no files is left out, and so are document drafts. `size_bytes` is the most a delete can free: an artifact that another conversation still shows is moved, not deleted. A failed listing is **503**.
 
 ## Conversation delete
 

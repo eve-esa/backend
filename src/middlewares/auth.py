@@ -10,6 +10,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from src.database.models.api_key import ApiKey
 from src.database.models.user import User
+from src.services.api_key_usage import set_calling_key
 from src.services.approval import (
     PENDING_APPROVAL_DETAIL,
     ApprovalPending,
@@ -17,6 +18,7 @@ from src.services.approval import (
     assert_user_approved,
 )
 from src.services.identity import resolve_user_id
+from src.services.mcp.toolkit_pass import is_toolkit_pass, verify_toolkit_pass
 from src.services.oidc import IdentityProviderUnavailable, verify_access_token
 from src.utils.error_logger import set_api_key_context, set_user_context
 
@@ -118,8 +120,25 @@ async def resolve_principal_from_bearer_token(token: str) -> Principal:
             user_id=user_id, auth_type=AUTH_TYPE_API_KEY, api_key_id=api_key_id
         )
 
+    if is_toolkit_pass(token):
+        # Only resolve_toolkit_principal takes it: /mcp/* and POST /retrieve.
+        raise PermissionError("A toolkit pass is accepted only for toolkit calls")
     claims = await verify_access_token(token)
     user_id = await resolve_user_id(claims, token)
+    await assert_user_approved(user_id)
+    return Principal(user_id=user_id, auth_type=AUTH_TYPE_OIDC)
+
+
+async def resolve_toolkit_principal(token: str) -> Principal:
+    """:func:`resolve_principal_from_bearer_token` that also takes a toolkit pass.
+
+    Only for the two places a turn's toolkit calls arrive at: the MCP gateway
+    (``/mcp/*``) and ``POST /retrieve``. Everywhere else a pass is refused,
+    because ``verify_access_token`` does not take it.
+    """
+    if not is_toolkit_pass(token):
+        return await resolve_principal_from_bearer_token(token)
+    user_id = verify_toolkit_pass(token).user_id
     await assert_user_approved(user_id)
     return Principal(user_id=user_id, auth_type=AUTH_TYPE_OIDC)
 
@@ -162,9 +181,11 @@ async def get_auth_context(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> AuthContext:
     token = credentials.credentials
+    set_calling_key(None)
     try:
         if token.startswith("eve_"):
             user, key_id = await _get_user_from_api_key(token)
+            set_calling_key(key_id)
             # Model calls in this request record which key paid for them.
             set_api_key_context(key_id)
             set_user_context(user.id)
@@ -210,3 +231,27 @@ async def get_current_user(
     ``last_used_at`` on the calling key twice.
     """
     return (await get_auth_context(credentials)).user
+
+
+async def get_toolkit_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> User:
+    """:func:`get_current_user` that also takes a turn's toolkit pass."""
+    token = credentials.credentials
+    if not is_toolkit_pass(token):
+        return await get_current_user(credentials)
+    try:
+        principal = await resolve_toolkit_principal(token)
+    except ApprovalPending:
+        raise HTTPException(status_code=403, detail=PENDING_APPROVAL_DETAIL)
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc))
+    user = await User.find_by_id(principal.user_id)
+    if not user:
+        # A secondary may not hold the row yet, as in get_auth_context.
+        user = await User.find_by_id_on_primary(principal.user_id)
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    # Model calls (the /retrieve requery), error logs and traces carry the user.
+    set_user_context(user.id)
+    return user

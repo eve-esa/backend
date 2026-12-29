@@ -245,6 +245,7 @@ MultiServerMCPClient(
 | What the tool does | Interceptor | Then `make_tools_node` | Graph policies |
 | ------------------ | ----------- | ---------------------- | -------------- |
 | Raises | log `tool_error` `signal=exception`, **re-raise** | `except` → `ToolMessage("Tool error: …")` | never see it |
+| Raises an `ExceptionGroup` (a failed MCP request: "unhandled errors in a TaskGroup") | log the original group, raise `ToolkitCallError` with a readable reason (`src/services/mcp/call_errors.py`) | `ToolMessage("Tool error: EVE could not confirm your session … (HTTP 401) …")` | never see it |
 | Returns `isError` / JSON-RPC error | log `signal=is_error`, **return result** | success path, ToolMessage with payload | never see it |
 | Returns `{error: …}` | log `signal=structured`, return | success | never see it |
 | Returns 401-ish text | log `signal=text`, return | success | never see it |
