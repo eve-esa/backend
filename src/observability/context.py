@@ -561,9 +561,11 @@ def log_turn_latencies(
     """Write the stage timings of one saved turn as a ``turn.latencies`` INFO line.
 
     A log line and not root span attributes: the agentic stream saves the
-    message after its ``invoke_agent`` span has ended. Written only for the
-    save that carries ``total_latency``, which every pipeline makes once per
-    turn. Attributes: ``eve.latency.<name>_s`` per key of
+    message after its ``invoke_agent`` span has ended. Called by
+    ``persist_message_state`` for the streams and by the routes that save the
+    message themselves. Written only for a save that carries
+    ``total_latency``: a turn the user stopped, or one that failed before it
+    was timed, has no line. Attributes: ``eve.latency.<name>_s`` per key of
     :data:`_TURN_LATENCY_KEYS` that holds a number, ``eve.message_id``,
     ``eve.rag.documents`` when ``documents`` is given, ``eve.stopped`` when
     set. Never raises.
