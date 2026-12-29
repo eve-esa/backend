@@ -58,7 +58,9 @@ from src.config import (
 from src.core.llm_health import EndpointHealth, EndpointRateLimited, RateLimitPermit
 from src.database.models.user import User
 from src.middlewares.auth import (
+    UserNotFound,
     extract_bearer_token,
+    note_refused_request,
     resolve_principal_from_bearer_token,
 )
 from src.services.approval import PENDING_APPROVAL_DETAIL, ApprovalPending
@@ -545,12 +547,14 @@ class OpenAIProxyDispatcher:
                 except PermissionError as exc:
                     if response_started["value"]:
                         raise
+                    note_refused_request(exc, scope)
                     await self._send_error(send, 401, str(exc))
-                except ApprovalPending:
+                except ApprovalPending as exc:
                     # Same body the REST routes answer with, so a client can
                     # branch on the code whichever door it came through.
                     if response_started["value"]:
                         raise
+                    note_refused_request(exc, scope)
                     await self._send_json(
                         send, 403, {"detail": PENDING_APPROVAL_DETAIL}
                     )
@@ -627,7 +631,7 @@ class OpenAIProxyDispatcher:
 
         user = await User.find_by_id(principal.user_id)
         if not user:
-            raise PermissionError("User not found")
+            raise UserNotFound("User not found")
 
         # Strip /v1 prefix so it isn't doubled when the upstream URL already ends with /v1
         upstream_path = path[3:] if path.startswith("/v1") else path

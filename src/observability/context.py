@@ -38,6 +38,7 @@ USER_ID = "user.id"
 MESSAGE_ID = "eve.message_id"
 CANCELLED = "eve.cancelled"
 STOPPED = "eve.stopped"
+AUTH_FAILURE = "eve.auth.failure"
 
 # What a Stop raises inside the turn: the task cancel, or the close of a stream
 # the turn was iterating. Matched on the last segment of ``exception.type``.
@@ -457,6 +458,19 @@ def add_span_event(span: Any, name: str, attributes: Optional[Dict[str, Any]] = 
     except Exception:  # pragma: no cover - defensive
         pass
 
+
+def note_auth_failure(reason: str) -> None:
+    """Set ``eve.auth.failure`` on the request span. Never raises.
+
+    Called where a credential is refused, while the server span is current, so
+    a 401 or 403 can be counted by reason. Only a fixed reason, never the token.
+    """
+    try:
+        span = trace.get_current_span()
+        if span.is_recording():
+            span.set_attribute(AUTH_FAILURE, reason)
+    except Exception:  # pragma: no cover - defensive
+        pass
 
 # ─── kind events ──────────────────────────────────────────────────────────────
 
