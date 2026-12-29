@@ -331,6 +331,7 @@ async def enqueue_upload(
         )
         if done_now:
             logger.info("document_ingest.text_ready job_id=%s files=%s", job.id, len(job_files))
+            log_outcome(job, JOB_DONE)
         return job
     except Exception:
         for stored in job_files:
@@ -399,12 +400,47 @@ async def _existing_document_ids(job: DocumentIngestJob) -> List[str]:
     return [str(row["_id"]) for row in rows]
 
 
+def log_outcome(job: DocumentIngestJob, status: str, error_code: Optional[str] = None) -> None:
+    """One ``document_ingest.finished`` line per closed job, for dashboards. Never raises.
+
+    ``eve.ingest.failed_files`` counts the files the parser failed in a job that
+    ended done with the others. No filename and no user: ids are enough to look up.
+    """
+    try:
+        attributes = {
+            "eve.ingest.job_id": str(job.id),
+            "eve.ingest.status": status,
+            "eve.ingest.files": len(job.files),
+            "eve.ingest.failed_files": len(job.files) if status == JOB_FAILED else len(job.parse_errors),
+            "eve.ingest.attempts": job.attempts,
+            "eve.ingest.embedded": job.embed,
+        }
+        started = job.timestamp
+        if started is not None:
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            attributes["eve.ingest.seconds"] = round(max((_now() - started).total_seconds(), 0.0), 3)
+        if error_code:
+            attributes["eve.ingest.error_code"] = error_code
+        logger.info(
+            "document_ingest.finished job_id=%s status=%s error_code=%s",
+            job.id, status, error_code or "-", extra=attributes,
+        )
+    except Exception:  # pragma: no cover - a log line must not fail the job
+        logger.debug("document_ingest.finished not logged", exc_info=True)
+
 async def _finish(job: DocumentIngestJob, status: str, **fields) -> None:
-    """Close the job. The originals stay: they belong to the documents now."""
-    await DocumentIngestJob.get_collection().update_one(
-        {"_id": ObjectId(job.id)},
+    """Close the job, once. The originals stay: they belong to the documents now.
+
+    A job already closed keeps its result: an error after the close must not turn a done job
+    into a failed one, nor log a second outcome.
+    """
+    closed = await DocumentIngestJob.get_collection().update_one(
+        {"_id": ObjectId(job.id), **_OPEN_JOBS},
         {"$set": {"status": status, "finished_at": _now(), "lease_expires_at": None, **fields}},
     )
+    if closed.modified_count == 1:
+        log_outcome(job, status, fields.get("error_code"))
 
 
 async def _drop_documents(job: DocumentIngestJob, document_ids: List[str]) -> None:
@@ -557,8 +593,9 @@ async def process_job(job: DocumentIngestJob) -> None:
                     type(cleanup).__name__,
                 )
             return
+        # Only an open job: an error raised after the close must not run it again.
         await DocumentIngestJob.get_collection().update_one(
-            {"_id": ObjectId(job.id)},
+            {"_id": ObjectId(job.id), **_OPEN_JOBS},
             {
                 "$set": {
                     "status": JOB_QUEUED,
