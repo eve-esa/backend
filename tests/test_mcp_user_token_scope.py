@@ -169,7 +169,7 @@ async def _proxy_call(row: dict | None, server_name: str):
     }
     principal = Principal(_USER_ID, AUTH_TYPE_API_KEY, "key-1")
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_collection", return_value=collection), patch(
         f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()
     ), patch(f"{_PROXY}.build_proxy_app", AsyncMock(return_value=proxy_app)), patch(
@@ -245,7 +245,7 @@ async def test_proxy_lookup_asks_for_the_callers_row_first():
     principal = Principal(_USER_ID, AUTH_TYPE_API_KEY, "key-1")
     scope = {"headers": [(b"authorization", f"Bearer {_TOKEN}".encode())]}
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_collection", return_value=collection), patch(
         f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()
     ), patch(f"{_PROXY}.build_proxy_app", AsyncMock(return_value=object())):

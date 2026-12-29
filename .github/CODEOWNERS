@@ -7,7 +7,7 @@
 # Deliberately scoped: no global owner, so ordinary code changes do not put
 # the pipeline owner on every pull request.
 
-/.github/workflows/            @mime-pi
-/.github/actions/              @mime-pi
-/release-please-config.json    @mime-pi
-/.release-please-manifest.json @mime-pi
+/.github/workflows/            @Lopez-Antonio
+/.github/actions/              @Lopez-Antonio
+/release-please-config.json    @Lopez-Antonio
+/.release-please-manifest.json @Lopez-Antonio

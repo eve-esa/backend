@@ -237,6 +237,13 @@ async def ensure_indexes() -> None:
         name="openai_usage_by_api_key_time",
     )
 
+    # Usage of a user's keys in one period (GET /users/api-keys/usage).
+    await _create_index(
+        get_collection("api_key_usage"),
+        [("user_id", 1), ("timestamp", -1)],
+        name="api_key_usage_by_user_time",
+    )
+
     # One row per model call (src/services/llm_usage.py): cost per user, per
     # purpose, per model and per API key over time; rows of one message.
     await _create_index(
@@ -321,6 +328,18 @@ async def ensure_indexes() -> None:
         catalog_platform_models,
         [("catalog_id", 1)],
         name="catalog_platform_models_catalog_id",
+        unique=True,
+    )
+    # One row per plan: concurrent workers seeding an empty collection collide here.
+    await _create_index(
+        get_collection("plans"), [("plan_id", 1)], name="plans_plan_id", unique=True
+    )
+    # One spend document per user and period: two workers opening the same new
+    # period collide here, and the loser retries onto the winner's document.
+    await _create_index(
+        get_collection("usage_periods"),
+        [("user_id", 1), ("period_start", 1)],
+        name="usage_periods_user_period",
         unique=True,
     )
     await _create_index(

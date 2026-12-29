@@ -4,6 +4,21 @@
 # context_window comes from provider_model_metadata.json (models.dev).
 # Back office can add or update providers/models in Mongo without redeploying.
 
+# The OpenRouter model each platform llm_type is priced as (src/services/model_prices.py).
+# Startup sets it on a catalog row that has none; a row's own value is never overwritten.
+# EVE-Instruct is a fine-tuned Mistral Small 3.2.
+openrouter_ids:
+  main: mistralai/mistral-small-3.2-24b-instruct
+  jsc_large: mistralai/mistral-large-2512
+
+# fallback calls whatever FALLBACK_MODEL_NAME names, which differs per environment,
+# so its price follows that variable: startup sets the fallback row's openrouter_id
+# from this map on every start. A name missing here leaves the row as it is.
+fallback_openrouter_ids:
+  mistral-small-latest: mistralai/mistral-small-2603
+  mistral-medium-latest: mistralai/mistral-medium-3-5
+  mistral-large-latest: mistralai/mistral-large-2512
+
 platform:
   - id: eve-instruct
     llm_type: main

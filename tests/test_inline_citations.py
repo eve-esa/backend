@@ -247,6 +247,17 @@ class TestDescriptors:
         assert len(source["passage"]) <= LICENSED_PASSAGE_MAX_CHARS
         assert source["passage"].endswith(".")
 
+    @pytest.mark.parametrize(
+        ("published", "year"),
+        [("2021-03-01", 2021), ("08 May 2026", 2026), ("May 2019", 2019), ("no date", None)],
+    )
+    def test_year_from_the_publication_date(self, published, year):
+        doc = _wiley_doc()
+        doc["metadata"]["additionalMetadata"]["publicationDate"] = published
+        meta = source_from_document(extract_document_data(doc), rank=0)["meta"]
+        assert meta["published"] == published
+        assert meta.get("year") == year
+
     def test_stac_item_has_a_readable_title_and_a_stac_link(self):
         item = _stac_response()["items"][0]
         source = source_from_stac_item(item, provider="cdse", rank=0, tool_call_id="call-2")

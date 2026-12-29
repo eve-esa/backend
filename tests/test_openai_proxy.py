@@ -551,7 +551,7 @@ async def test_a_jsc_probe_refused_by_the_token_budget_frees_the_lease(
     async_client, monkeypatch
 ):
     """Nothing reached upstream: the next request may probe at once."""
-    from src.services.token_rate_limiter import TokenBudgetExceeded
+    from src.services.token_rate_limiter import Reservation, TokenBudgetExceeded
 
     user, token = await create_test_user_and_token()
     try:
@@ -560,12 +560,10 @@ async def test_a_jsc_probe_refused_by_the_token_budget_frees_the_lease(
         _enable_proxy(monkeypatch, jsc_url=_FAKE_JSC_UPSTREAM)
         client, stream_mock = _mock_client(body=_minimal_completion_body())
         monkeypatch.setattr(_proxy, "_client", client)
-        exceeded = TokenBudgetExceeded(
-            group="free", max_tokens=100, used_tokens=100, reset_at=None
-        )
+        exceeded = TokenBudgetExceeded(group="free", reset_at=None)
         monkeypatch.setattr(
             "src.routers.openai_proxy.reserve_token_budget",
-            AsyncMock(return_value=(exceeded, 0)),
+            AsyncMock(return_value=(exceeded, Reservation())),
         )
 
         resp = await _post_jsc(async_client, token)

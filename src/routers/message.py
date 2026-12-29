@@ -22,10 +22,11 @@ from src.database.models.co2eq_comparison import CO2EQComparison
 from src.database.models.collection import Collection as CollectionModel
 from src.database.models.conversation import Conversation
 from src.database.models.mcp_server import MCPServer
+from src.services.mcp import user_credentials
 from src.database.models.skill import Skill
 from src.database.models.message import Message
 from src.database.models.user import User
-from src.middlewares.auth import get_bearer_token, get_current_user
+from src.middlewares.auth import get_bearer_token, get_current_user, get_toolkit_user
 from src.schemas.co2 import CO2EquivalenceComparison, CO2EquivalenceResult
 from src.schemas.generation_request import GenerationRequest
 from src.schemas.message import CreateMessageResponse, MessageUpdate
@@ -71,8 +72,6 @@ from src.services.load_shedding import acquire_generation_slot_or_raise
 from src.services.request_rate_limiter import enforce_request_rate
 from src.services.stream_bus import get_stream_bus
 from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
     check_token_budget,
     enforce_token_budget_or_raise,
     enforce_turn_budget_or_raise,
@@ -104,7 +103,7 @@ router = APIRouter()
 # after get_current_user (cached per request) and before the body runs, so a
 # refused request takes no generation slot and spends no token budget.
 CHAT_RATE_LIMIT = Depends(enforce_request_rate("chat"))
-RETRIEVE_RATE_LIMIT = Depends(enforce_request_rate("retrieve"))
+RETRIEVE_RATE_LIMIT = Depends(enforce_request_rate("retrieve", get_toolkit_user))
 
 # How long a retry waits for the generation it pre-empts to unwind. Two runs
 # on one conversation write to the same checkpoint thread.
@@ -701,7 +700,6 @@ async def create_message(
                 detail="You are not allowed to add a message to this conversation",
             )
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
 
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
@@ -793,9 +791,6 @@ async def create_message(
         message.metadata = existing_metadata
         await message.save()
         log_turn_latencies(message.id, latencies, documents_data)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -965,9 +960,6 @@ async def retry(
             await message.save()
             generation_persisted = True
             log_turn_latencies(message.id, latencies, documents)
-            await consume_tokens_for_user(
-                requesting_user, count_tokens_for_texts(message.input, answer)
-            )
             if empty_answer:
                 # Persisted above; the caller gets the failed retry's shape.
                 raise _empty_answer_http_error()
@@ -1038,9 +1030,6 @@ async def retry(
         await message.save()
         generation_persisted = True
         log_turn_latencies(message.id, latencies, documents_data)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(message.input, answer)
-        )
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -1686,16 +1675,6 @@ async def stream_hallucination(
                     await message.save()
                 except Exception:
                     pass
-                try:
-                    await consume_tokens_for_user(
-                        requesting_user,
-                        count_tokens_for_texts(message.input, reason),
-                    )
-                except Exception as consume_error:
-                    logger.warning(
-                        "Failed to apply token usage for streamed hallucination: %s",
-                        consume_error,
-                    )
 
                 final_payload = {
                     "type": "final",
@@ -1794,16 +1773,6 @@ async def stream_hallucination(
             final_latency = time.perf_counter() - t2
 
             final_answer = "".join(final_answer_chunks)
-            try:
-                await consume_tokens_for_user(
-                    requesting_user,
-                    count_tokens_for_texts(message.input, final_answer),
-                )
-            except Exception as consume_error:
-                logger.warning(
-                    "Failed to apply token usage for streamed hallucination: %s",
-                    consume_error,
-                )
             total_latency = time.perf_counter() - total_start
             latencies = {
                 "detect": detect_latency,
@@ -1901,7 +1870,6 @@ async def generate(
     message = None
     try:
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
             request.public_collections,
@@ -1942,9 +1910,6 @@ async def generate(
             prompts,
             retrieved_docs,
         ) = await generate_answer(request)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
 
         documents_data = []
         if results:
@@ -1972,7 +1937,7 @@ async def generate(
     dependencies=[RETRIEVE_RATE_LIMIT],
 )
 async def retrieve(
-    request: GenerationRequest, requesting_user: User = Depends(get_current_user)
+    request: GenerationRequest, requesting_user: User = Depends(get_toolkit_user)
 ) -> dict:
     """
     Run the entire retrieval pipeline and return all documents.
@@ -2053,12 +2018,6 @@ async def retrieve(
             latencies = dict(latencies) if latencies else {}
             latencies["rewrite"] = rewrite_latency
 
-        token_usage_inputs = [original_query]
-        if requery and requery != original_query:
-            token_usage_inputs.append(requery)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(*token_usage_inputs)
-        )
 
         return {
             "retrieved_docs": results,
@@ -2073,6 +2032,36 @@ async def retrieve(
 
 
 # ─── Agentic endpoints ────────────────────────────────────────────────────────
+
+
+async def _auto_mcp_servers(user_id: str) -> list[MCPServer]:
+    """Every enabled MCP server the user may use, for auto mode.
+
+    Same ownership clause as a named request. A server that declares user
+    credentials the user has not saved (or saved before a field was added) is
+    left out when the spec marks them required: the agent could only call it
+    into an authentication error. Optional credentials do not block, as in the
+    Toolkits panel.
+    """
+    mcp_docs = await MCPServer.find_all(
+        filter_dict={
+            "enabled": True,
+            "deleted_at": None,
+            "$or": [{"user_id": user_id}, {"user_id": None}],
+        }
+    )
+    specs = {s.id: user_credentials.effective_spec(s) for s in mcp_docs}
+    needs = [sid for sid, spec in specs.items() if spec is not None and spec.required]
+    saved = await user_credentials.status_for(user_id=user_id, server_ids=needs)
+    usable = []
+    for server in mcp_docs:
+        spec = specs[server.id]
+        if spec is not None and spec.required:
+            row = saved.get(server.id)
+            if row is None or not user_credentials.is_complete(row, spec):
+                continue
+        usable.append(server)
+    return usable
 
 
 async def _prepare_agentic_request(
@@ -2120,12 +2109,21 @@ async def _prepare_agentic_request(
     # one the MCP proxy already applies (routers/mcp_proxy.py): without it any
     # authenticated user could name another user's enabled server and have it
     # attached to their own run. user_id None means a globally managed server and
-    # stays available to everybody.
-    if request.public_mcp_servers:
+    # stays available to everybody. A soft-deleted row is left out, as in the
+    # Toolkits list and the proxy: the proxy would refuse it anyway.
+    if request.auto_select:
+        request.mcp_server_configs = await _auto_mcp_servers(requesting_user.id)
+        logger.info(
+            "Auto mode: resolved %d MCP server(s): %s",
+            len(request.mcp_server_configs),
+            [s.name for s in request.mcp_server_configs],
+        )
+    elif request.public_mcp_servers:
         mcp_docs = await MCPServer.find_all(
             filter_dict={
                 "name": {"$in": request.public_mcp_servers},
                 "enabled": True,
+                "deleted_at": None,
                 "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
             }
         )
@@ -2142,7 +2140,21 @@ async def _prepare_agentic_request(
 
     # Same ownership rule as MCP servers. An empty list loads no Mongo skills.
     # Packaged skills are not filtered here; the loader always adds them.
-    if request.skills:
+    if request.auto_select:
+        skill_docs = await Skill.find_all(
+            filter_dict={
+                "enabled": True,
+                "deleted_at": None,
+                "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
+            }
+        )
+        request.skill_configs = list(skill_docs)
+        logger.info(
+            "Auto mode: resolved %d skill(s): %s",
+            len(skill_docs),
+            [skill.name for skill in skill_docs],
+        )
+    elif request.skills:
         skill_docs = await Skill.find_all(
             filter_dict={
                 "name": {"$in": request.skills},
@@ -2199,6 +2211,10 @@ async def create_agentic_message(
     request. Pass server names in ``request.public_mcp_servers``; only enabled
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before generation starts.
+
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
 
     Args:
         request (GenerationRequest): Generation parameters including query, collections, and model settings.
@@ -2312,9 +2328,6 @@ async def create_agentic_message(
         await message.save()
         generation_persisted = True
         log_turn_latencies(message.id, latencies, documents)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(request.query, answer)
-        )
         if empty_answer:
             # Persisted above; an API client must not read it as a success.
             raise _empty_answer_http_error()
@@ -2377,6 +2390,10 @@ async def create_agentic_message_stream(
     request. Pass server names in ``request.public_mcp_servers``; only enabled
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before streaming generation starts.
+
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
 
     Streams structured events:
     - ``tool_call``   — agent is searching (with the query used)

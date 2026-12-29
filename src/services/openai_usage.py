@@ -52,18 +52,20 @@ async def track_usage(
     latency_ms: Optional[float] = None,
     billed_tokens: Optional[int] = None,
     endpoint: Optional[str] = None,
+    billed_nano_usd: int = 0,
 ) -> None:
     """Persist one OpenAI proxy usage event without affecting request flow.
 
     The lean event goes to ``openai_usage``; ``request_body``/``response_body``
     are offloaded to ``openai_usage_payloads`` under the same ``_id``.
 
-    ``billed_tokens`` is what actually moved the caller's token budget
-    (``src.services.token_rate_limiter.consume_tokens_for_user``), which can
-    differ from ``total_tokens``: it falls back to an estimate when the
-    upstream response carried no usage block, and it is 0 on an upstream
-    error, where nothing is charged even though the call is still tracked
-    here.
+    ``billed_tokens`` is the tokens the call is charged for, which can differ
+    from ``total_tokens``: it falls back to an estimate when the upstream
+    response carried no usage block, and it is 0 on an upstream error, where
+    nothing is charged even though the call is still tracked here.
+    ``billed_nano_usd`` is what those tokens cost: the amount
+    ``settle_reserved_tokens`` charged to the caller's model budget. It is
+    stored on the ``llm_usage`` row, which does not charge it again.
 
     Also writes the call's ``llm_usage`` row (``purpose`` ``gateway``), so that
     collection holds every model call. ``endpoint`` is the chat endpoint a
@@ -77,6 +79,7 @@ async def track_usage(
         response_body=response_body,
         outcome=outcome,
         latency_ms=latency_ms,
+        cost_nano_usd=billed_nano_usd,
     )
     try:
         collection = get_collection("openai_usage")
@@ -93,6 +96,7 @@ async def track_usage(
                 "output_tokens": output_tokens,
                 "total_tokens": total_tokens,
                 "billed_tokens": billed_tokens,
+                "billed_nano_usd": billed_nano_usd,
                 "status_code": status_code,
                 "outcome": outcome,
                 "latency_ms": latency_ms,
@@ -122,6 +126,7 @@ def _record_llm_usage(
     response_body,
     outcome: Optional[str],
     latency_ms: Optional[float],
+    cost_nano_usd: int = 0,
 ) -> None:
     """The gateway call's ``llm_usage`` row, with the upstream ``usage`` unchanged."""
     try:
@@ -142,6 +147,7 @@ def _record_llm_usage(
                 response=response,
                 user_id=user_id,
                 api_key_id=api_key_id,
+                cost_nano_usd=cost_nano_usd,
             )
         )
     except Exception as exc:

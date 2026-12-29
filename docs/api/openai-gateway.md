@@ -2,7 +2,7 @@
 
 `src/routers/openai_proxy.py`. Lets any EVE-authenticated caller use an OpenAI SDK against
 `https://eve-chat.chat/api/v1` instead of the app's own conversation endpoints. Traffic
-here is metered and charged against the caller's monthly token budget, same budget as chat.
+here is priced per call and charged against the caller's plan budget, the same budget as chat.
 
 ## Auth
 
@@ -42,45 +42,41 @@ Models in production (`GET /v1/models` lists them):
 
 ## Budget charging
 
-Every call to the three billable paths counts against the caller's token budget
-(`src.services.token_rate_limiter`), the same budget the chat UI uses:
+Every call to the three billable paths is charged against the caller's plan budget
+(`src.services.token_rate_limiter`), the same budget the chat UI uses. The budget is money
+(nano-USD), priced from the model's OpenRouter prices; see [Usage budget](../usage-budget.md).
 
-1. Before any upstream call, a rough estimate of the request is reserved against the cap
-   with one atomic increment. Concurrent requests cannot all read the same stale usage and
-   all get admitted past the cap.
-2. The reservation is settled once the response is in (in a `finally`): the real charge
+1. Before any upstream call, an estimate is reserved against the cap with one atomic
+   increment: the tiktoken count of the request times the model's input price. Concurrent
+   requests cannot all read the same stale spend and all get admitted past the cap.
+2. The reservation is settled once the response is in (in a `finally`): the real cost
    replaces the estimate. A stream that is aborted mid-way is charged for what it already
    produced; a request that never got a response is refunded in full.
-3. Non-streaming: charge from the upstream `usage` block, or an estimate if the upstream
-   omits it. Streaming: usage is parsed out of the SSE chunks; `stream_options` is forced to
+3. The real cost comes from the upstream `usage` block: uncached prompt tokens at the input
+   price, cached prompt tokens at the cache-read price, completion tokens at the output
+   price. Streaming: usage is parsed out of the SSE chunks; `stream_options` is forced to
    include usage. A response status of 400 or above is not charged, only tracked.
 
-## Token budgets
+The cost is stored as `billed_nano_usd` on the `openai_usage` row and as `cost_nano_usd` on
+the `llm_usage` row. That row is not charged a second time.
 
-The budget depends on the user's plan. The period is one month from the first charged
-request, then rolls. Production values:
+## Plan budgets
 
-| Plan | Tokens per period |
-| --- | --- |
-| `free` (default) | 500,000 |
-| `pro` | 2,000,000 |
-| `pro_plus` | 10,000,000 |
-| `ultra` | 10,000,000,000 |
-| `unlimited` | no cap |
-
-`GET /users/me/token-usage` returns the caller's plan, `used_tokens`, `max_tokens` and
-`period_end`.
+The limit is `limits.model_spend_usd` on the user's row in the `plans` collection, per
+period. The period is `period_months` from the first charged request, then rolls.
+`GET /users/me/token-usage` returns only the share used (`used_ratio`,
+`remaining_ratio`) and the period; users never see money.
 
 ## 429: budget exceeded
 
 Checked before the upstream call (a 429 cannot follow `http.response.start`), so it never
-costs an upstream request:
+costs an upstream request. The body names the plan and the reset, never an amount:
 
 ```json
 {
-  "detail": "Token budget exceeded for group 'free'. Limit is 500000 tokens per period. Resets at 2026-11-14T09:30:12+00:00.",
+  "detail": "Usage limit reached for plan 'free'. Resets at 2026-11-14T09:30:12+00:00.",
   "error": {
-    "message": "Token budget exceeded for group 'free'. Limit is 500000 tokens per period. Resets at 2026-11-14T09:30:12+00:00.",
+    "message": "Usage limit reached for plan 'free'. Resets at 2026-11-14T09:30:12+00:00.",
     "type": "insufficient_quota",
     "code": "token_budget_exceeded",
     "param": null

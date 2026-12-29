@@ -43,7 +43,6 @@ from bson import ObjectId
 from src.database.models.artifact import Artifact
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
-from src.database.models.user import User
 from src.services.custom_model_service import (
     build_custom_model_llm,
     custom_model_metadata,
@@ -135,12 +134,8 @@ from src.services.mcp.tool_loader import (
     load_mcp_tools_for_servers as _load_mcp_tools_for_servers,
     unavailable_servers,
 )
+from src.services.mcp.toolkit_pass import toolkit_token_for_turn
 from src.services.stream_bus import get_stream_bus
-from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
-    turn_spends_budget,
-)
 from src.utils.error_logger import persist_policy_event
 from src.utils.redaction import redact_secrets
 from src.utils.helpers import (
@@ -1490,7 +1485,9 @@ async def _build_tools(
         try:
             mcp_tools = await _load_mcp_tools_for_servers(
                 request.mcp_server_configs,
-                mcp_proxy_bearer_token=request.mcp_proxy_bearer_token,
+                mcp_proxy_bearer_token=toolkit_token_for_turn(
+                    request.mcp_proxy_bearer_token, request.mcp_user_id
+                ),
                 mcp_user_id=request.mcp_user_id,
             )
             mcp_client = getattr(mcp_tools, "_mcp_client", None)
@@ -3376,13 +3373,21 @@ def _build_agentic_latencies(
     setup_latencies: Dict[str, float],
     first_token_latency: Any = None,
     include_first_token: bool = False,
+    document_wait_s: float = 0.0,
 ) -> Dict[str, Optional[float]]:
-    """Latencies persisted on the message as ``metadata.latencies``."""
+    """Latencies persisted on the message as ``metadata.latencies``.
+
+    *document_wait_s* is the time the client held the turn before the request,
+    uploading and parsing the documents sent with it: the user waited for it,
+    so the turn time counts it and a reload shows the same total as the live
+    clock.
+    """
     # Backoffice reads these from metadata.latencies.
     # These add up to total_latency:
-    # setup_mcp_tool_loading_s, setup_checkpointer_s, setup_loading_history_s,
-    # setup_llm_resolve_s, setup_graph_compile_s, setup_sandbox_s (each omitted
-    # when that step did not run), generation_latency, and other_latency_s
+    # setup_documents_s, setup_mcp_tool_loading_s, setup_checkpointer_s,
+    # setup_loading_history_s, setup_llm_resolve_s, setup_graph_compile_s,
+    # setup_sandbox_s (each omitted when that step did not run),
+    # generation_latency, and other_latency_s
     # (whatever is left:
     # agent selection, callbacks, artifact stubs).
     # These add up to generation_latency, so they are not added on top of it:
@@ -3390,6 +3395,11 @@ def _build_agentic_latencies(
     # at zero). first_token_latency is the time until the first token, not a
     # slice of the total. fallback_latency_s is added afterwards by
     # _FallbackUse.merge_latencies.
+    if document_wait_s > 0:
+        total_latency += document_wait_s
+        if isinstance(first_token_latency, (int, float)):
+            first_token_latency += document_wait_s
+        setup_latencies = {"setup_documents_s": document_wait_s, **setup_latencies}
     latencies: Dict[str, Optional[float]] = {}
     if include_first_token:
         latencies["first_token_latency"] = first_token_latency
@@ -3556,6 +3566,7 @@ async def generate_answer_agentic(
             generation_latency=generation,
             node_latencies={},
             setup_latencies={},
+            document_wait_s=request.document_wait_seconds,
         )
         return answer, [], False, latencies, metadata, [], []
 
@@ -3889,6 +3900,7 @@ async def generate_answer_agentic(
                     generation_latency=gen_latency,
                     node_latencies=node_latencies,
                     setup_latencies=setup_latencies,
+                    document_wait_s=request.document_wait_seconds,
                 ),
                 rag_tool_names,
             )
@@ -4162,6 +4174,7 @@ async def generate_answer_agentic_stream_helper(
                     setup_latencies=setup_latencies,
                     first_token_latency=first_token_latency,
                     include_first_token=True,
+                    document_wait_s=request.document_wait_seconds,
                 ),
                 rag_tool_names,
             )
@@ -5333,24 +5346,8 @@ async def run_agentic_generation_to_bus(
             error_event(error_info),
         )
     finally:
-        try:
-            user = await User.find_by_id(user_id)
-            message = await Message.find_by_id(message_id)
-            if (
-                user
-                and message
-                and turn_spends_budget(
-                    request.custom_model_id,
-                    (message.metadata or {}).get("prompts"),
-                )
-            ):
-                token_count = count_tokens_for_texts(message.input, message.output)
-                await consume_tokens_for_user(user, token_count)
-        except Exception as consume_error:
-            logger.warning(
-                "Failed to apply token usage for agentic generation: %s",
-                consume_error,
-            )
+        # Model spend is charged per call by the llm_usage callback: a turn on
+        # the user's own model is free, its EVE fallback calls are charged.
         await bus.close(message_id)
         with contextlib.suppress(Exception):
             from src.services.cancel_manager import get_cancel_manager

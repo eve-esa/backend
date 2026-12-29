@@ -6,6 +6,7 @@ chunk_count the endpoint reports.
 """
 
 import asyncio
+import contextlib
 import io
 import time
 from types import SimpleNamespace
@@ -52,6 +53,8 @@ class FakeVectorStore:
         self.uncancellable_delay = 0.0
         # Seconds every point delete blocks its thread, as a slow Qdrant would.
         self.delete_delay = 0.0
+        # (cancel scope, seconds) of an upload deadline that starts at the first write.
+        self.pending_deadline = None
 
     def count(self, document_id=None, collection_id=None):
         return sum(
@@ -69,6 +72,10 @@ def store(monkeypatch):
 
     async def add_document_list(self, document_list, *, user_id, collection_id):
         fake.add_calls += 1
+        if fake.pending_deadline:
+            scope, seconds = fake.pending_deadline
+            fake.pending_deadline = None
+            scope.deadline = anyio.current_time() + seconds
         if fake.add_error:
             raise fake.add_error
         for doc in document_list:
@@ -113,6 +120,30 @@ def store(monkeypatch):
     )
     monkeypatch.setattr("src.config.FEATURE_CONVERSATION_DOCUMENTS", True)
     return fake
+
+
+def deadline_from_first_write(monkeypatch, store, seconds):
+    """Run the upload deadline from the first vector store write, not from the request.
+
+    Saving the upload before that write takes a varying time: 0.3 s once on CI, longer
+    than the whole 0.2 s deadline, which then expired before the write it has to cut short.
+    The route still raises its own TimeoutError from ``anyio.fail_after``.
+    """
+    real_fail_after = anyio.fail_after
+
+    @contextlib.contextmanager
+    def fail_after(delay, *args, **kwargs):
+        with real_fail_after(None, *args, **kwargs) as scope:
+            store.pending_deadline = (scope, seconds)
+            yield scope
+
+    class RouterAnyio:
+        def __getattr__(self, name):
+            return getattr(anyio, name)
+
+    router_anyio = RouterAnyio()
+    router_anyio.fail_after = fail_after
+    monkeypatch.setattr("src.routers.document.anyio", router_anyio)
 
 
 def _pdf_bytes(text: str, pad_to: int = 0) -> bytes:
@@ -270,7 +301,7 @@ async def test_wrong_type_and_oversize_use_no_slot(async_client, store, monkeypa
 
 
 async def test_deadline_rolls_everything_back(async_client, store, monkeypatch):
-    monkeypatch.setattr("src.routers.document.CONVERSATION_DOCUMENT_DEADLINE_SECONDS", 0.2)
+    deadline_from_first_write(monkeypatch, store, 0.2)
     store.delay = 2.0
     user, token = await create_test_user_and_token()
     conversation = await _conversation(user)
@@ -722,7 +753,7 @@ async def test_chunk_cap_counts_all_files_of_the_request(
 async def test_a_write_that_cannot_be_interrupted_still_ends_in_our_504(
     async_client, store, monkeypatch
 ):
-    monkeypatch.setattr("src.routers.document.CONVERSATION_DOCUMENT_DEADLINE_SECONDS", 0.2)
+    deadline_from_first_write(monkeypatch, store, 0.2)
     store.uncancellable_delay = 1.0
     # The pause before the next batch, where the expired deadline takes effect.
     store.delay = 0.05
@@ -751,7 +782,7 @@ async def test_a_write_that_cannot_be_interrupted_still_ends_in_our_504(
 async def test_rollback_is_bounded_and_keeps_slots_for_rows_it_could_not_remove(
     async_client, store, monkeypatch
 ):
-    monkeypatch.setattr("src.routers.document.CONVERSATION_DOCUMENT_DEADLINE_SECONDS", 0.2)
+    deadline_from_first_write(monkeypatch, store, 0.2)
     monkeypatch.setattr("src.routers.document.CONVERSATION_DOCUMENT_ROLLBACK_SECONDS", 0.3)
     store.delay = 2.0
     store.delete_delay = 2.0

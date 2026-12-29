@@ -24,6 +24,7 @@ from src.services.identity import (
     resolve_user_id,
 )
 from tests.utils.cleaner import cleanup_models
+from tests.utils.plans import plan, use_plans
 
 ISSUER = "https://idp.test.invalid/realms/eve"
 
@@ -223,6 +224,46 @@ async def test_provisions_a_new_user_when_nothing_matches(monkeypatch):
     finally:
         await drop_identities(subject)
         await cleanup_models([created] if created else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows,expected",
+    [
+        ([plan("free"), plan("pro", is_default=True)], "pro"),
+        ([plan("free"), plan("pro")], "free"),
+        ([], "free"),
+    ],
+)
+async def test_a_new_user_gets_the_default_plan(monkeypatch, rows, expected):
+    use_plans(monkeypatch, *rows)
+    subject = f"plan-{uuid.uuid4().hex}"
+    stub_userinfo(monkeypatch, {"email": unique_email(), "email_verified": True})
+    user_id = None
+    try:
+        user_id = await resolve_user_id(claims_for(subject), "token")
+        stored = await User.get_collection().find_one({"_id": ObjectId(user_id)})
+        assert stored["rate_limit_group"] == expected
+    finally:
+        await drop_identities(subject)
+        if user_id is not None:
+            await User.get_collection().delete_one({"_id": ObjectId(user_id)})
+
+
+@pytest.mark.asyncio
+async def test_linking_keeps_the_plan_of_the_existing_account(monkeypatch):
+    use_plans(monkeypatch, plan("free"), plan("pro", is_default=True))
+    email = unique_email()
+    existing = await User.create(email=email, rate_limit_group="free")
+    subject = f"keep-{uuid.uuid4().hex}"
+    stub_userinfo(monkeypatch, {"email": email, "email_verified": True})
+    try:
+        assert await resolve_user_id(claims_for(subject), "token") == existing.id
+        stored = await User.get_collection().find_one({"_id": ObjectId(existing.id)})
+        assert stored["rate_limit_group"] == "free"
+    finally:
+        await drop_identities(subject)
+        await cleanup_models([existing])
 
 
 @pytest.mark.asyncio

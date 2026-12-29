@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 from src.config import Config, WILEY_AUTH_TOKEN
 from src.database.models.mcp_server import MCPServer, ToolTransport
+from src.services.mcp.call_errors import exception_details, http_status
 
 import httpx
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -20,27 +21,9 @@ from contextlib import AsyncExitStack
 logger = logging.getLogger(__name__)
 
 
-def _extract_exception_details(exc: BaseException) -> List[str]:
-    """Flatten nested ExceptionGroup errors into readable detail lines."""
-    details: List[str] = []
-    if isinstance(exc, BaseExceptionGroup):
-        for sub_exc in exc.exceptions:
-            details.extend(_extract_exception_details(sub_exc))
-    else:
-        details.append(f"{type(exc).__name__}: {exc}")
-    return details
-
-
-def _http_status(exc: BaseException) -> Optional[int]:
-    """HTTP status of the first HTTPStatusError inside ``exc``, if any."""
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code
-    if isinstance(exc, BaseExceptionGroup):
-        for sub_exc in exc.exceptions:
-            status = _http_status(sub_exc)
-            if status is not None:
-                return status
-    return None
+# Kept under their old names for this module's callers.
+_extract_exception_details = exception_details
+_http_status = http_status
 
 
 def _serialize_content_item(item: Any) -> Any:

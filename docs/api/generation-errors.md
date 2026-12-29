@@ -59,7 +59,7 @@ Nothing is persisted and no SSE stream opens. The object codes sit in `detail.co
 | 429 | `rate_limited` | The user spent the request rate of this route class (`FEATURE_REQUEST_RATE_LIMIT` in enforce mode); one bucket per user, shared by the session and every API key | after `Retry-After`, 1 to 60 s |
 | 429 | `endpoint_rate_limited` | `/v1` only: a `jsc/` request for the model the chat calls while that endpoint's 429 window is open, or while another request is its probe; nothing is sent upstream | after `Retry-After`, 1 to 3600 s |
 | 429 | `overloaded` | This worker is at `MAX_INFLIGHT_GENERATIONS_PER_WORKER` | after `Retry-After: 10` |
-| 429 | none, `detail` is a string | The monthly token budget is spent. Not for an agentic turn with `custom_model_id`: the user pays that model with their own key | at the window reset, `Retry-After` when known |
+| 429 | none, `detail` is a string | The plan's usage budget for the period is spent. Not for an agentic turn with `custom_model_id`: the user pays that model with their own key | at the window reset, `Retry-After` when known |
 | 503 | `limiter_unavailable` | The rate limit store is down and `REQUEST_RATE_LIMIT_FAIL_CLOSED` is on (enforce mode only) | in a few seconds |
 
 On `/v1` the `rate_limited` and `endpoint_rate_limited` 429s also carry the

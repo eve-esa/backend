@@ -30,7 +30,7 @@ async def _resolved_url(user_id: str) -> str:
     principal = Principal(user_id, AUTH_TYPE_API_KEY, "key-1")
     scope = {"headers": [(b"authorization", b"Bearer eve_test-token")]}
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()), patch(
         f"{_PROXY}.build_proxy_app", _build
     ):
@@ -102,7 +102,7 @@ async def _tools_call(user_id: str) -> tuple[list, list, AsyncMock, AsyncMock]:
     principal = Principal(user_id, AUTH_TYPE_API_KEY, "key-1")
     hf = AsyncMock(return_value={"X-Client-Secret": "never-sent-secret"})
     with patch(
-        f"{_PROXY}.resolve_principal_from_bearer_token", AsyncMock(return_value=principal)
+        f"{_PROXY}.resolve_toolkit_principal", AsyncMock(return_value=principal)
     ), patch(f"{_PROXY}.get_cognito_token_provider", return_value=MagicMock()), patch(
         f"{_PROXY}.build_proxy_app", AsyncMock(return_value=proxy_app)
     ), patch(f"{_PROXY}.check_or_raise", AsyncMock()), patch(
