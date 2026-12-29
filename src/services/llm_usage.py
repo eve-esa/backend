@@ -231,7 +231,7 @@ def write_row(row: Dict[str, Any], *, charge: bool = False) -> None:
     """
     global _loop
     record_llm_cost(
-        row.get("endpoint"), row.get("purpose") or UNLABELLED, int(row.get("cost_nano_usd") or 0)
+        row.get("endpoint"), row.get("purpose") or UNLABELLED, row.get("cost_nano_usd")
     )
     try:
         loop = asyncio.get_running_loop()

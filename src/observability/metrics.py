@@ -13,10 +13,11 @@ Three observable gauges, all read on the exporter thread at each collection:
   bound parse) shows up here as seconds; a healthy loop stays in milliseconds.
 - ``eve.generations.in_flight``: the slots held in this worker's generation
   limiter (:mod:`src.services.load_shedding`), next to its cap.
-- ``eve.llm.circuit_open``: 1 while this worker holds an LLM endpoint's circuit
-  or rate limit window open, by ``eve.llm.endpoint``. 0 once it closes; an
-  endpoint that never failed here has no series. A circuit another worker
-  opened shows on that worker, so read the maximum over the workers.
+- ``eve.llm.circuit_open``: 1 while the fleet skips an LLM endpoint, after a
+  failure or a 429, by ``eve.llm.endpoint``. 0 once it is back; an endpoint not
+  seen open by this worker has no series. Read from the shared breaker store,
+  so every worker reports the same: take the maximum over them, never the sum.
+  With the store unset or down each worker reports its own circuits.
 
 Two counters, added to on the request path:
 
@@ -34,7 +35,7 @@ import logging
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, Optional, Set
+from typing import Callable, Dict, Iterable, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -147,12 +148,16 @@ def record_rate_limit_decision(
         logger.debug("rate limit counter add failed", exc_info=True)
 
 
-def record_llm_cost(endpoint: Optional[str], purpose: str, cost_nano_usd: int) -> None:
+def record_llm_cost(
+    endpoint: Optional[str], purpose: str, cost_nano_usd: Optional[int]
+) -> None:
     """Add one model call's cost. No-op when unpriced or metrics are off; never raises."""
     counter = _cost_counter
-    if counter is None or not cost_nano_usd or cost_nano_usd < 0:
+    if counter is None:
         return
     try:
+        if not cost_nano_usd or cost_nano_usd < 0:
+            return
         counter.add(
             cost_nano_usd / 1e9,
             {"eve.llm.endpoint": endpoint or "unknown", "purpose": purpose},
@@ -160,26 +165,28 @@ def record_llm_cost(endpoint: Optional[str], purpose: str, cost_nano_usd: int) -
     except Exception:  # noqa: BLE001 - a metric must never fail a request
         logger.debug("llm cost counter add failed", exc_info=True)
 
+
 def _default_limiter():
     from src.services.load_shedding import get_generation_limiter
 
     return get_generation_limiter()
 
 
-def _default_circuits() -> Dict[str, Dict[str, Any]]:
-    """The shared manager's circuits; empty before the first answer builds it.
+def _default_circuits() -> Dict[str, bool]:
+    """Whether each endpoint is skipped; empty before the first answer builds the manager.
 
     Looked up, never imported or built: this runs on the exporter thread.
     """
     module = sys.modules.get("src.services.generate_answer")
     manager = getattr(module, "_shared_llm_manager", None)
-    return manager.health_snapshot() if manager is not None else {}
+    return manager.skipped_endpoints() if manager is not None else {}
+
 
 def register_instruments(
     meter_provider,
     monitor: Optional[LoopLagMonitor] = None,
     limiter_getter: Optional[Callable[[], object]] = None,
-    circuits_getter: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    circuits_getter: Optional[Callable[[], Dict[str, bool]]] = None,
 ) -> None:
     """Create the gauges and the counters on ``meter_provider``. Tests pass their own sources."""
     global _rate_limit_counter, _cost_counter
@@ -202,11 +209,11 @@ def register_instruments(
         )
 
     def circuits(_options: CallbackOptions) -> Iterable[Observation]:
-        rows = circuits_getter()
-        # A success drops the row: keep reporting 0, or the last 1 would stand.
-        seen_endpoints.update(rows)
+        verdicts = circuits_getter()
+        # Keep reporting 0 after it closes, or the last 1 would stand.
+        seen_endpoints.update(name for name, is_open in verdicts.items() if is_open)
         for endpoint in sorted(seen_endpoints):
-            is_open = bool(rows.get(endpoint, {}).get("open"))
+            is_open = verdicts.get(endpoint, False)
             yield Observation(int(is_open), {"eve.llm.endpoint": endpoint})
 
     meter.create_observable_gauge(
@@ -225,7 +232,7 @@ def register_instruments(
         CIRCUIT_METRIC,
         callbacks=[circuits],
         unit="1",
-        description="1 while this worker holds the LLM endpoint's circuit or rate limit window open",
+        description="1 while the fleet skips the LLM endpoint after a failure or a 429",
     )
     _rate_limit_counter = meter.create_counter(
         RATE_LIMIT_METRIC,
@@ -244,7 +251,7 @@ def build_meter_provider(
     reader=None,
     monitor: Optional[LoopLagMonitor] = None,
     limiter_getter: Optional[Callable[[], object]] = None,
-    circuits_getter: Optional[Callable[[], Dict[str, Dict[str, Any]]]] = None,
+    circuits_getter: Optional[Callable[[], Dict[str, bool]]] = None,
 ):
     """MeterProvider with the EVE gauges; OTLP HTTP every 15 s unless ``reader``.
 
