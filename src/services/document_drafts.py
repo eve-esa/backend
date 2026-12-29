@@ -334,7 +334,9 @@ async def attach_draft(user_id: str, draft_id: str, conversation_id: str) -> Doc
         await _set(draft.id, status=DRAFT_READY, storage_bytes=charged)
         raise
     try:
-        if parsed:
+        if not parsed:
+            ingest.log_outcome(job, JOB_DONE)
+        else:
             outputs = {
                 name: folder + key.rsplit("/", 1)[1]
                 for name, key in (draft.result.get("outputs") or {}).items()

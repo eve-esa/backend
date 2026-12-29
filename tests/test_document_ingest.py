@@ -408,6 +408,49 @@ async def test_a_parse_timeout_keeps_the_files_already_ready(async_client, world
         await _cleanup(user, coll)
 
 
+def _outcomes(caplog) -> list:
+    """The ``eve.ingest.*`` attributes of each document_ingest.finished line."""
+    return [
+        {k.removeprefix("eve.ingest."): v for k, v in vars(r).items() if k.startswith("eve.ingest.")}
+        for r in caplog.records
+        if r.getMessage().startswith("document_ingest.finished")
+    ]
+
+async def test_a_failed_job_logs_its_outcome_once(async_client, world, caplog):
+    caplog.set_level("INFO", logger=document_ingest.__name__)
+    user, headers, coll = await _setup(async_client)
+    try:
+        body = (await _upload(async_client, headers, coll, name="secret plan.pdf")).json()
+        await _parser_answers(world, await _send(world), status="failed", error_code="ocr_unreadable")
+
+        [outcome] = _outcomes(caplog)
+        assert outcome.pop("seconds") >= 0
+        assert outcome == {
+            "job_id": body["job_id"], "status": "failed", "error_code": "document_unreadable",
+            "files": 1, "failed_files": 1, "attempts": 1, "embedded": True,
+        }
+        [line] = [r for r in caplog.records if r.getMessage().startswith("document_ingest.finished")]
+        assert "secret plan" not in str(vars(line))
+    finally:
+        await _cleanup(user, coll)
+
+async def test_a_partly_failed_job_is_done_and_counts_the_failed_file(async_client, world, caplog):
+    caplog.set_level("INFO", logger=document_ingest.__name__)
+    user, headers, coll = await _setup(async_client)
+    try:
+        await _upload_two(async_client, headers, coll)
+        await process_job(await claim_next_job())
+        first, second = world.sent
+        await _parser_answers(world, first)
+        assert _outcomes(caplog) == []  # still waiting for the other file
+        await _parser_answers(world, second, status="failed", error_code="ocr_unreadable")
+
+        [outcome] = _outcomes(caplog)
+        assert (outcome["status"], outcome["files"], outcome["failed_files"]) == ("done", 2, 1)
+        assert "error_code" not in outcome
+    finally:
+        await _cleanup(user, coll)
+
 async def test_two_deliveries_of_one_result_embed_once(async_client, world):
     import asyncio
 
@@ -915,7 +958,8 @@ async def test_a_pdf_read_in_the_sandbox_is_ready_without_chunks_or_points(
         await cleanup_models([user])
 
 
-async def test_an_md_read_in_the_sandbox_skips_the_parser(async_client, world, sandbox_mode):
+async def test_an_md_read_in_the_sandbox_skips_the_parser(async_client, world, sandbox_mode, caplog):
+    caplog.set_level("INFO", logger=document_ingest.__name__)
     from src.services.conversation_documents import (
         attached_document_files,
         list_conversation_documents,
@@ -931,6 +975,8 @@ async def test_an_md_read_in_the_sandbox_skips_the_parser(async_client, world, s
         assert resp.json()["status"] == "done"
         assert [d["status"] for d in resp.json()["documents"]] == ["ready"]
         assert await claim_next_job() is None
+        [outcome] = _outcomes(caplog)
+        assert (outcome["status"], outcome["embedded"]) == ("done", False)
 
         assert world.sent == []  # its original is the text: nothing to parse
         job = await _job(async_client, headers, resp.json()["job_id"])
