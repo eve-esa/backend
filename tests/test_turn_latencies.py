@@ -1,14 +1,13 @@
 """The ``turn.latencies`` log line: stage timings of one saved turn."""
 
 import logging
+from unittest.mock import AsyncMock
 
 import pytest
 
 from src import observability
 from src.observability.context import log_turn_latencies, record_kind
 from src.observability.redaction import RedactionFilter
-
-pytestmark = pytest.mark.no_db
 
 LOGGER = "src.observability.context"
 
@@ -17,6 +16,7 @@ def _lines(caplog):
     return [r for r in caplog.records if r.getMessage().startswith("turn.latencies ")]
 
 
+@pytest.mark.no_db
 def test_agentic_turn(caplog):
     caplog.set_level(logging.INFO, logger=LOGGER)
     log_turn_latencies(
@@ -46,6 +46,7 @@ def test_agentic_turn(caplog):
     assert not any(key.startswith("eve.latency.node") for key in vars(line))
 
 
+@pytest.mark.no_db
 def test_classic_generation_maps_to_generation(caplog):
     caplog.set_level(logging.INFO, logger=LOGGER)
     log_turn_latencies(
@@ -65,6 +66,7 @@ def test_classic_generation_maps_to_generation(caplog):
     assert not hasattr(line, "eve.rag.documents")
 
 
+@pytest.mark.no_db
 @pytest.mark.parametrize("latencies", [None, {}, {"first_token_latency": 1.0}])
 def test_no_line_without_a_total(caplog, latencies):
     caplog.set_level(logging.INFO, logger=LOGGER)
@@ -72,6 +74,7 @@ def test_no_line_without_a_total(caplog, latencies):
     assert not _lines(caplog)
 
 
+@pytest.mark.no_db
 def test_attributes_reach_the_exported_log_records():
     """The dashboards read these keys from LogAttributes: the production handler keeps them."""
     from opentelemetry.sdk._logs import LoggerProvider
@@ -103,3 +106,43 @@ def test_attributes_reach_the_exported_log_records():
     assert dict(kind.attributes)["eve.kind"] == "rag"
     assert dict(kind.attributes)["eve.component"] == "RERANKER"
     assert dict(kind.attributes)["eve_kind"] == "rag"
+
+# ─── the routes that save the message themselves ─────────────────────────────
+
+_TOTAL = {"total_latency": 2.5}
+_AGENTIC = AsyncMock(return_value=("An answer.", [{}], True, dict(_TOTAL), {}, [], []))
+_CLASSIC = AsyncMock(return_value=("An answer.", [], False, dict(_TOTAL), {}, []))
+
+@pytest.mark.parametrize("agentic", [True, False], ids=["agentic", "classic"])
+async def test_each_non_stream_route_writes_one_line(async_client, monkeypatch, caplog, agentic):
+    from src.database.models.conversation import Conversation
+    from src.database.models.message import Message
+    from tests.utils.cleaner import cleanup_models
+    from tests.utils.utils import create_test_user_and_token
+
+    monkeypatch.setattr("src.routers.message.generate_answer_agentic", _AGENTIC)
+    monkeypatch.setattr("src.routers.message.generate_answer", _CLASSIC)
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    user, token = await create_test_user_and_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    conversation = Conversation(user_id=user.id, name="latencies")
+    await conversation.save()
+    url = f"/conversations/{conversation.id}"
+    try:
+        route = "generate-agentic" if agentic else "messages"
+        created = await async_client.post(f"{url}/{route}", json={"query": "hi"}, headers=headers)
+        assert created.status_code == 200, created.text
+        message_id = created.json()["id"]
+        (line,) = _lines(caplog)
+        assert getattr(line, "eve.message_id") == message_id
+        assert getattr(line, "eve.latency.total_s") == 2.5
+        assert getattr(line, "eve.rag.documents") == (1 if agentic else 0)
+
+        caplog.clear()
+        retried = await async_client.post(f"{url}/messages/{message_id}/retry", headers=headers)
+        assert retried.status_code == 200, retried.text
+        (line,) = _lines(caplog)
+        assert getattr(line, "eve.message_id") == message_id
+    finally:
+        saved = await Message.find_all(filter_dict={"conversation_id": conversation.id})
+        await cleanup_models([*saved, conversation, user])

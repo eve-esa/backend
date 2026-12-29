@@ -77,7 +77,7 @@ from src.services.token_rate_limiter import (
     enforce_token_budget_or_raise,
     enforce_turn_budget_or_raise,
 )
-from src.observability.context import current_trace_id
+from src.observability.context import current_trace_id, log_turn_latencies
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -792,6 +792,7 @@ async def create_message(
             )
         message.metadata = existing_metadata
         await message.save()
+        log_turn_latencies(message.id, latencies, documents_data)
         await consume_tokens_for_user(
             requesting_user, count_tokens_for_texts(original_query, answer)
         )
@@ -963,6 +964,7 @@ async def retry(
             message.metadata = existing_metadata
             await message.save()
             generation_persisted = True
+            log_turn_latencies(message.id, latencies, documents)
             await consume_tokens_for_user(
                 requesting_user, count_tokens_for_texts(message.input, answer)
             )
@@ -1035,6 +1037,7 @@ async def retry(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
+        log_turn_latencies(message.id, latencies, documents_data)
         await consume_tokens_for_user(
             requesting_user, count_tokens_for_texts(message.input, answer)
         )
@@ -2308,6 +2311,7 @@ async def create_agentic_message(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
+        log_turn_latencies(message.id, latencies, documents)
         await consume_tokens_for_user(
             requesting_user, count_tokens_for_texts(request.query, answer)
         )
