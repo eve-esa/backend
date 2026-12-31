@@ -5,6 +5,9 @@ uvicorn==0.54.0
 uvloop==0.23.0
 httptools==0.8.0
 fastapi==0.142.2
+# Pulled in by fastapi, pinned on purpose: 4.17.0 waits for the worker thread when a call is
+# cancelled, so Stop during a file copy and the storage time limits react late.
+anyio==4.16.0
 # AG-UI 1.0 event models and SSE encoder for the agentic stream (src/services/agui).
 ag-ui-protocol==1.0.0
 python-dotenv==1.2.3
