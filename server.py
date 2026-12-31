@@ -38,7 +38,6 @@ from src.routers import (
     mcp_server_router,
     skill_router,
     subagent_router,
-    migration_router,
     message_router,
     sandbox_router,
     user_router,
@@ -117,10 +116,6 @@ def register_routers(app: FastAPI):
     # Internal, in-VPC only: the observability Asana sink reads any bug report.
     # Same edge block and shared secret.
     app.include_router(internal_bug_reports_router, tags=["Internal"])
-
-    # TEMPORARY: serves the Cognito Migrate-user Lambda during the cutover.
-    # Removed with src/routers/migration.py in the cleanup PR.
-    app.include_router(migration_router, tags=["Migration"])
 
 
 # The fields FastAPI's 422 keeps. ``input`` is the rejected value (a whole body
