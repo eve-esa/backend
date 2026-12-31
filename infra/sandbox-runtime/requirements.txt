@@ -1,0 +1,20 @@
+# Python packages in the sandbox image (/opt/venv). The agent can pip install
+# more at run time; anything most conversations need belongs here.
+# Left out to keep the image small: pyarrow (155 MB, only for Parquet/Feather).
+# rasterio and pyogrio are built against Ubuntu's GDAL in the Dockerfile.
+numpy
+pandas
+scipy
+matplotlib
+seaborn
+pillow
+requests
+openpyxl
+shapely
+pyproj
+rasterio
+geopandas
+xarray
+netCDF4
+h5py
+scikit-learn

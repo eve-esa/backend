@@ -1,15 +1,18 @@
 mcp:
   servers:
     eve-mcp-demo:
-      url: "https://custom-agents-dev-mcp.scholargateway.ai/mcp"
+      url: "https://custom-connector-v2.scholargateway.ai/mcp"
       transport: "streamable_http"
       enabled: true
 
+# The model budget switch and plan id aliases. The plans and their caps are
+# rows of the `plans` collection (seed: plans.yaml), not config.
 token_rate_limit:
   enabled: true
-  default_group: "eve_free"
   aliases:
-    free: "eve_free"
-    pro: "eve_standard"
-    pro+: "eve_advanced"
-    ultra: "eve_enterprise"
+    eve_free: "free"
+    eve_standard: "pro"
+    eve_advanced: "pro_plus"
+    eve_enterprise: "ultra"
+    "pro+": "pro_plus"
+    default: "free"

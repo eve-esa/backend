@@ -20,13 +20,33 @@ on:
       - "Dockerfile"
       - "start.sh"
       - "create_user.sh"
+      - "agents.ref"
       - ".github/workflows/deploy-dev.yml"
       - ".github/workflows/deploy-ecs.yml"
   workflow_dispatch:
+    inputs:
+      agents-ref:
+        description: "agents git ref to install (SHA or tag). Empty resolves the agents main SHA."
+        required: false
+        type: string
+        default: ""
   # release.yml calls this for the release commit, which touches only version.txt and
   # CHANGELOG.md and so falls outside the path filter above. The staging promotion resolves the
   # image from the tagged commit's short SHA, so that commit has to be built before it runs.
+  # It passes agents-ref from agents.ref. A push or a dispatch with an empty input installs
+  # the current agents main SHA instead, which is what dev tracks.
   workflow_call:
+    inputs:
+      agents-ref:
+        description: "agents git ref to install. Empty resolves the agents main SHA."
+        required: false
+        type: string
+        default: ""
+      deploy:
+        description: "Deploy the image to dev after the build. release.yml passes false: its image is for staging, and dev keeps tracking agents main."
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: deploy-dev
@@ -59,6 +79,38 @@ jobs:
           SHORT_SHA="${SHORT_SHA:0:7}"
           echo "short-sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
 
+      # A SHA, not the branch name. The Dockerfile caches the agents install on this
+      # string, so "main" would reuse a stale layer after agents main moved.
+      - name: Resolve the agents ref
+        id: agents
+        env:
+          AGENTS_REF: ${{ inputs.agents-ref || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "${AGENTS_REF}" ]; then
+            REF="${AGENTS_REF}"
+          else
+            # Dev tracks agents main. Look up its current SHA on every build, so a
+            # backend push cannot put dev back on an old agents commit. CI does the
+            # same lookup. See .github/workflows/ci.yml.
+            REF="$(git ls-remote https://github.com/eve-esa/agents.git refs/heads/main | cut -f1)"
+            if ! [[ "${REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: could not resolve agents main to a SHA (got '${REF}')"
+              exit 1
+            fi
+          fi
+          if [ -z "${REF}" ]; then
+            echo "ERROR: could not resolve an agents ref"
+            exit 1
+          fi
+          # The ref goes into an image tag below, and ECR tags allow only these characters.
+          if ! [[ "${REF}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "ERROR: agents ref '${REF}' cannot be part of an image tag"
+            exit 1
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "Installing eve-esa-agents @ ${REF}"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
@@ -79,8 +131,14 @@ jobs:
           # exists yet at this point, so deploy-ecs.yml injects it as APP_VERSION instead.
           build-args: |
             GIT_SHA=${{ steps.meta.outputs.short-sha }}
+            AGENTS_REF=${{ steps.agents.outputs.ref }}
+          # sha-<short>-agents-<ref> names the backend commit AND the agents code in the image.
+          # promote-staging.yml reads only that tag, with the agents.ref of the release, so a later
+          # build of the same commit with agents main cannot replace what staging receives. The
+          # plain sha-<short> tag moves to whichever build of the commit ran last.
           tags: |
             ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:sha-${{ steps.meta.outputs.short-sha }}
+            ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:sha-${{ steps.meta.outputs.short-sha }}-agents-${{ steps.agents.outputs.ref }}
             ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-1.amazonaws.com/esa-eve-dev-app-backend:latest
           provenance: false
           cache-from: type=gha
@@ -89,6 +147,10 @@ jobs:
   deploy:
     name: Deploy
     needs: build
+    # A push or a dispatch has no deploy input, so it deploys. Compare as JSON text:
+    # GitHub's != coerces null and false both to 0, so "inputs.deploy != false" skipped
+    # every push.
+    if: ${{ toJSON(inputs.deploy) != 'false' }}
     # The called workflow's job requests id-token; a caller job must grant at least that.
     permissions:
       id-token: write

@@ -92,7 +92,9 @@ async def enforce_rate_limit(user_id: str, now: Optional[datetime] = None) -> No
     if cap <= 0:
         return
     now = now or datetime.now(timezone.utc)
-    recent = await BugReport.count_documents(_window_filter(user_id, now))
+    recent = await BugReport.get_primary_collection().count_documents(
+        _window_filter(user_id, now)
+    )
     if recent >= cap:
         raise _throttled()
 
@@ -106,10 +108,11 @@ async def _is_among_first_in_window(user_id: str, report_id: str, now: datetime)
     ``api_keys``. It narrows the race, it does not close it: ``_id`` is minted
     before the insert commits, so a row with a lower id that becomes visible
     after a higher one has already passed can let a burst overshoot by one or
-    two. Fine for a throttle whose job is to stop a flood.
+    two. Fine for a throttle whose job is to stop a flood. Read on the primary:
+    a secondary may not hold the row just inserted yet.
     """
     cursor = (
-        BugReport.get_collection()
+        BugReport.get_primary_collection()
         .find(_window_filter(user_id, now), {"_id": 1})
         .sort("_id", 1)
         .limit(_rate_limit_cap())
@@ -227,6 +230,22 @@ async def create_bug_report(
 
     emit_created_event(report)
     return BugReportCreatedResponse(id=report.id, created_at=report.timestamp)
+
+
+async def get_report(report_id: str) -> BugReport:
+    """The report whoever wrote it, otherwise 404.
+
+    For trusted in-VPC callers only (``src/routers/internal_bug_reports.py``):
+    no author filter. A malformed id answers like a missing one.
+    """
+    try:
+        oid = ObjectId(report_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Bug report not found")
+    doc = await BugReport.get_collection().find_one({"_id": oid})
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Bug report not found")
+    return BugReport.from_dict(doc)
 
 
 async def get_owned_report(report_id: str, user: User) -> BugReport:

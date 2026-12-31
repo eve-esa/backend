@@ -24,6 +24,35 @@ TOKEN_OVERFLOW_LIMIT = 7_000
 MCP_MAX_TOP_N = 20
 MAX_PRIVATE_DOCUMENTS = 150
 
+# Documents attached to one conversation (POST /conversations/{id}/documents).
+# They also count against MAX_PRIVATE_DOCUMENTS.
+MAX_CONVERSATION_DOCUMENTS = 10
+# Per file. 100 MB when the upload goes to document-parser (FEATURE_BACKGROUND_INGEST); the
+# inline path reads every file and parses it inside the request, so it keeps 10 MB.
+MAX_CONVERSATION_DOCUMENT_BYTES = 100 * 1024 * 1024
+MAX_INLINE_CONVERSATION_DOCUMENT_BYTES = 10 * 1024 * 1024
+# Per request, all files together, after splitting: 600 chunks are 19 batches of
+# 32, which embed well inside the deadline below. Past it the request is
+# refused before any embedding call.
+MAX_CONVERSATION_DOCUMENT_CHUNKS = 600
+CONVERSATION_DOCUMENT_EXTENSIONS = (".pdf", ".txt", ".md")
+# Time budget of one upload, under CloudFront's 120 s origin read timeout so the
+# client always gets our coded 504 instead of CloudFront's bare one:
+#   80 s  parse, embed and upsert (the deadline)
+# + 10 s  one Qdrant call already in flight when it expires: the upsert cannot be
+#         interrupted, so its HTTP timeout is what bounds the overrun
+# + 15 s  rollback
+# = 105 s worst case.
+CONVERSATION_DOCUMENT_DEADLINE_SECONDS = 80
+CONVERSATION_DOCUMENT_QDRANT_TIMEOUT_SECONDS = 10
+CONVERSATION_DOCUMENT_ROLLBACK_SECONDS = 15
+# Budget for the Qdrant point delete of one document, or of a conversation's
+# whole collection. delete_private_docs makes a few calls of at most
+# CONVERSATION_DOCUMENT_QDRANT_TIMEOUT_SECONDS each; this bounds them together,
+# well under the 120 s CloudFront timeout, so a hung Qdrant answers our 500 and
+# the rows stay for a retry.
+CONVERSATION_DOCUMENT_DELETE_SECONDS = 30
+
 EVE_PUBLIC_COLLECTION_NAME_PROD = "qwen-512-filtered"
 
 PRIVATE_COLLECTION_NAME_PROD = "private-collections"
@@ -58,39 +87,49 @@ def private_collection_name_for(environment: str) -> str:
 # Fallback LLM options
 FALLBACK_LLM = "mistral-vanilla"  # Vanilla Mistral 3.2 24B as fallback
 
-JSC_DEFAULT_RERANKER_MODEL = "alias-qwen3-4b-reranking"
-DEEPINFRA_DEFAULT_RERANKER_MODEL = "Qwen/Qwen3-Reranker-4B"
-RERANKER_MODEL = JSC_DEFAULT_RERANKER_MODEL
-
+# ``slug``: the lowercase provider name the UI shows on citations and source
+# cards (src/services/sources/descriptors.py). A collection without one gets a
+# slug derived from its alias or name.
 WILEY_PUBLIC_COLLECTIONS = [
     {
         "name": "Wiley AI Gateway",
-        "description": """This dataset contains 67,507 scholarly articles spanning a wide range of subject areas within the Earth and Environmental Sciences. The bulk of the content is drawn from Wiley's proprietary Earth Science, Meteorology, Climate Science, and Environmental Studies journals.
-
-In addition to Wiley-owned publications, the dataset includes a significant body of work from the American Geophysical Union (AGU), representing key contributions in geophysics, atmospheric science, hydrology, and oceanography. Complementing these are notable clusters of society-owned titles, such as those published by the Royal Meteorological Society and the British Ecological Society, which extend coverage into meteorology, ecology, and environmental biology.
-
-Together, this collection provides a comprehensive representation of the Earth and Environmental Sciences, blending proprietary Wiley titles with society publications to create a rich corpus of contemporary and legacy research outputs.""",
-        "num_documents": 67507,
+        "slug": "wiley",
+        "description": (
+            "Peer-reviewed full text from Wiley's portfolio of more than 2,000 journals, "
+            "across the sciences, medicine, engineering, business, law and the humanities. "
+            "Coverage follows Wiley's publishing portfolio, so disciplines are not equally "
+            "represented. Search covers article text only, not figures, images or "
+            "supplementary data. Retracted articles are excluded."
+        ),
     },
 ]
 
 PUBLIC_COLLECTIONS = [
     {
         "name": "esa-rag-scraped-qwen3-newpipeline",
+        "slug": "esa",
         "alias": "ESA EO Knowledge Base",
         "description": "Curated collection of resources from ESA-related platforms and portals. It includes materials from ESA Earth Online, the Newcomers Earth Observation Guide, EO Portal, Sentiwiki, EO for Society publications, the CEOS ESA Catalogue, and the ESA Open Science Catalog. The dataset covers heterogeneous content such as web articles, technical documentation, instruments, datasets, and applications. Metadata has been systematically extracted and obtained, including URLs and titles. This collection contains around 100.000 documents.",
     },
     {
         "name": "qwen-512-filtered",
+        "slug": "oa",
         "alias": "EVE open access",
-        "description": "Open-access collection of Earth Observation materials sourced from publishers and platforms such as MDPI, Springer, IOPscience, SagePub, EOGE, EOS, ISPRS,  and others. The dataset spans a wide range of content types, including research papers, journal articles, blog posts, and web pages. Alongside the documents, metadata has been systematically extracted to facilitate search and downstream analysis. All collected resources are compliant with current legislation regarding data use and accessibility. This collection contains about 250.00 documents.",
+        "description": "Open-access collection of Earth Observation materials sourced from publishers and platforms such as MDPI, Springer, IOPscience, SagePub, EOGE, EOS, ISPRS,  and others. The dataset spans a wide range of content types, including research papers, journal articles, blog posts, and web pages. Alongside the documents, metadata has been systematically extracted to facilitate search and downstream analysis. All collected resources are compliant with current legislation regarding data use and accessibility. This collection contains about 275,000 documents.",
     },
     {
         "name": "wikipedia-512",
+        "slug": "wikipedia",
         "alias": "Wikipedia EO",
         "description": "This collection brings together Wikipedia articles related to Earth Observation (EO). The content is intended to provide accessible, introductory information about EO concepts, technologies, and organizations active in the field. Please note that these articles are not peer-reviewed scientific publications. Instead, they are written for a general audience and aim to give broad overviews rather than in-depth, expert analyses. Users should treat this collection as a starting point for understanding EO, and complement it with specialized, peer-reviewed sources when deeper or technical knowledge is required. This collection contains about 2000 documents.",
     },
 ]
+
+# Collections outside the catalog that still belong to a known provider, by
+# name prefix: every ESA scrape pipeline is "esa".
+PUBLIC_COLLECTION_SLUG_PREFIXES = {
+    "esa-rag-scraped-": "esa",
+}
 
 SCRAPING_DOG_ALL_URLS = [
     "https://earth.esa.int/eogateway",

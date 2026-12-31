@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from src.config import EVE_JSC_TIMEOUT, MAIN_MODEL_TIMEOUT
@@ -35,8 +37,8 @@ def test_build_custom_client_does_not_change_selected_llm_type(monkeypatch):
     manager.set_selected_llm_type(LLMType.Main.value)
 
     monkeypatch.setattr(
-        "src.core.llm_manager.ChatOpenAI",
-        lambda **kwargs: object(),
+        "src.core.llm_manager.ReasoningChatOpenAI",
+        lambda **kwargs: SimpleNamespace(profile=None),
     )
 
     manager.build_custom_client(
@@ -163,9 +165,17 @@ def test_each_endpoint_carries_its_own_first_token_budget(
     monkeypatch, getter, base_url_attr, api_key_name, expected_timeout
 ):
     captured = {}
-    monkeypatch.setattr(
-        "src.core.llm_manager.ChatOpenAI", lambda **kwargs: captured.update(kwargs)
-    )
+
+    class _Client:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+        def guard(self, health, llm_type):
+            return self
+
+    # The JSC clients are the rate-limit aware subclass.
+    for name in ("MainChatOpenAI", "ReasoningChatOpenAI", "BreakerAwareChatOpenAI"):
+        monkeypatch.setattr(f"src.core.llm_manager.{name}", _Client)
     monkeypatch.setattr(f"src.core.llm_manager.{api_key_name}", "test-key")
     manager = LLMManager()
     monkeypatch.setattr(manager, base_url_attr, "https://endpoint.example/v1")
@@ -201,3 +211,21 @@ def test_legacy_names_in_endpoint_order_are_canonicalised(monkeypatch):
         "src.core.llm_manager.EVE_ENDPOINT_ORDER", "runpod,mistral"
     )
     assert manager.resolve_chain(None) == ["main", "fallback"]
+
+
+def test_missing_satcom_urls_warn_once_per_process(monkeypatch, caplog):
+    monkeypatch.setattr("src.core.llm_manager.SATCOM_SMALL_BASE_URL", "")
+    monkeypatch.setattr("src.core.llm_manager.SATCOM_LARGE_BASE_URL", "")
+    monkeypatch.setattr("src.core.llm_manager._satcom_missing_warned", False)
+
+    with caplog.at_level("WARNING", logger="src.core.llm_manager"):
+        first = LLMManager()
+        second = LLMManager()
+
+    warnings = [r for r in caplog.records if "Satcom clients not available" in r.message]
+    assert len(warnings) == 1
+    for manager in (first, second):
+        assert manager._satcom_small_base_url is None
+        assert manager._satcom_large_base_url is None
+        assert manager._satcom_small_chat_openai is None
+        assert manager._satcom_large_chat_openai is None

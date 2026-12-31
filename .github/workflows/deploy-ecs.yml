@@ -30,7 +30,7 @@ on:
         required: false
         type: string
       promote-from-tag:
-        description: "Tag to read in the SOURCE registry. Defaults to the version: staging reads a sha-<short> tag from dev, prod reads the version from staging."
+        description: "Tag to read in the SOURCE registry. Defaults to the version: staging reads a sha-<short>-agents-<agents.ref> tag from dev, prod reads the version from staging."
         required: false
         type: string
 

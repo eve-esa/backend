@@ -44,6 +44,19 @@ Inside the container, run the following command:
 python -m src.commands.create_user test@gmail.com test
 ```
 
+### Read-only commands
+
+These connect without creating indexes, so they work with the reader database
+credential (prod has no writer by design):
+
+- `python -m src.commands.report_duplicate_emails`
+- `python -m src.commands.send_cohort_invite --cohort <name>` without `--apply`
+- `python -m src.commands.gc_mcp_artifacts` without `--apply`
+- `python -m src.commands.migrate_custom_model_secrets --dry-run`
+- `python -m src.commands.reconcile_private_document_counters` without `--apply`
+
+With `--apply` (or without `--dry-run`) they write and need the writer.
+
 ### Run Tests
 
 To run the tests, run the following command inside the container:
@@ -66,8 +79,11 @@ source venv/bin/activate
 ### Install Dependencies
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
+
+`requirements-dev.txt` adds the test suite and the docs toolchain to `requirements.txt`, which is
+all the production image installs.
 
 ### Start the Server
 

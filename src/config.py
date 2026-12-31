@@ -1,6 +1,7 @@
 # src/config.py
 import json
 import logging
+import math
 import os
 import sys
 from typing import Any, Dict, Optional
@@ -8,7 +9,7 @@ from typing import Any, Dict, Optional
 import yaml
 from dotenv import load_dotenv
 
-from src.constants import private_collection_name_for
+from src.constants import MODEL_CONTEXT_SIZE, private_collection_name_for
 
 # Default True so a local `.env` still wins over leftover shell exports.
 # Docker Compose sets LOAD_DOTENV_OVERRIDE=false so fixture URLs (and AUTH_*)
@@ -35,10 +36,7 @@ def getenv_or(name: str, default: str = "") -> str:
 # ENV VARIABLES
 QDRANT_URL = os.getenv("QDRANT_URL").strip()
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY").strip()
-SATCOM_QDRANT_URL = os.getenv("SATCOM_QDRANT_URL").strip()
-SATCOM_QDRANT_API_KEY = os.getenv("SATCOM_QDRANT_API_KEY").strip()
 DEEPINFRA_API_TOKEN = os.getenv("DEEPINFRA_API_TOKEN", "").strip()
-SILICONFLOW_API_TOKEN = os.getenv("SILICONFLOW_API_TOKEN", "").strip()
 SATCOM_RUNPOD_API_KEY = os.getenv("SATCOM_RUNPOD_API_KEY", "").strip()
 
 # Main and Fallback LLM URLs (OpenAI-compatible format)
@@ -52,7 +50,33 @@ MAIN_MODEL_NAME = os.getenv("MAIN_MODEL_NAME", "eve-esa/eve_v0.1").strip()
 FALLBACK_MODEL_NAME = os.getenv("FALLBACK_MODEL_NAME", "mistral-small-latest").strip()
 
 MODEL_TIMEOUT = int(os.getenv("MODEL_TIMEOUT", 13))
+# Seconds to the first answer token. Default 120. Starts at generation and
+# restarts on each tool call and tool result. Also the cap on one LLM call.
+# The turn itself is cut at AGENTIC_TURN_DEADLINE (default 480).
 AGENTIC_TIMEOUT = int(os.getenv("AGENTIC_TIMEOUT", 120))
+# deepagents writes a tool result to /large_tool_results/ past this many
+# tokens. Passed to compile only when the graph declares the parameter.
+TOOL_RESULT_MAX_TOKENS = int(os.getenv("TOOL_RESULT_MAX_TOKENS", "20000"))
+# Deep-graph summarization. The chat models have no profile window, so the
+# fractions are applied to AGENT_CONTEXT_WINDOW_TOKENS. Passed to compile
+# only when the graph declares the parameter.
+AGENT_CONTEXT_WINDOW_TOKENS = int(
+    os.getenv("AGENT_CONTEXT_WINDOW_TOKENS", str(MODEL_CONTEXT_SIZE))
+)
+SUMMARY_TRIGGER_FRACTION = float(os.getenv("SUMMARY_TRIGGER_FRACTION", "0.85"))
+SUMMARY_KEEP_FRACTION = float(os.getenv("SUMMARY_KEEP_FRACTION", "0.10"))
+SUMMARY_MAX_TOKENS = int(os.getenv("SUMMARY_MAX_TOKENS", "2000"))
+TRUNCATE_ARGS_MAX_CHARS = int(os.getenv("TRUNCATE_ARGS_MAX_CHARS", "2000"))
+
+# Model facts from models.dev (context window, prices, capabilities), refreshed
+# by hand with src/commands/refresh_model_metadata.py.
+PROVIDER_MODEL_METADATA_PATH = getenv_or(
+    "PROVIDER_MODEL_METADATA_PATH", "provider_model_metadata.json"
+)
+
+# Standing rules. Prepended to the deep system prompt, which compaction does
+# not rewrite. Empty means there is nothing to pin.
+PINNED_CONTEXT = os.getenv("PINNED_CONTEXT", "")
 
 SATCOM_SMALL_MODEL_NAME = os.getenv(
     "SATCOM_SMALL_MODEL_NAME", "esa-sceva/satcom-chat-8b"
@@ -69,6 +93,16 @@ EVE_JSC_MODEL_NAME = os.getenv("EVE_JSC_MODEL_NAME", "alias-eve").strip()
 # provider (Jülich), so inheriting it only turns a missing-config error into a
 # confusing 401 from the upstream. Blank means unusable, and says so.
 EVE_JSC_API_KEY = getenv_or("EVE_JSC_API_KEY")
+# A second model on the same JSC endpoint and key, its own llm_type so EVE-Instruct
+# keeps EVE_JSC_MODEL_NAME, here and on /v1. Blank means the type is not offered:
+# no default, because llm_type is not checked against the catalog, so a set alias
+# is callable by any client whether or not the picker lists it.
+JSC_LARGE_MODEL_NAME = getenv_or("JSC_LARGE_MODEL_NAME")
+# Platform model names (comma separated) that accept an image, also inside a tool
+# result. Every other platform model is marked text-only, so the deep agent's
+# read_file gives it a notice naming the image instead of the image itself
+# (EVE-Instruct answers 400 to an image). Custom models are not affected.
+IMAGE_INPUT_MODEL_NAMES = getenv_or("IMAGE_INPUT_MODEL_NAMES")
 
 JSC_EMBEDDING_API_KEY = getenv_or("JSC_EMBEDDING_API_KEY") or EVE_JSC_API_KEY
 JSC_EMBEDDING_MODEL_NAME = getenv_or(
@@ -83,19 +117,52 @@ DEEPINFRA_EMBEDDING_API_KEY = (
     or getenv_or("EMBEDDING_API_KEY")
     or DEEPINFRA_API_TOKEN
 )
+# Embedding providers, tried in order. DeepInfra first: Blablador no longer serves
+# a 2560-d Qwen3-Embedding-4B, which is what every collection is indexed with, so
+# the JSC call only added a failed request to every query.
+EMBEDDING_PROVIDER_ORDER = [
+    name.strip()
+    for name in os.getenv("EMBEDDING_PROVIDER_ORDER", "deepinfra,jsc").split(",")
+    if name.strip()
+]
 JSC_RERANKER_API_KEY = getenv_or("JSC_RERANKER_API_KEY") or EVE_JSC_API_KEY
 JSC_RERANKER_MODEL_NAME = getenv_or(
     "JSC_RERANKER_MODEL_NAME", "alias-qwen3-4b-reranking"
 )
+# Rerankers tried in order on the classic answer path, comma-separated. Known
+# names: "jsc" (EVE_JSC_BASE_URL plus JSC_RERANKER_API_KEY or EVE_JSC_API_KEY)
+# and "deepinfra" (DEEPINFRA_API_TOKEN). Unknown names are skipped with a
+# warning, unconfigured providers are skipped. When no provider answers, the
+# candidates keep their retrieval order so the answer keeps its sources.
+# DeepInfra goes first: JSC /v1/rerank refuses the 25 to 45 long candidates a
+# turn sends (HTTP 500), so it stays as the fallback.
+DEFAULT_RERANK_PROVIDER_ORDER = "deepinfra,jsc"
+RERANK_PROVIDER_ORDER = getenv_or("RERANK_PROVIDER_ORDER", DEFAULT_RERANK_PROVIDER_ORDER)
+# Each candidate is sent to the reranker cut to this many characters (0 sends
+# the full text). Rerank latency grows with the tokens sent: DeepInfra took
+# p50 4.6 s on 43 to 60 full candidates, past the per-attempt cap, and JSC
+# answers 500 on long requests. Only the text sent changes, never the list.
+RERANK_MAX_CHARS_PER_CANDIDATE = int(getenv_or("RERANK_MAX_CHARS_PER_CANDIDATE", "1500"))
 
 # Ordered EVE endpoint chain, comma-separated llm_type names. Unconfigured
 # entries are dropped at resolution time and "fallback" is always appended
 # last, so a chain can never end without a last resort.
 EVE_ENDPOINT_ORDER = os.getenv("EVE_ENDPOINT_ORDER", "eve_jsc,main,fallback").strip()
 EVE_ENDPOINT_COOLDOWN_S = float(os.getenv("EVE_ENDPOINT_COOLDOWN_S", "120"))
+# With REDIS_URL set, open endpoint circuits are shared by every worker through
+# Valkey (src/core/llm_health.py). False keeps each process on its own breaker.
+ENDPOINT_BREAKER_SHARED = os.getenv("ENDPOINT_BREAKER_SHARED", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
 # Per-endpoint first-token budgets. RunPod is serverless with 1-3 min cold
 # starts; JSC is a warm vLLM. One MODEL_TIMEOUT cannot serve both.
 EVE_JSC_TIMEOUT = int(os.getenv("EVE_JSC_TIMEOUT", MODEL_TIMEOUT))
+# Mistral Large 4 took about 11 s to its first output and 26 s to answer (measured
+# 2026-11-02 with one tool), and the sync path waits for the whole answer.
+JSC_LARGE_TIMEOUT = int(getenv_or("JSC_LARGE_TIMEOUT", "60"))
 MAIN_MODEL_TIMEOUT = int(os.getenv("MAIN_MODEL_TIMEOUT", "120"))
 
 # Feature flags. A flag names the feature, never the environment it runs in.
@@ -107,6 +174,15 @@ MAIN_MODEL_TIMEOUT = int(os.getenv("MAIN_MODEL_TIMEOUT", "120"))
 # first entry as its default. A blank EVE_JSC_BASE_URL wins over the flag: an
 # endpoint that is not configured must not be offered, whatever the flag says.
 FEATURE_JSC_MODEL = getenv_or("FEATURE_JSC_MODEL").lower() == "true"
+# Active health check of the Blablador models (src/services/model_health.py):
+# one probe per interval for the whole deployment, with the EVE_JSC_API_KEY.
+# A model the last probe found DOWN leaves the endpoint chain and shows as
+# unavailable in /models until a probe succeeds. Default off: only "true".
+FEATURE_MODEL_HEALTH = getenv_or("FEATURE_MODEL_HEALTH").lower() == "true"
+MODEL_HEALTH_INTERVAL_S = max(60, int(getenv_or("MODEL_HEALTH_INTERVAL_S", "900")))
+MODEL_HEALTH_TIMEOUT_S = float(getenv_or("MODEL_HEALTH_TIMEOUT_S", "20"))
+# At least a day: 0 would make the TTL monitor delete every row at once.
+MODEL_HEALTH_RETENTION_DAYS = max(1, int(getenv_or("MODEL_HEALTH_RETENTION_DAYS", "90")))
 
 # Off: POST /mcp-servers and PATCH /mcp-servers/{id} answer 404, as if the routes
 # did not exist. Reading and deleting stay open, so a user can still see and drop
@@ -188,6 +264,10 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com").strip()
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
 SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip()
+# From header for mail that leaves through SMTP. Blank means the SMTP path uses
+# EMAIL_FROM_ADDRESS like every other transport, which is what local Mailpit
+# expects; a relay that only accepts its own mailbox as sender sets it.
+SMTP_FROM_ADDRESS = getenv_or("SMTP_FROM_ADDRESS")
 # Blank means unset, and src/services/mailer.py refuses to send rather than
 # guessing. The old default was noreply@eve-ai.com, a domain nobody here owns:
 # it made an unconfigured host look configured, and every message sent from it
@@ -202,19 +282,41 @@ MAIL_TRANSPORT = getenv_or("MAIL_TRANSPORT", "off").lower()
 # Optional SES configuration set, which is how bounce and complaint events get
 # published. Blank means send without one.
 SES_CONFIGURATION_SET = getenv_or("SES_CONFIGURATION_SET")
+# Canary routing while MAIL_TRANSPORT is "ses": a recipient whose local part
+# contains this tag (case-insensitive, for example "+eve-mail-canary") goes
+# through SMTP instead, everybody else stays on SES. Blank matches nobody.
+MAIL_CANARY_TAG = getenv_or("MAIL_CANARY_TAG")
+# Second chance for mail that leaves through SMTP: "ses" resends a message the
+# SMTP path failed on through SES with EMAIL_FROM_ADDRESS. Blank means no
+# fallback; any other value logs one ERROR and SMTP sends without a fallback.
+MAIL_FALLBACK_TRANSPORT = getenv_or("MAIL_FALLBACK_TRANSPORT").lower()
 # Shared secret for /internal/notifications/*, presented by the back office
 # after it approves an account. Blank means unset, and those endpoints answer
 # 503: an unconfigured door must be closed, not open.
 INTERNAL_API_SECRET = getenv_or("INTERNAL_API_SECRET")
+# Signs the pass a turn's toolkit calls use instead of the login token
+# (src/services/mcp/toolkit_pass.py). Owned by this backend alone and the same
+# on every task. Blank or shorter than 32 characters means no pass: toolkit
+# calls send the login token, which can expire during a long turn.
+TOOLKIT_PASS_SECRET = getenv_or("TOOLKIT_PASS_SECRET")
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173").strip()
+# Mail templates published as a pack (docs/mail-templates.md). Blank means no
+# S3 call at all and every mail renders from src/templates/mail/. The refresh
+# runs in the background every MAIL_TEMPLATES_REFRESH_S seconds.
+MAIL_TEMPLATES_BUCKET = getenv_or("MAIL_TEMPLATES_BUCKET")
+MAIL_TEMPLATES_REFRESH_S = int(getenv_or("MAIL_TEMPLATES_REFRESH_S", "300"))
 
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:5173").split(",")
 ]
 
+# Wiley Scholar Gateway v2 API key, sent as is in the X-API-Key header.
 WILEY_AUTH_TOKEN = os.getenv("WILEY_AUTH_TOKEN", "").strip()
+# Seconds the whole Wiley MCP call has (initialize plus tool call); past it the
+# Wiley half of the retrieval is skipped for the turn.
+WILEY_MCP_TIMEOUT_S = float(getenv_or("WILEY_MCP_TIMEOUT_S", "30"))
 
 # Which build is running. The two halves are set at different moments and neither is ever
 # required: unset means "unknown", never a crash.
@@ -224,6 +326,11 @@ WILEY_AUTH_TOKEN = os.getenv("WILEY_AUTH_TOKEN", "").strip()
 #     version tag exists yet when the image is built.
 APP_VERSION = os.getenv("APP_VERSION", "").strip() or "unknown"
 APP_GIT_SHA = os.getenv("APP_GIT_SHA", "").strip() or "unknown"
+# Which eve-esa-agents ref this image installed. A dev image carries a commit SHA
+# of agents main. A release image carries the tag from agents.ref. Baked at build
+# time, same moment as APP_GIT_SHA, because staging and prod promote that image
+# by digest and never rebuild it.
+APP_AGENTS_REF = os.getenv("APP_AGENTS_REF", "").strip() or "unknown"
 
 # Which environment this is. Terraform has always known the answer (var.environment, one of
 # dev/staging/prod, with no default), but it used to reach the container collapsed into a
@@ -269,6 +376,54 @@ REDIS_URL = os.getenv("REDIS_URL", "").strip()
 # On: thumbs are posted as scores, when the three LANGFUSE_* values below are
 # set too. Default off, like FEATURE_JSC_MODEL: only "true" turns it on.
 FEATURE_LANGFUSE_SCORES = getenv_or("FEATURE_LANGFUSE_SCORES").lower() == "true"
+
+# On: POST /conversations/{id}/documents attaches files to one conversation, and
+# chat in that conversation searches them without the user selecting a
+# collection. Off: the route answers 404 and chat ignores attached documents.
+# Default off, like FEATURE_JSC_MODEL: only "true" turns it on.
+FEATURE_CONVERSATION_DOCUMENTS = (
+    getenv_or("FEATURE_CONVERSATION_DOCUMENTS").lower() == "true"
+)
+# Where the model reads a conversation's documents (see
+# conversation_documents.documents_in_sandbox). "sandbox": the parser's
+# document.md (or a TXT/MD original as it is) is copied into the sandbox and
+# nothing is chunked or embedded. "qdrant": the documents are chunked into the
+# conversation's Qdrant collection and the retrieve tool searches them.
+# "auto" (default): sandbox where the deep graph runs with a sandbox
+# (AGENT_GRAPH_TYPE=deep and SANDBOX_PROVIDER set), qdrant elsewhere.
+CONVERSATION_DOCUMENTS_MODE = (getenv_or("CONVERSATION_DOCUMENTS_MODE") or "auto").strip().lower()
+# On: POST /conversations/{id}/agui streams an agentic turn as AG-UI 1.0 events
+# (src/routers/agui.py). Off: the route answers 404 and the legacy
+# stream-generate-agentic route is the only agentic stream. Default off, like
+# FEATURE_JSC_MODEL: only "true" turns it on.
+FEATURE_AGUI_STREAM = getenv_or("FEATURE_AGUI_STREAM").lower() == "true"
+# On: agentic turns hand the model each retrieved passage and STAC item with a
+# run-local handle (S1, S2, ...), rewrite the handles the answer cites into [n]
+# markers and persist message.metadata.citations and sources_retrieved
+# (src/services/sources). Off: the model context, the stream and the stored
+# message are unchanged. Default off, like FEATURE_JSC_MODEL.
+FEATURE_INLINE_CITATIONS = getenv_or("FEATURE_INLINE_CITATIONS").lower() == "true"
+
+# On: an upload answers 202 with a job id; eve-esa/document-parser parses it (OCR on JSC
+# Blablador) through SQS and workers embed the result (src/services/document_ingest.py).
+# Off: the request parses in process and answers when it is done. The frontend must show the
+# job's progress before this goes on.
+FEATURE_BACKGROUND_INGEST = getenv_or("FEATURE_BACKGROUND_INGEST").lower() == "true"
+INGEST_POLL_SECONDS = float(getenv_or("INGEST_POLL_SECONDS", "2"))
+# SQS on AWS (empty endpoint, task role), ElasticMQ in compose.
+SQS_ENDPOINT_URL = getenv_or("SQS_ENDPOINT_URL").strip() or None
+SQS_ACCESS_KEY_ID = getenv_or("SQS_ACCESS_KEY_ID").strip() or None
+SQS_SECRET_ACCESS_KEY = getenv_or("SQS_SECRET_ACCESS_KEY").strip() or None
+SQS_REGION = getenv_or("SQS_REGION", getenv_or("AWS_REGION", "eu-west-1"))
+# Queue names (compose) or URLs (AWS, from stacks/app/parser.tf).
+PARSE_JOBS_QUEUE = getenv_or("PARSE_JOBS_QUEUE", "parse-jobs")
+PARSE_RESULTS_QUEUE = getenv_or("PARSE_RESULTS_QUEUE", "parse-results")
+# A job with no final result after this long fails as document_parser_unavailable. It waits
+# through queued documents ahead of it, Blablador rate limits and the parser's own retries.
+PARSE_TIMEOUT_SECONDS = float(getenv_or("PARSE_TIMEOUT_SECONDS", "3600"))
+PARSE_RESULT_CONSUMERS = int(getenv_or("PARSE_RESULT_CONSUMERS", "1"))
+# One embedding step (a parsed document's chunks into Qdrant).
+INGEST_JOB_TIMEOUT_SECONDS = float(getenv_or("INGEST_JOB_TIMEOUT_SECONDS", "240"))
 LANGFUSE_HOST = os.getenv("LANGFUSE_HOST", "").strip().rstrip("/")
 LANGFUSE_PUBLIC_KEY = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
 LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
@@ -283,8 +438,8 @@ LANGFUSE_SECRET_KEY = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
 AGENTIC_LLM_TYPE = os.getenv("AGENTIC_LLM_TYPE", "").strip() or None
 
 
-# Which agent graph to use.  Short names (e.g. "react") resolve to built-in
-# graphs in src/services/agents/graphs/.  Dotted paths (e.g.
+# Which agent graph to use.  Short names (e.g. "react") resolve to graphs in
+# agents.graphs (the eve-esa-agents package).  Dotted paths (e.g.
 # "my_package.MyAgent") are imported dynamically for external graphs.
 def _normalize_agent_graph_type(raw: str) -> str:
     s = raw.strip().lstrip("\ufeff").strip()
@@ -306,6 +461,28 @@ AGENTCORE_CLIENT_SECRET = os.getenv("AGENTCORE_CLIENT_SECRET", "").strip()
 MCP_PROXY_BASE_URL = os.getenv("MCP_PROXY_BASE_URL", "").strip()
 MCP_PROXY_INTERNAL_BASE_URL = os.getenv("MCP_PROXY_INTERNAL_BASE_URL", "").strip()
 MCP_TOOLS_CACHE_TTL = float(os.getenv("MCP_TOOLS_CACHE_TTL", "300"))
+# Seconds an MCP server whose tool discovery timed out, could not connect, or
+# answered 5xx is skipped by every turn in this process before it is tried again.
+MCP_TOOLS_DISCOVERY_FAILURE_TTL = float(
+    os.getenv("MCP_TOOLS_DISCOVERY_FAILURE_TTL", "30")
+)
+# Wall-clock seconds one MCP server's tool discovery may take, from connecting to
+# the last tools/list page; past it the server counts as down. The client's own
+# timeouts bound each request phase only, and the MCP proxy's SSE pings reset
+# the read timeout, so without this a hung server holds the turn indefinitely.
+# The MCP lifecycle spec asks for a maximum timeout on every request. Above the
+# proxy's upstream init limit, so a cold start (up to ~20 s on AgentCore) loads.
+MCP_TOOLS_DISCOVERY_TIMEOUT = float(os.getenv("MCP_TOOLS_DISCOVERY_TIMEOUT", "30"))
+# The backend MCP proxy's limits on its calls to the upstream server. Without
+# them a hung upstream keeps the proxied request open while FastMCP pings the
+# caller. INIT bounds opening the upstream session (each proxied request opens
+# one); the other bounds each request, tool calls included. Prod over 30 days:
+# proxied tools/list (cold starts included) at most 20.3 s; tool calls p95
+# 14.6 s, and over 120 s only search_gdacs_events (up to 760 s) and 3 drought_history.
+MCP_PROXY_UPSTREAM_INIT_TIMEOUT = float(
+    os.getenv("MCP_PROXY_UPSTREAM_INIT_TIMEOUT", "25")
+)
+MCP_PROXY_UPSTREAM_TIMEOUT = float(os.getenv("MCP_PROXY_UPSTREAM_TIMEOUT", "120"))
 # OpenAI-compatible proxy — upstream base URL (e.g. "https://example.com") and optional API key
 OPENAI_PROXY_UPSTREAM_URL = os.getenv("OPENAI_PROXY_UPSTREAM_URL", "").strip()
 OPENAI_PROXY_API_KEY = os.getenv("OPENAI_PROXY_API_KEY", "").strip()
@@ -349,6 +526,11 @@ API_KEY_MAX_ACTIVE_PER_USER = _tolerant_int_env("API_KEY_MAX_ACTIVE_PER_USER", 1
 API_KEY_DEFAULT_EXPIRES_IN_DAYS = _tolerant_int_env("API_KEY_DEFAULT_EXPIRES_IN_DAYS", 90)
 # <=0 disables the per-user create throttle.
 API_KEY_CREATE_MAX_PER_HOUR = _tolerant_int_env("API_KEY_CREATE_MAX_PER_HOUR", 30)
+
+# Days a LangGraph checkpoint is kept in checkpointing_db before the TTL index
+# expires it. <=0 disables retention: no TTL index (an existing one is dropped)
+# and the purge command does nothing. See src/services/checkpoint_retention.py.
+CHECKPOINT_RETENTION_DAYS = _tolerant_int_env("CHECKPOINT_RETENTION_DAYS", 30)
 # Not env-configurable: the outer bound on expires_in_days/expires_at, whatever
 # the default above is.
 API_KEY_MAX_LIFETIME_DAYS = 3650
@@ -360,6 +542,141 @@ BUG_REPORT_MAX_PER_HOUR = _tolerant_int_env("BUG_REPORT_MAX_PER_HOUR", 5)
 # Cap on the JSON size of the conversation snapshot stored with a report.
 BUG_REPORT_CONVERSATION_MAX_BYTES = _tolerant_int_env(
     "BUG_REPORT_CONVERSATION_MAX_BYTES", 2 * 1024 * 1024
+)
+
+# Load shedding (src/services/load_shedding.py). Answer generations one worker
+# runs at once; past the cap a new generation answers 429 "overloaded" with
+# Retry-After instead of slowing every stream already running. Per worker, so
+# the task cap is this times WORKERS. <=0 disables the cap.
+# Ingest jobs per web process (src/services/document_ingest.py). 0 runs none here.
+INGEST_WORKER_CONCURRENCY = _tolerant_int_env("INGEST_WORKER_CONCURRENCY", 2)
+MAX_INFLIGHT_GENERATIONS_PER_WORKER = _tolerant_int_env(
+    "MAX_INFLIGHT_GENERATIONS_PER_WORKER", 40
+)
+# Overall deadline of one classic (non agentic) streamed generation, in seconds.
+# A backstop, not a model timeout: it frees the load shedding slot when
+# retrieval, embedding or a model hangs, and ends the stream with a timeout
+# error. <=0 disables it.
+CLASSIC_GENERATION_TIMEOUT = _tolerant_int_env("CLASSIC_GENERATION_TIMEOUT", 300)
+# Longest one agentic turn may run, in seconds. Default 4 * AGENTIC_TIMEOUT
+# = 480. At 480s the router cancels the stream and the agentic slot warns.
+# Added to the sandbox idle window while a turn is in flight (600 + 480).
+AGENTIC_TURN_DEADLINE = _tolerant_int_env(
+    "AGENTIC_TURN_DEADLINE", 4 * AGENTIC_TIMEOUT
+)
+
+# Per-principal request rate limit (src/services/request_rate_limiter.py). One
+# token bucket per user and route class in Valkey (REDIS_URL, database 1). Off:
+# no Redis client is built and the dependency does nothing.
+FEATURE_REQUEST_RATE_LIMIT = getenv_or("FEATURE_REQUEST_RATE_LIMIT").lower() == "true"
+
+
+def parse_request_rate_limit_mode(raw: str) -> str:
+    """shadow evaluates, logs and counts but never refuses; enforce answers 429.
+
+    Anything else is read as shadow, the mode that cannot refuse a request.
+    """
+    return "enforce" if raw.strip().lower() == "enforce" else "shadow"
+
+
+REQUEST_RATE_LIMIT_MODE = parse_request_rate_limit_mode(
+    getenv_or("REQUEST_RATE_LIMIT_MODE", "shadow")
+)
+# Rate is tokens per minute, burst the bucket size. REQUEST_RATE_LIMITS
+# overrides these per class; rate 0 makes a class unlimited.
+DEFAULT_REQUEST_RATE_LIMITS: Dict[str, Dict[str, int]] = {
+    "chat": {"rate": 60, "burst": 20},
+    "retrieve": {"rate": 120, "burst": 40},
+    "proxy": {"rate": 60, "burst": 60},
+    "mcp": {"rate": 120, "burst": 40},
+    "upload": {"rate": 10, "burst": 10},
+    "errlog": {"rate": 30, "burst": 30},
+    # Enforced whatever REQUEST_RATE_LIMIT_MODE says (see the limiter).
+    "credentials": {"rate": 10, "burst": 5},
+}
+
+
+def parse_request_rate_limits(raw: str) -> Dict[str, Dict[str, int]]:
+    """Parse REQUEST_RATE_LIMITS as overrides merged over the defaults per class.
+
+    Tolerant like ``_tolerant_int_env``: a typo in tfvars must not crash every
+    worker at import. Invalid JSON, or a value that is not an object, keeps
+    the defaults. A known class with an invalid entry keeps its default; an
+    unknown class name is ignored, both with a WARNING. Each entry needs an
+    integer ``rate`` >= 0 and, when the rate is above 0, an integer
+    ``burst`` >= 1; rate 0 makes the class unlimited.
+    """
+    limits = {k: dict(v) for k, v in DEFAULT_REQUEST_RATE_LIMITS.items()}
+    if not raw:
+        return limits
+    log = logging.getLogger(__name__)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        log.warning("Ignoring invalid JSON in REQUEST_RATE_LIMITS, keeping defaults")
+        return limits
+    if not isinstance(parsed, dict):
+        log.warning("REQUEST_RATE_LIMITS is not a JSON object, keeping defaults")
+        return limits
+    for cls, spec in parsed.items():
+        if cls not in DEFAULT_REQUEST_RATE_LIMITS:
+            log.warning("Ignoring unknown class %r in REQUEST_RATE_LIMITS", cls)
+            continue
+        rate = spec.get("rate") if isinstance(spec, dict) else None
+        burst = spec.get("burst") if isinstance(spec, dict) else None
+        valid = (
+            isinstance(rate, int)
+            and not isinstance(rate, bool)
+            and rate >= 0
+            and (
+                rate == 0
+                or (isinstance(burst, int) and not isinstance(burst, bool) and burst >= 1)
+            )
+        )
+        if not valid:
+            log.warning(
+                "Ignoring invalid REQUEST_RATE_LIMITS entry for class %r, keeping its default",
+                cls,
+            )
+            continue
+        limits[cls] = {"rate": rate, "burst": burst if rate else 0}
+    return limits
+
+
+REQUEST_RATE_LIMITS = parse_request_rate_limits(getenv_or("REQUEST_RATE_LIMITS"))
+# On a store error the request is allowed (fail open). True answers 503
+# limiter_unavailable instead, in enforce mode only.
+REQUEST_RATE_LIMIT_FAIL_CLOSED = (
+    getenv_or("REQUEST_RATE_LIMIT_FAIL_CLOSED").lower() == "true"
+)
+# After a store error the worker skips Valkey for this many seconds.
+# At least 1: a zero window would make every request of an outage pay the
+# store deadline and log its own WARNING.
+REQUEST_RATE_LIMIT_SKIP_S = max(1, _tolerant_int_env("REQUEST_RATE_LIMIT_SKIP_S", 30))
+
+
+def _tolerant_positive_float_env(name: str, default: float) -> float:
+    """Like ``_tolerant_int_env`` for a positive, finite number of seconds."""
+    raw = getenv_or(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0:
+        logging.getLogger(__name__).warning(
+            "Ignoring invalid positive number for %s: %r", name, raw
+        )
+        return default
+    return value
+
+
+# Seconds a new store connection may take to open: TCP and TLS handshake;
+# AUTH and SELECT keep the 0.25 s read timeout. At most 5: every check may
+# wait this long on a reconnect.
+REQUEST_RATE_LIMIT_CONNECT_S_MAX = 5.0
+REQUEST_RATE_LIMIT_CONNECT_S = min(
+    REQUEST_RATE_LIMIT_CONNECT_S_MAX,
+    _tolerant_positive_float_env("REQUEST_RATE_LIMIT_CONNECT_S", 1.0),
 )
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -392,30 +709,22 @@ S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "").strip()
 S3_ACCESS_KEY_ID = os.getenv("S3_ACCESS_KEY_ID", "").strip()
 S3_SECRET_ACCESS_KEY = os.getenv("S3_SECRET_ACCESS_KEY", "").strip()
 S3_PRESIGN_TTL_SECONDS = int(os.getenv("S3_PRESIGN_TTL_SECONDS", 300))
-
-# Legacy user-upload path knobs (POST /artifacts). Superseded by the
-# generalized ARTIFACT_UPLOAD_* knobs below; kept here only because their env
-# values are read as a fallback so already-deployed hosts keep working
-# unchanged after the image-only upload gate was generalized to any artifact.
-IMAGE_MAX_BYTES = int(os.getenv("IMAGE_MAX_BYTES", 10 * 1024 * 1024))
-IMAGE_ALLOWED_TYPES = [
-    t.strip().lower()
-    for t in os.getenv("IMAGE_ALLOWED_TYPES", "png,jpeg,webp,gif").split(",")
-    if t.strip()
-]
-IMAGE_UPLOADS_PER_DAY = int(os.getenv("IMAGE_UPLOADS_PER_DAY", 100))
+# S3 client bounds (seconds, total attempts including the first). The calls run
+# in the threadpool, so these, not an asyncio deadline, decide how long a hung
+# S3 holds a thread.
+S3_CONNECT_TIMEOUT_S = float(getenv_or("S3_CONNECT_TIMEOUT_S", "5"))
+S3_READ_TIMEOUT_S = float(getenv_or("S3_READ_TIMEOUT_S", "15"))
+S3_MAX_ATTEMPTS = int(getenv_or("S3_MAX_ATTEMPTS", "2"))
 
 # Generic artifact knobs, consumed by MCP tool-output ingestion.
 ARTIFACT_MAX_BYTES = int(os.getenv("ARTIFACT_MAX_BYTES", 25 * 1024 * 1024))
-ARTIFACT_MAX_PER_TOOL_CALL = int(os.getenv("ARTIFACT_MAX_PER_TOOL_CALL", 10))
+ARTIFACT_MAX_PER_TOOL_CALL = int(os.getenv("ARTIFACT_MAX_PER_TOOL_CALL", 100))
 ARTIFACT_RESOURCE_READ_TIMEOUT_S = int(
     os.getenv("ARTIFACT_RESOURCE_READ_TIMEOUT_S", 30)
 )
 
-# Generalized user-upload path knobs (POST /artifacts with any allowed file
-# type: images, pdf, csv, txt, json, geojson). Each falls back to the legacy
-# IMAGE_* env value when its ARTIFACT_* counterpart isn't set, so hosts that
-# never migrate their environment keep the old image-only behaviour.
+# User-upload path knobs (POST /artifacts with any allowed file type: images,
+# pdf, csv, txt, json, geojson).
 # NOTE: the byte cap is named ARTIFACT_UPLOAD_MAX_BYTES rather than
 # ARTIFACT_MAX_BYTES because that name is already taken above by the
 # unrelated MCP tool-output ingestion cap (different default, different
@@ -423,18 +732,34 @@ ARTIFACT_RESOURCE_READ_TIMEOUT_S = int(
 ARTIFACT_UPLOAD_ALLOWED_TYPES = [
     t.strip().lower()
     for t in os.getenv(
-        "ARTIFACT_UPLOAD_ALLOWED_TYPES",
-        os.getenv("IMAGE_ALLOWED_TYPES", "png,jpeg,webp,gif,pdf,csv,txt,json,geojson"),
+        "ARTIFACT_UPLOAD_ALLOWED_TYPES", "png,jpeg,webp,gif,pdf,csv,txt,json,geojson"
     ).split(",")
     if t.strip()
 ]
-ARTIFACT_UPLOAD_MAX_BYTES = int(
-    os.getenv(
-        "ARTIFACT_UPLOAD_MAX_BYTES", os.getenv("IMAGE_MAX_BYTES", 10 * 1024 * 1024)
-    )
-)
-ARTIFACT_UPLOADS_PER_DAY = int(
-    os.getenv("ARTIFACT_UPLOADS_PER_DAY", os.getenv("IMAGE_UPLOADS_PER_DAY", 100))
+ARTIFACT_UPLOAD_MAX_BYTES = int(os.getenv("ARTIFACT_UPLOAD_MAX_BYTES", 10 * 1024 * 1024))
+ARTIFACT_UPLOADS_PER_DAY = int(os.getenv("ARTIFACT_UPLOADS_PER_DAY", 100))
+
+# User uploads (POST /artifacts). Off by default: an environment whose frontend
+# offers attachments sets it to "true" (local compose, dev). Off answers 404;
+# reading, listing and the agent's own artifacts are not affected.
+FEATURE_ARTIFACT_UPLOADS = getenv_or("FEATURE_ARTIFACT_UPLOADS").lower() == "true"
+
+# Per-user object storage. Counting is always on. This flag only turns on
+# refusals and the storage_quota_exceeded notice. The cap for each plan is
+# limits.storage_gb on its row in the `plans` collection (src/services/plans.py).
+FEATURE_STORAGE_QUOTA = getenv_or("FEATURE_STORAGE_QUOTA").lower() == "true"
+
+# Conversation files and sandbox API (GET /conversations/{id}/files,
+# /conversations/{id}/sandbox and /sandbox/files). Read-only today. It shows
+# sandbox internals, so it is off by default and on only where an environment
+# opts in (dev). Off answers 404 and the routes are left out of the schema.
+FEATURE_SANDBOX_API = getenv_or("FEATURE_SANDBOX_API").lower() == "true"
+
+# Per-user credentials for toolkits whose global row declares `user_credentials`.
+# Off leaves the routes out of the schema, answers 404 (except a delete of a row
+# the user already stored) and sends no user header upstream.
+FEATURE_TOOLKIT_CREDENTIALS = (
+    getenv_or("FEATURE_TOOLKIT_CREDENTIALS").lower() == "true"
 )
 
 # Curated image catalog (demo). When enabled, a small static catalog of images
@@ -594,24 +919,6 @@ class Config:
             return None
         return parsed
 
-    @staticmethod
-    def _merge_flat_group_env(
-        groups: Dict[str, Any], env_prefix: str, group_key: str, default_label: str
-    ) -> None:
-        max_tokens = Config._parse_int_env(f"{env_prefix}_TOKENS")
-        period_months = Config._parse_int_env(f"{env_prefix}_PERIOD_MONTHS")
-        if max_tokens is None and period_months is None:
-            return
-
-        existing = groups.get(group_key)
-        group = dict(existing) if isinstance(existing, dict) else {}
-        group.setdefault("label", default_label)
-        if max_tokens is not None:
-            group["max_tokens"] = max_tokens
-        if period_months is not None:
-            group["period_months"] = period_months
-        groups[group_key] = group
-
     def _apply_token_rate_limit_env_overrides(self) -> None:
         token_cfg = self.config.get("token_rate_limit")
         token_cfg = dict(token_cfg) if isinstance(token_cfg, dict) else {}
@@ -624,10 +931,6 @@ class Config:
         if enabled is not None:
             token_cfg["enabled"] = enabled
 
-        default_group = os.getenv("TOKEN_RATE_LIMIT_DEFAULT_GROUP")
-        if default_group is not None and default_group.strip():
-            token_cfg["default_group"] = default_group.strip()
-
         aliases = token_cfg.get("aliases")
         aliases = dict(aliases) if isinstance(aliases, dict) else {}
         aliases_override = self._parse_json_object_env("TOKEN_RATE_LIMIT_ALIASES")
@@ -636,21 +939,9 @@ class Config:
         if aliases:
             token_cfg["aliases"] = aliases
 
-        groups = token_cfg.get("groups")
-        groups = dict(groups) if isinstance(groups, dict) else {}
-        groups_override = self._parse_json_object_env("TOKEN_RATE_LIMIT_GROUPS")
-        if groups_override is not None:
-            groups = groups_override
-
-        self._merge_flat_group_env(groups, "FREE", "eve_free", "Free")
-        self._merge_flat_group_env(groups, "PRO", "eve_standard", "Pro")
-        self._merge_flat_group_env(groups, "PRO_PLUS", "eve_advanced", "Pro+")
-        self._merge_flat_group_env(groups, "ULTRA", "eve_enterprise", "Ultra")
-
-        if groups:
-            token_cfg["groups"] = groups
-        else:
-            token_cfg.pop("groups", None)
+        # Caps live on the plan rows now (src/services/plans.py), not here.
+        token_cfg.pop("groups", None)
+        token_cfg.pop("default_group", None)
 
         if token_cfg:
             self.config["token_rate_limit"] = token_cfg
@@ -683,24 +974,6 @@ class Config:
                     }
                 }
         return servers
-
-    def get_mcp_server_url(self):
-        """Legacy method for backward compatibility."""
-        servers = self.get_mcp_servers()
-        if servers:
-            # Get the first server's URL
-            first_server = next(iter(servers.values()))
-            return first_server.get("url")
-        return None
-
-    def get_mcp_headers(self):
-        """Legacy method for backward compatibility."""
-        servers = self.get_mcp_servers()
-        if servers:
-            # Get the first server's headers
-            first_server = next(iter(servers.values()))
-            return first_server.get("headers", {})
-        return {}
 
 
 # Expose a module-level config instance for convenient imports

@@ -24,6 +24,7 @@ from src.services.identity import (
     resolve_user_id,
 )
 from tests.utils.cleaner import cleanup_models
+from tests.utils.plans import plan, use_plans
 
 ISSUER = "https://idp.test.invalid/realms/eve"
 
@@ -224,6 +225,46 @@ async def test_provisions_a_new_user_when_nothing_matches(monkeypatch):
     finally:
         await drop_identities(subject)
         await cleanup_models([created] if created else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows,expected",
+    [
+        ([plan("free"), plan("pro", is_default=True)], "pro"),
+        ([plan("free"), plan("pro")], "free"),
+        ([], "free"),
+    ],
+)
+async def test_a_new_user_gets_the_default_plan(monkeypatch, rows, expected):
+    use_plans(monkeypatch, *rows)
+    subject = f"plan-{uuid.uuid4().hex}"
+    stub_userinfo(monkeypatch, {"email": unique_email(), "email_verified": True})
+    user_id = None
+    try:
+        user_id = await resolve_user_id(claims_for(subject), "token")
+        stored = await User.get_collection().find_one({"_id": ObjectId(user_id)})
+        assert stored["rate_limit_group"] == expected
+    finally:
+        await drop_identities(subject)
+        if user_id is not None:
+            await User.get_collection().delete_one({"_id": ObjectId(user_id)})
+
+
+@pytest.mark.asyncio
+async def test_linking_keeps_the_plan_of_the_existing_account(monkeypatch):
+    use_plans(monkeypatch, plan("free"), plan("pro", is_default=True))
+    email = unique_email()
+    existing = await User.create(email=email, rate_limit_group="free")
+    subject = f"keep-{uuid.uuid4().hex}"
+    stub_userinfo(monkeypatch, {"email": email, "email_verified": True})
+    try:
+        assert await resolve_user_id(claims_for(subject), "token") == existing.id
+        stored = await User.get_collection().find_one({"_id": ObjectId(existing.id)})
+        assert stored["rate_limit_group"] == "free"
+    finally:
+        await drop_identities(subject)
+        await cleanup_models([existing])
 
 
 @pytest.mark.asyncio
@@ -431,3 +472,51 @@ async def test_linking_never_gates_the_adopted_account(monkeypatch):
         await drop_identities(subject)
         await cleanup_models([legacy, occupant])
         await User.delete_many({"approval_status": {"$ne": None}})
+
+
+# ── replica set reads ─────────────────────────────────────────────────────────
+
+
+async def test_claim_adopts_the_winner_while_secondaries_lag(monkeypatch):
+    """A concurrent first sign-in loses the insert and reads the winner on the
+    primary; on a lagging secondary it would find nothing and fail."""
+    from tests.utils.replica_lag import lag_secondaries
+
+    subject = f"lag-{uuid.uuid4().hex}"
+    winner_id = str(ObjectId())
+    await ExternalIdentity(user_id=winner_id, issuer=ISSUER, subject=subject).save()
+    try:
+        lag_secondaries(monkeypatch, ExternalIdentity.collection_name)
+        adopted = await identity._claim_identity(
+            issuer=ISSUER, subject=subject, email=None, user_id=str(ObjectId())
+        )
+        assert adopted == winner_id
+    finally:
+        monkeypatch.undo()
+        await drop_identities(subject)
+
+
+async def test_first_sign_in_finds_the_new_user_while_secondaries_lag(monkeypatch):
+    """The request that provisions a user reads it right after the insert:
+    the approval gate and the user load fall back to the primary on a miss
+    instead of passing a pending account or answering 401."""
+    from fastapi import HTTPException
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from src.middlewares.auth import get_auth_context
+    from tests.utils.replica_lag import lag_secondaries
+    from tests.utils.utils import create_test_user_and_token
+
+    approved, token = await create_test_user_and_token()
+    pending, _ = await create_test_user_and_token(approval_status=approval.APPROVAL_PENDING)
+    try:
+        lag_secondaries(monkeypatch, User.collection_name)
+        ctx = await get_auth_context(
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
+        )
+        assert ctx.user.id == approved.id
+        with pytest.raises(approval.ApprovalPending):
+            await approval.assert_user_approved(pending.id)
+    finally:
+        monkeypatch.undo()
+        await cleanup_models([approved, pending])

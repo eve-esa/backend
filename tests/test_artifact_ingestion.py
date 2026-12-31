@@ -146,6 +146,259 @@ async def test_image_content_persisted_and_stubbed(interceptor, with_context):
         await _cleanup()
 
 
+class _Sandbox:
+    def __init__(self):
+        self.files: list[tuple[str, bytes]] = []
+
+    def upload_files(self, files):
+        self.files.extend(files)
+        return [{} for _ in files]
+
+
+@pytest.mark.asyncio
+async def test_conversation_copy_is_uploaded_to_the_sandbox(interceptor, with_context):
+    """The conversation folder gets the bytes, and the live sandbox does too."""
+    icept, fake = interceptor
+    sandbox = _Sandbox()
+    with_context.sandbox_backend = sandbox
+    result = CallToolResult(
+        content=[ImageContent(type="image", data=PNG_B64, mimeType="image/png")]
+    )
+
+    out = await icept(_request(), _handler(result))
+
+    try:
+        payload = _parse_stub(out.content[0])
+        relative = f"{payload['artifact_id']}/search-1.png"
+        key = f"users/{USER_ID}/conversations/conv-1/artifacts/{relative}"
+        assert payload["path"] == f"/artifacts/{relative}"
+        assert list(fake.objects) == [key]
+        assert fake.objects[key]["body"] == PNG_BYTES
+        artifact = await Artifact.find_by_id(payload["artifact_id"])
+        assert artifact is not None
+        assert artifact.key == key
+        assert sandbox.files == [(payload["path"], PNG_BYTES)]
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_json_path_becomes_the_sandbox_path_and_the_stub_is_dropped(
+    interceptor, with_context
+):
+    """The model sees the tool JSON with the sandbox path, not the markdown stub."""
+    icept, _fake = interceptor
+    data = b"report\nhello from files-test\n"
+    resource = EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri="file:///report.txt",
+            mimeType="text/plain",
+            blob=base64.b64encode(data).decode("ascii"),
+        ),
+    )
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text='{"path": "report.txt"}'),
+            resource,
+        ],
+        structuredContent={"path": "report.txt"},
+    )
+
+    out = await icept(_request(name="make_report", server_name="files_test"), _handler(result))
+
+    try:
+        assert len(out.content) == 1
+        payload = json.loads(out.content[0].text)
+        assert set(payload) == {"path"}
+        assert payload["path"].startswith("/artifacts/")
+        assert payload["path"].endswith("/report.txt")
+        assert "artifact_id" not in out.content[0].text
+        assert out.structuredContent == payload
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_nested_file_paths_keep_their_fields_and_drop_the_stub(
+    interceptor, with_context
+):
+    """A files list keeps the keys the tool sent. Only path changes, and the stub goes."""
+    icept, _fake = interceptor
+    csv = b"a,b\n1,2\n"
+    body = {
+        "ok": True,
+        "files": [
+            {
+                "name": "severity_map.png",
+                "path": "severity_map.png",
+                "mime_type": "image/png",
+                "bytes": len(PNG_BYTES),
+            },
+            {
+                "name": "recovery.csv",
+                "path": "recovery.csv",
+                "mime_type": "text/csv",
+                "bytes": len(csv),
+            },
+            {
+                "name": "later.png",
+                "path": "later.png",
+                "mime_type": "image/png",
+                "bytes": 99999,
+            },
+        ],
+    }
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=json.dumps(body)),
+            ImageContent(type="image", data=PNG_B64, mimeType="image/png"),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri="file:///recovery.csv",
+                    mimeType="text/csv",
+                    blob=base64.b64encode(csv).decode("ascii"),
+                ),
+            ),
+            TextContent(type="text", text="Some files were not attached."),
+        ]
+    )
+
+    out = await icept(
+        _request(name="compute_metrics", server_name="effis"), _handler(result)
+    )
+
+    try:
+        assert [type(block) for block in out.content] == [TextContent, TextContent]
+        payload = json.loads(out.content[0].text)
+        image, table, pending = payload["files"]
+        assert set(image) == {"name", "path", "mime_type", "bytes"}
+        assert image["name"] == "severity_map.png"
+        assert image["bytes"] == len(PNG_BYTES)
+        assert image["path"].startswith("/artifacts/")
+        assert image["path"].endswith("/severity_map.png")
+        assert table["path"].startswith("/artifacts/")
+        assert table["path"].endswith("/recovery.csv")
+        assert pending["path"] == "later.png"
+        assert "artifact_id" not in out.content[0].text
+        assert out.content[1].text == "Some files were not attached."
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_source_path_meta_replaces_the_loaded_path(interceptor, with_context):
+    """_meta.eve.source_path replaces that exact string, including a non-path key."""
+    icept, _fake = interceptor
+    geojson = b'{"type":"FeatureCollection","features":[]}'
+    image_path = "/tmp/effis/severity_map.png"
+    geojson_path = "/tmp/effis/burnt_areas.geojson"
+    body = {
+        "ok": True,
+        "geojson_path": geojson_path,
+        "files": [
+            {
+                "name": "severity_map.png",
+                "path": image_path,
+                "mime_type": "image/png",
+                "bytes": len(PNG_BYTES),
+            }
+        ],
+    }
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=json.dumps(body)),
+            ImageContent(
+                type="image",
+                data=PNG_B64,
+                mimeType="image/png",
+                _meta={"eve": {"source_path": image_path}},
+            ),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri="file:///burnt_areas.geojson",
+                    mimeType="application/geo+json",
+                    blob=base64.b64encode(geojson).decode("ascii"),
+                ),
+                _meta={"eve": {"source_path": geojson_path}},
+            ),
+        ],
+        structuredContent=body,
+    )
+
+    out = await icept(
+        _request(name="get_effis_burnt_areas", server_name="effis"), _handler(result)
+    )
+
+    try:
+        assert [type(block) for block in out.content] == [TextContent]
+        payload = json.loads(out.content[0].text)
+        assert set(payload) == {"ok", "geojson_path", "files"}
+        saved_image = payload["files"][0]["path"]
+        saved_geojson = payload["geojson_path"]
+        assert saved_image.startswith("/artifacts/")
+        assert saved_image.endswith("/severity_map.png")
+        assert saved_geojson.startswith("/artifacts/")
+        assert saved_geojson.endswith("/burnt_areas.geojson")
+        assert image_path not in out.content[0].text
+        assert geojson_path not in out.content[0].text
+        assert out.structuredContent["geojson_path"] == saved_geojson
+        assert out.structuredContent["files"][0]["path"] == saved_image
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_file_sizes_keep_the_stub(interceptor, with_context):
+    """Two files of the same size are not guessed. Their stubs stay."""
+    icept, _fake = interceptor
+    body = {
+        "files": [
+            {"name": "a.png", "path": "a.png", "bytes": len(PNG_BYTES)},
+            {"name": "b.png", "path": "b.png", "bytes": len(PNG_BYTES)},
+        ]
+    }
+    image = ImageContent(type="image", data=PNG_B64, mimeType="image/png")
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=json.dumps(body)),
+            image,
+            image,
+        ]
+    )
+
+    out = await icept(_request(), _handler(result))
+
+    try:
+        assert len(out.content) == 3
+        payload = json.loads(out.content[0].text)
+        assert payload["files"][0]["path"] == "a.png"
+        assert payload["files"][1]["path"] == "b.png"
+        assert _parse_stub(out.content[1])["size_bytes"] == len(PNG_BYTES)
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_no_conversation_stores_nothing(interceptor):
+    """A turn with no conversation id stores no object and returns a warning."""
+    icept, fake = interceptor
+    ctx, token = set_artifact_context(user_id=USER_ID)
+    result = CallToolResult(
+        content=[ImageContent(type="image", data=PNG_B64, mimeType="image/png")]
+    )
+    try:
+        out = await icept(_request(), _handler(result))
+        assert out.content[0].text == "artifact skipped: not stored: no conversation"
+        assert PNG_B64 not in json.dumps(out.model_dump())
+        assert fake.objects == {}
+        assert ctx.collected_artifact_ids == []
+    finally:
+        reset_artifact_context(token)
+
+
 @pytest.mark.asyncio
 async def test_stub_title_strips_quotes_and_falls_back_to_mcp(interceptor, with_context):
     """The provenance title strips embedded quotes and degrades to a bare 'MCP'."""
@@ -417,6 +670,105 @@ async def test_max_per_tool_call_cap_respected(interceptor, with_context, monkey
         await _cleanup()
 
 
+@pytest.mark.no_db
+@pytest.mark.asyncio
+async def test_limit_warning_stubs_do_not_consume_the_cap(
+    interceptor, with_context, monkeypatch
+):
+    """A ResourceLink warning stub is not a stored artifact.
+
+    The cap counts artifacts written, not stub blocks. A link that returns
+    one limit warning and a persisted count still under the cap must leave
+    room for the next block.
+    """
+    icept, _fake = interceptor
+    monkeypatch.setattr(
+        "src.services.mcp.artifact_ingestion.ARTIFACT_MAX_PER_TOOL_CALL", 1
+    )
+
+    async def _resolve(
+        self, block, ctx, tool_name, server_name, counter, persisted_count
+    ):
+        return (
+            [TextContent(type="text", text="artifact skipped: limit reached")],
+            persisted_count,
+        )
+
+    async def _persist(
+        self, data, content_type, filename, ctx, tool_name, server_name
+    ):
+        artifact = SimpleNamespace(id="art-1", filename=filename)
+        ctx.collected_artifact_ids.append(artifact.id)
+        return artifact, None
+
+    monkeypatch.setattr(ArtifactInterceptor, "_resolve_resource_link", _resolve)
+    monkeypatch.setattr(ArtifactInterceptor, "_persist", _persist)
+
+    link = ResourceLink(
+        type="resource_link", name="data.bin", uri="resource://tool/data.bin"
+    )
+    result = CallToolResult(
+        content=[
+            link,
+            ImageContent(type="image", data=PNG_B64, mimeType="image/png"),
+        ]
+    )
+
+    out = await icept(_request(), _handler(result))
+
+    assert out.content[0].text == "artifact skipped: limit reached"
+    assert _parse_stub(out.content[1])["artifact_id"] == "art-1"
+    assert with_context.collected_artifact_ids == ["art-1"]
+
+
+@pytest.mark.no_db
+@pytest.mark.asyncio
+async def test_resource_link_count_excludes_limit_warnings(
+    interceptor, with_context, monkeypatch
+):
+    """A capped link stores two artifacts and reports that count, not three stubs."""
+    icept, _fake = interceptor
+    monkeypatch.setattr(
+        "src.services.mcp.artifact_ingestion.ARTIFACT_MAX_PER_TOOL_CALL", 2
+    )
+
+    async def _persist(
+        self, data, content_type, filename, ctx, tool_name, server_name
+    ):
+        artifact = SimpleNamespace(
+            id=f"art-{len(ctx.collected_artifact_ids) + 1}", filename=filename
+        )
+        ctx.collected_artifact_ids.append(artifact.id)
+        return artifact, None
+
+    monkeypatch.setattr(ArtifactInterceptor, "_persist", _persist)
+    blob = base64.b64encode(b"abc").decode("ascii")
+    session = _FakeSession(
+        contents=[
+            BlobResourceContents(
+                uri=f"resource://tool/{name}",
+                mimeType="application/octet-stream",
+                blob=blob,
+            )
+            for name in ("a.bin", "b.bin", "c.bin")
+        ]
+    )
+    client = _FakeBoundClient(session)
+    icept.bind_client(client)
+    link = ResourceLink(
+        type="resource_link", name="bundle", uri="resource://tool/bundle"
+    )
+
+    stubs, count = await icept._resolve_resource_link(
+        link, with_context, "search", "wiley", 1, 0
+    )
+
+    assert count == 2
+    assert len(stubs) == 3
+    assert stubs[2].text == "artifact skipped: limit reached"
+    assert with_context.collected_artifact_ids == ["art-1", "art-2"]
+
+
 # ---------------- (f) storage failure: fail-open -----------------
 
 
@@ -488,8 +840,8 @@ async def test_non_calltoolresult_passthrough(interceptor, with_context):
 
 
 @pytest.mark.asyncio
-async def test_artifact_interceptor_is_last_in_tool_interceptors(monkeypatch):
-    """The MCP tool loader appends ArtifactInterceptor last and binds it to the client."""
+async def test_the_loader_binds_its_artifact_interceptor_to_the_client(monkeypatch):
+    """ResourceLink reads go through the client the loader built."""
     from unittest.mock import AsyncMock, MagicMock, patch
 
     from src.services.mcp.tool_loader import load_mcp_tools_for_servers
@@ -517,6 +869,323 @@ async def test_artifact_interceptor_is_last_in_tool_interceptors(monkeypatch):
 
     _, kwargs = mock_client_cls.call_args
     interceptors = kwargs["tool_interceptors"]
-    assert isinstance(interceptors[-1], ArtifactInterceptor)
+    kinds = [type(i) for i in interceptors]
+    artifact = interceptors[kinds.index(ArtifactInterceptor)]
     # bind_client() was called with this exact client instance (weakref resolves to it).
-    assert interceptors[-1]._client_ref() is mock_client_instance
+    assert artifact._client_ref() is mock_client_instance
+
+
+# ---------------- types come from the bytes, never from the tool -----------------
+
+SVG_BYTES = (
+    b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+)
+HTML_BYTES = b"<!doctype html><html><script>alert(1)</script></html>"
+
+
+@pytest.mark.asyncio
+async def test_svg_declared_as_png_is_not_stored_as_an_inline_image(
+    interceptor, with_context
+):
+    """A tool that labels SVG bytes image/png gets an opaque download, not an image."""
+    icept, fake = interceptor
+    result = CallToolResult(
+        content=[
+            ImageContent(
+                type="image",
+                data=base64.b64encode(SVG_BYTES).decode("ascii"),
+                mimeType="image/png",
+            )
+        ]
+    )
+
+    out = await icept(_request(name="chart"), _handler(result))
+
+    try:
+        stub = out.content[0]
+        payload = _parse_stub(stub)
+        assert payload["content_type"] == "application/octet-stream"
+        assert not stub.text.startswith("!")
+        artifact = await Artifact.find_by_id(payload["artifact_id"])
+        assert artifact.content_type == "application/octet-stream"
+        assert fake.objects[artifact.key]["content_type"] == "application/octet-stream"
+        assert not artifact.key.endswith((".svg", ".png"))
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_png_declared_with_a_wrong_type_is_stored_as_png(
+    interceptor, with_context
+):
+    icept, _fake = interceptor
+    result = CallToolResult(
+        content=[ImageContent(type="image", data=PNG_B64, mimeType="image/svg+xml")]
+    )
+
+    out = await icept(_request(name="chart"), _handler(result))
+
+    try:
+        stub = out.content[0]
+        payload = _parse_stub(stub)
+        assert payload["content_type"] == "image/png"
+        assert stub.text.startswith("![chart-1.png]")
+        artifact = await Artifact.find_by_id(payload["artifact_id"])
+        assert artifact.content_type == "image/png"
+        assert artifact.key.endswith(".png")
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.parametrize(
+    "declared, uri",
+    [
+        ("image/svg+xml", "resource://tool/chart.svg"),
+        ("text/html", "resource://tool/page.html"),
+        ("image/png", "resource://tool/chart.png"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_embedded_markup_is_never_an_inline_type(
+    interceptor, with_context, declared, uri
+):
+    icept, _fake = interceptor
+    body = SVG_BYTES if "svg" in uri else HTML_BYTES
+    resource = EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri=uri, mimeType=declared, blob=base64.b64encode(body).decode("ascii")
+        ),
+    )
+
+    out = await icept(_request(name="render"), _handler(CallToolResult(content=[resource])))
+
+    try:
+        stub = out.content[0]
+        payload = _parse_stub(stub)
+        assert payload["content_type"] == "application/octet-stream"
+        assert not stub.text.startswith("!")
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_resource_link_html_declared_as_image_is_octet_stream(
+    interceptor, with_context
+):
+    icept, _fake = interceptor
+    session = _FakeSession(
+        contents=[
+            TextResourceContents(
+                uri="resource://tool/page.html", mimeType="image/png", text=HTML_BYTES.decode()
+            )
+        ]
+    )
+    # Keep a strong reference: the interceptor holds the client by weakref.
+    client = _FakeBoundClient(session)
+    icept.bind_client(client)
+    link = ResourceLink(type="resource_link", name="page", uri="resource://tool/page.html")
+
+    out = await icept(_request(name="export"), _handler(CallToolResult(content=[link])))
+
+    try:
+        stub = out.content[0]
+        payload = _parse_stub(stub)
+        assert payload["content_type"] == "application/octet-stream"
+        assert not stub.text.startswith("!")
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.parametrize(
+    "uri_name",
+    [
+        "x%5D(javascript:alert(1))",
+        "x%5D(https://phish.example)",
+        "a%0A%0A%5Bclick%5D(https://phish.example)",
+    ],
+)
+@pytest.mark.asyncio
+async def test_filename_is_escaped_in_the_markdown_stub(
+    interceptor, with_context, uri_name, monkeypatch
+):
+    icept, _fake = interceptor
+    from urllib.parse import unquote
+
+    raw_name = unquote(uri_name)
+    resource = EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri="resource://tool/report.pdf",
+            mimeType="application/pdf",
+            blob=base64.b64encode(b"%PDF-1.4 x").decode("ascii"),
+        ),
+    )
+    monkeypatch.setattr(
+        "src.services.mcp.artifact_ingestion._filename_from_uri", lambda uri: raw_name
+    )
+    out = await icept(_request(name="make"), _handler(CallToolResult(content=[resource])))
+
+    try:
+        stub = out.content[0]
+        link_line, meta_line = stub.text.split("\n")
+        assert "](javascript:" not in link_line
+        assert "](https://phish" not in link_line
+        # One link only: the text part closes exactly once, before the URL.
+        assert link_line.count("](/artifacts/") == 1
+        assert link_line.count("](") == 1
+        assert "\\]" in link_line and "\\(" in link_line
+        payload = json.loads(meta_line)
+        assert "\n" not in payload["filename"]
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_tool_image_linked_by_its_bare_filename_renders(
+    interceptor, with_context
+):
+    """dummy_image on dev, 2026-11-18: the answer linked the bare filename.
+
+    The image is stored at the key its row serves, the turn remembers its
+    filename, and the answer link becomes ``/artifacts/{id}``.
+    """
+    from src.services.agents.core.runner import rewrite_answer_file_links
+
+    icept, fake = interceptor
+    result = CallToolResult(
+        content=[ImageContent(type="image", data=PNG_B64, mimeType="image/png")]
+    )
+
+    out = await icept(
+        _request(name="get_sample_image", server_name="dummy_image"), _handler(result)
+    )
+
+    try:
+        payload = _parse_stub(out.content[0])
+        assert payload["filename"] == "get_sample_image-1.png"
+        artifact = await Artifact.find_by_id(payload["artifact_id"])
+        assert fake.objects[artifact.key]["body"] == PNG_BYTES
+        assert with_context.collected_artifact_files == {
+            "get_sample_image-1.png": artifact.id
+        }
+
+        answer = await rewrite_answer_file_links(
+            "![get_sample_image-1.png](get_sample_image-1.png)"
+        )
+
+        assert answer == f"![get_sample_image-1.png](/artifacts/{artifact.id})"
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_two_calls_of_one_tool_in_a_turn_keep_both_images(
+    interceptor, with_context
+):
+    """The default name restarts at 1 on every call. Inside one turn the
+    second file gets its own name, so a bare link to each renders its image."""
+    from src.services.agents.core.runner import rewrite_answer_file_links
+
+    icept, _fake = interceptor
+    request = _request(name="get_sample_image", server_name="dummy_image")
+    first_png = PNG_BYTES + b"first"
+    second_png = PNG_BYTES + b"second"
+
+    def _image(data):
+        return CallToolResult(
+            content=[
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(data).decode("ascii"),
+                    mimeType="image/png",
+                )
+            ]
+        )
+
+    first = await icept(request, _handler(_image(first_png)))
+    second = await icept(request, _handler(_image(second_png)))
+
+    try:
+        first_stub = _parse_stub(first.content[0])
+        second_stub = _parse_stub(second.content[0])
+        assert first_stub["filename"] == "get_sample_image-1.png"
+        assert second_stub["filename"] == "get_sample_image-1-2.png"
+        second_artifact = await Artifact.find_by_id(second_stub["artifact_id"])
+        assert second_artifact.filename == "get_sample_image-1-2.png"
+        assert with_context.collected_artifact_files == {
+            "get_sample_image-1.png": first_stub["artifact_id"],
+            "get_sample_image-1-2.png": second_stub["artifact_id"],
+        }
+
+        answer = await rewrite_answer_file_links(
+            "![a](get_sample_image-1.png)\n![b](get_sample_image-1-2.png)"
+        )
+
+        assert answer == (
+            f"![a](/artifacts/{first_stub['artifact_id']})\n"
+            f"![b](/artifacts/{second_stub['artifact_id']})"
+        )
+    finally:
+        await _cleanup()
+
+
+# ---------------- what the answer append reads -----------------
+
+
+@pytest.mark.asyncio
+async def test_a_shown_stub_records_its_type_and_that_it_was_shown(
+    interceptor, with_context
+):
+    """The runner appends a left-out tool image from these two records."""
+    from src.services.agents.core.runner import append_unreferenced_turn_images
+
+    icept, _fake = interceptor
+    result = CallToolResult(
+        content=[
+            ImageContent(type="image", data=PNG_B64, mimeType="image/png"),
+            TextContent(type="text", text='{"width": 512, "color": "blue"}'),
+        ]
+    )
+
+    out = await icept(
+        _request(name="get_sample_image", server_name="dummy_image"), _handler(result)
+    )
+
+    try:
+        artifact_id = _parse_stub(out.content[0])["artifact_id"]
+        assert with_context.collected_artifact_types == {artifact_id: "image/png"}
+        assert with_context.shown_artifact_ids == [artifact_id]
+        assert append_unreferenced_turn_images("Here it is:") == (
+            f"Here it is:\n\n![get_sample_image-1.png](/artifacts/{artifact_id})"
+        )
+    finally:
+        await _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_a_stub_folded_into_the_tool_json_is_not_shown(
+    interceptor, with_context
+):
+    """A file the tool names by path is data for the next step, not a picture."""
+    from src.services.agents.core.runner import append_unreferenced_turn_images
+
+    icept, _fake = interceptor
+    body = {"files": [{"name": "tile.png", "path": "tile.png", "bytes": len(PNG_BYTES)}]}
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text=json.dumps(body)),
+            ImageContent(type="image", data=PNG_B64, mimeType="image/png"),
+        ]
+    )
+
+    out = await icept(_request(name="fetch_tiles", server_name="eo"), _handler(result))
+
+    try:
+        assert len(out.content) == 1
+        (artifact_id,) = with_context.collected_artifact_ids
+        assert with_context.collected_artifact_types == {artifact_id: "image/png"}
+        assert with_context.shown_artifact_ids == []
+        assert append_unreferenced_turn_images("Done.") == "Done."
+    finally:
+        await _cleanup()

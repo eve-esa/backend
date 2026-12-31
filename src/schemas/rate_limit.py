@@ -1,44 +1,39 @@
-from enum import Enum
+"""Plan ids as stored on a user.
+
+A plan is a row of the ``plans`` collection (``src/services/plans.py``), so
+the set of plans is data, not code: a new row is a new plan. The user's
+``rate_limit_group`` holds the row's ``plan_id``. This module only normalises
+that string; resolving it to a row, and to the default row when no row
+matches, is ``plans.plan_for``.
+"""
+
 from typing import Any, Mapping
 
+DEFAULT_PLAN_ID = "free"
+UNLIMITED_PLAN_ID = "unlimited"
 
-class RateLimitGroup(str, Enum):
-    """Canonical EVE rate-limit tiers (stored on user and used as config keys)."""
-
-    EVE_FREE = "eve_free"
-    EVE_STANDARD = "eve_standard"
-    EVE_ADVANCED = "eve_advanced"
-    EVE_ENTERPRISE = "eve_enterprise"
-
-
-# Short / legacy / marketing labels → canonical enum (code defaults; YAML may extend).
-_GROUP_ALIASES: dict[str, RateLimitGroup] = {
-    "default": RateLimitGroup.EVE_FREE,
-    "free": RateLimitGroup.EVE_FREE,
-    "pro": RateLimitGroup.EVE_STANDARD,
-    "pro+": RateLimitGroup.EVE_ADVANCED,
-    "ultra": RateLimitGroup.EVE_ENTERPRISE,
+# Older rows and configs still use these. Read them as the plan on the right.
+# Do not write them back: the next full document replace stores the new id.
+_LEGACY_PLAN_IDS: dict[str, str] = {
+    "default": "free",
+    "eve_free": "free",
+    "eve_standard": "pro",
+    "eve_advanced": "pro_plus",
+    "eve_enterprise": "ultra",
+    "pro+": "pro_plus",
 }
 
 
-def _alias_lookup(key: str) -> RateLimitGroup | None:
-    k = key.strip().lower()
-    return _GROUP_ALIASES.get(k)
+def normalize_plan_id(value: object) -> str:
+    """Lower-case plan id with legacy names mapped. Empty becomes ``free``.
 
-
-def normalize_rate_limit_group(value: object) -> RateLimitGroup:
-    """Map storage/config strings to a canonical group; unknown → EVE_FREE."""
-    s = str(value or "").strip()
+    An id with no ``plans`` row is kept as it is: the lookup falls back to the
+    default row, and the id starts working as soon as someone adds that row.
+    """
+    s = str(value or "").strip().lower()
     if not s:
-        return RateLimitGroup.EVE_FREE
-    lowered = s.lower()
-    mapped = _alias_lookup(lowered)
-    if mapped is not None:
-        return mapped
-    try:
-        return RateLimitGroup(lowered)
-    except ValueError:
-        return RateLimitGroup.EVE_FREE
+        return DEFAULT_PLAN_ID
+    return _LEGACY_PLAN_IDS.get(s, s)
 
 
 def apply_yaml_aliases(raw: str, yaml_aliases: Mapping[str, Any] | None) -> str:

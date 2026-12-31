@@ -4,25 +4,23 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
+from bson import ObjectId
 from fastapi import BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from src.config import (
-    DEEPINFRA_API_TOKEN,
-    EVE_JSC_BASE_URL,
     EVE_JSC_MODEL_NAME,
+    JSC_LARGE_MODEL_NAME,
     FALLBACK_MODEL_NAME,
-    JSC_RERANKER_API_KEY,
-    JSC_RERANKER_MODEL_NAME,
     MAIN_MODEL_NAME,
     SATCOM_LARGE_MODEL_NAME,
     SATCOM_SMALL_MODEL_NAME,
     SCRAPING_DOG_API_KEY,
+    WILEY_MCP_TIMEOUT_S,
 )
 from src.constants import (
     DEFAULT_MAX_NEW_TOKENS,
@@ -40,28 +38,27 @@ from src.core.llm_manager import (
 from src.core.vector_store_manager import VectorStoreManager
 from src.database.models.conversation import Conversation
 from src.database.models.message import Message
-from src.database.models.user import User
 from src.observability.context import (
     add_span_event,
     agent_span,
     child_span,
+    context_without_stop,
+    log_turn_latencies,
     mark_error,
+    mark_turn_stopped,
     set_llm_attributes,
     span_trace_id,
 )
 from src.schemas.generation_request import GenerationRequest
 from src.services.cancel_manager import get_cancel_manager
+from src.services.checkpoint_retention import build_mongo_checkpointer
 from src.services.custom_model_service import (
     build_custom_model_llm_for_user,
     custom_model_id_from_messages,
 )
 from src.services.mcp_client_service import MultiServerMCPClientService
+from src.services.rerank import rerank_candidates
 from src.services.stream_bus import get_stream_bus
-from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
-)
-from src.utils.deepinfra_reranker import DeepInfraReranker
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -77,9 +74,9 @@ from src.utils.helpers import (
     get_mongodb_uri,
     tiktoken_counter,
 )
-from src.utils.jsc_reranker import JSCReranker
 from src.utils.scraping_dog_crawler import ScrapingDogCrawler
 from src.utils.template_loader import get_template
+from src.services.llm_usage import llm_purpose
 
 logger = logging.getLogger(__name__)
 
@@ -186,24 +183,67 @@ def build_error_payload(exc: BaseException) -> Dict[str, Any]:
     means a serverless cold start (retry succeeds once the endpoint is warm),
     "empty_answer" a generation that finished with nothing, anything else a
     generic upstream failure. ``message`` is developer-facing diagnostics; user
-    copy derives from ``code`` only. Contract: docs/api/generation-errors.md.
+    copy derives from ``code`` only. "turn_deadline" is the whole turn cut at its
+    deadline, which says nothing about the model being cold. ``limit_s``, when
+    the exception knows its limit, lets the client name it ("30 minutes").
+    Contract: docs/api/generation-errors.md.
     """
     mro_names = {c.__name__ for c in type(exc).__mro__}
-    code = (
-        "timeout"
-        if isinstance(exc, TimeoutError) or (mro_names & _TIMEOUT_ERROR_NAMES)
-        else "upstream_error"
-    )
-    return {"code": code, "type": type(exc).__name__, "message": str(exc)[:500]}
+    if isinstance(exc, GenerationDeadlineExceeded):
+        code = "turn_deadline"
+    elif isinstance(exc, TimeoutError) or (mro_names & _TIMEOUT_ERROR_NAMES):
+        code = "timeout"
+    else:
+        code = "upstream_error"
+    payload: Dict[str, Any] = {
+        "code": code,
+        "type": type(exc).__name__,
+        "message": str(exc)[:500],
+    }
+    limit_s = getattr(exc, "limit_s", None)
+    if isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool) and limit_s > 0:
+        payload["limit_s"] = limit_s
+    return payload
+
+
+def error_event(error_info: Mapping[str, Any]) -> str:
+    """The SSE ``error`` frame for *error_info*: code, message and, when known, limit_s."""
+    event: Dict[str, Any] = {
+        "type": "error",
+        "code": error_info["code"],
+        "message": error_info["message"],
+    }
+    if "limit_s" in error_info:
+        event["limit_s"] = error_info["limit_s"]
+    return f"data: {json.dumps(event)}\n\n"
+
+
+class EmptyAnswer(Exception):
+    """A generation that finished without an error and with nothing to show.
+
+    Never raised: recorded on the answer's root span, so the trace reads as the
+    failure the user sees.
+    """
 
 
 def build_empty_answer_payload() -> Dict[str, Any]:
     """Marker for a generation that completed without producing an answer."""
     return {
         "code": "empty_answer",
-        "type": "EmptyAnswer",
+        "type": EmptyAnswer.__name__,
         "message": "The model returned an empty answer",
     }
+
+
+def is_empty_answer(
+    answer: Optional[str], artifact_ids: Optional[List[str]] = None
+) -> bool:
+    """True when an agentic turn leaves the user nothing: no visible text, no artifact.
+
+    Whitespace is not an answer. An artifact is: a tool that saved a file or an
+    image answered even when the model wrote no text.
+    """
+    return not (answer or "").strip() and not artifact_ids
 
 
 def build_endpoint_metadata(
@@ -272,6 +312,9 @@ async def persist_message_state(
     artifact_ids: Optional[List[str]] = None,
     endpoint: Optional[Dict[str, Any]] = None,
     trace_id: Optional[str] = None,
+    clear_error: bool = False,
+    citations: Optional[List[Dict[str, Any]]] = None,
+    sources_retrieved: Optional[List[Dict[str, Any]]] = None,
 ) -> None:
     """
     Best-effort persistence helper for Message state.
@@ -282,9 +325,19 @@ async def persist_message_state(
     - Sets Message.trace (agentic execution trace) if provided.
     - Sets Message.artifact_ids (MCP-produced artifacts from this run) if provided.
     - Sets Message.trace_id (OpenTelemetry trace of this run) if provided.
+    - Drops metadata.error when clear_error is set and no new error is given.
+    - Sets metadata.citations and metadata.sources_retrieved (inline citations,
+      FEATURE_INLINE_CITATIONS) if provided, each replaced whole.
     """
+    if stopped:
+        # The answer's root span reads it: a stopped turn, not a failed one.
+        mark_turn_stopped()
+    log_turn_latencies(message_id, latencies, documents, stopped)
     try:
-        message = await Message.find_by_id(message_id)
+        # On the primary: this reads then replaces the whole document, often
+        # right after Message.create, and a lagging secondary would return
+        # nothing (write lost) or a stale copy (newer fields overwritten).
+        message = await Message.find_by_id_on_primary(message_id)
         if message is None:
             return
         if stopped is not None:
@@ -312,6 +365,10 @@ async def persist_message_state(
             existing_metadata["generated_model_name"] = generated_model_name
         if endpoint is not None:
             existing_metadata["endpoint"] = endpoint
+        if citations is not None:
+            existing_metadata["citations"] = citations
+        if sources_retrieved is not None:
+            existing_metadata["sources_retrieved"] = sources_retrieved
         if error is not None:
             filtered_error = _filter_null_values(error)
             if filtered_error:
@@ -320,6 +377,16 @@ async def persist_message_state(
                 # failures, and legacy documents store a plain string here
                 # that a dict merge would crash on.
                 existing_metadata["error"] = filtered_error
+        elif clear_error:
+            # The same message can be written by an overlapping retry, so a
+            # successful answer must not inherit that run's failure marker.
+            existing_metadata.pop("error", None)
+        if stopped:
+            reason = _stop_reason(message_id)
+            if reason:
+                existing_metadata["stop_reason"] = reason
+            else:
+                existing_metadata.pop("stop_reason", None)
         message.metadata = existing_metadata
         await message.save()
     except Exception as e:
@@ -339,11 +406,14 @@ def _resolve_model_name_for_llm_type(llm_type: str) -> Optional[str]:
         return SATCOM_LARGE_MODEL_NAME
     if llm_type == LLMType.Eve_Jsc.value:
         return EVE_JSC_MODEL_NAME
+    if llm_type == LLMType.Jsc_Large.value:
+        return JSC_LARGE_MODEL_NAME or None
     return None
 
 
 # LangGraph / LangGraph MongoDB checkpointer (optional dependency)
 # We use short-term memory per conversation via a thread_id equal to the conversation_id.
+# A turn without a conversation runs on the stateless graph: no thread, no checkpoint.
 _langgraph_available = False
 try:
     from langchain_core.messages import (
@@ -415,6 +485,7 @@ _compiled_graph_mode = None  # "mongo" or "memory"
 _mongo_checkpointer_cm = None  # context manager kept open for process lifetime
 _mongo_checkpointer = None  # active MongoDBSaver instance
 _inmemory_compiled_graph = None  # Fallback compiled graph using InMemorySaver
+_stateless_compiled_graph = None  # Same graph without a checkpointer
 _graph_init_lock = asyncio.Lock()
 
 
@@ -427,7 +498,7 @@ async def _get_or_create_compiled_graph():
     """
     global _compiled_graph, _compiled_graph_mode
     global _mongo_checkpointer_cm, _mongo_checkpointer
-    global _inmemory_compiled_graph
+    global _inmemory_compiled_graph, _stateless_compiled_graph
 
     if not _langgraph_available:
         return None, None
@@ -496,7 +567,12 @@ Please continue the conversation using this summary as context for understanding
 
             logger.info(f"bind_kwargs: {bind_kwargs}")
             llm_manager = get_shared_llm_manager()
-            llm = llm_manager.get_client_for_model(state.get("llm_type"))
+            # The candidate's own client, never a silent substitute: inside a
+            # rate limit window the JSC client refuses, and the caller's chain
+            # walk moves to the fallback and records it.
+            llm = llm_manager.client_for_candidate(
+                state.get("llm_type") or llm_manager.resolve_chain(None)[0]
+            )
             bound_llm = llm.bind(**bind_kwargs)
 
             final_messages = context_messages
@@ -512,6 +588,8 @@ Please continue the conversation using this summary as context for understanding
         builder = StateGraph(GenerationState)
         builder.add_node(call_model)
         builder.add_edge(START, "call_model")
+        # In memory only, no I/O: for turns that must remember nothing.
+        _stateless_compiled_graph = builder.compile()
 
         # Try Mongo-backed checkpointer first, keep it open
         try:
@@ -519,7 +597,8 @@ Please continue the conversation using this summary as context for understanding
 
             uri = get_mongodb_uri()
             client = MongoClient(uri)
-            checkpointer = MongoDBSaver(client)
+            # Off the event loop: a TTL index build can take a while.
+            checkpointer = await asyncio.to_thread(build_mongo_checkpointer, client)
             graph = builder.compile(checkpointer=checkpointer)
 
             _mongo_checkpointer_cm = None
@@ -541,6 +620,17 @@ Please continue the conversation using this summary as context for understanding
             except Exception:
                 # As a last resort, no graph
                 return None, None
+
+
+async def _get_or_create_stateless_graph():
+    """The generation graph without a checkpointer, for a turn with no conversation.
+
+    No conversation, no thread: the turn runs without a checkpointer and stores
+    nothing in ``checkpointing_db``.
+    """
+    if _stateless_compiled_graph is None:
+        await _get_or_create_compiled_graph()
+    return _stateless_compiled_graph
 
 
 # How many prior messages the agent instruction prefix includes.
@@ -700,74 +790,123 @@ def _select_top_k_unique_results(
     return _deduplicate_results(ranked_results)[:top_k]
 
 
-async def _maybe_rerank_jsc(
-    candidate_texts: List[str], query: str, timeout: int = 10
-) -> List[Dict[str, Any]]:
-    """Call JSC reranker if configured with timeout, else fall back to DeepInfra."""
-    if not candidate_texts or len(candidate_texts) == 0:
-        return []
+# Wiley search_wiley_fulltext can express a publication-year window and nothing else.
+# start_year / end_year are the tool arguments for a ``year`` condition.
+_WILEY_SUPPORTED_FILTER_KEYS = frozenset({"year"})
 
-    error_logger = get_error_logger()
 
-    api_token = JSC_RERANKER_API_KEY
-    if not api_token:
-        logger.warning(
-            "JSC_RERANKER_API_KEY/EVE_JSC_API_KEY environment variable not set"
-        )
-    else:
-        reranker = JSCReranker(
-            api_token=api_token,
-            base_url=EVE_JSC_BASE_URL,
-            model_name=JSC_RERANKER_MODEL_NAME,
-        )
-        executor = ThreadPoolExecutor(max_workers=1)
-        logger.info("Using JSC reranker")
-        future = executor.submit(reranker.rerank, [query], candidate_texts)
-        try:
-            results = future.result(timeout=timeout)
-            return results
-        except FutureTimeoutError as e:
-            logger.warning("JSC reranker timed out after %s seconds", timeout)
-            await error_logger.log_error(
-                error=e,
-                component=Component.RE_RANKER,
-                pipeline_stage=PipelineStage.RETRIEVAL,
-                description="JSC reranker timed out",
-                error_type=type(e).__name__,
-            )
-            future.cancel()
-        except Exception as e:
-            logger.warning("JSC reranker failed", exc_info=True)
-            await error_logger.log_error(
-                error=e,
-                component=Component.RE_RANKER,
-                pipeline_stage=PipelineStage.RETRIEVAL,
-                description="JSC reranker failed",
-                error_type=type(e).__name__,
-            )
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+def wiley_supports_all_filters(filters: Any) -> bool:
+    """True when Wiley search_wiley_fulltext can apply every requested filter.
 
-    logger.info("Using DeepInfra reranker fallback")
-    api_token = DEEPINFRA_API_TOKEN
-    if not api_token:
-        logger.warning("DEEPINFRA_API_TOKEN environment variable not set")
-        return []
-
+    A missing or empty filter is supported. Any clause Wiley cannot express,
+    including a ``must`` key other than ``year``, means the search must be
+    skipped so Wiley does not return documents that ignore that filter.
+    """
     try:
-        reranker = DeepInfraReranker(api_token)
-        results = reranker.rerank([query], candidate_texts)
-        return results
-    except Exception as e:
-        logger.warning("DeepInfra reranker fallback failed", exc_info=True)
-        await error_logger.log_error(
-            error=e,
-            component=Component.RE_RANKER,
-            pipeline_stage=PipelineStage.RETRIEVAL,
-            description="DeepInfra reranker fallback failed",
-            error_type=type(e).__name__,
-        )
-        return []
+        if not isinstance(filters, dict) or not filters:
+            return True
+        for top_key, value in filters.items():
+            if top_key != "must" and value:
+                return False
+        conditions = filters.get("must") or []
+        if not isinstance(conditions, list):
+            return False
+        for cond in conditions:
+            if not isinstance(cond, dict):
+                return False
+            if cond.get("key") not in _WILEY_SUPPORTED_FILTER_KEYS:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+# Wiley Scholar Gateway v2: one full-text search tool on the config.yaml server.
+WILEY_MCP_SERVER_NAME = "eve-mcp-demo"
+WILEY_SEARCH_TOOL = "search_wiley_fulltext"
+
+
+def _failed_wiley_envelope(content_items: List[Any]) -> Optional[Dict[str, Any]]:
+    """The v2 envelope of a content item that says ``success: false``, if any."""
+    for item in content_items or []:
+        text = item.get("text") if isinstance(item, dict) else item
+        if isinstance(text, str):
+            try:
+                text = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                continue
+        if isinstance(text, dict) and text.get("success") is False:
+            return text
+    return None
+
+
+def _parse_wiley_text(text: Any) -> Any:
+    """The parsed JSON of a text item, the item itself when it is not a string,
+    or None for a string that is not JSON."""
+    if not isinstance(text, str):
+        return text
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def _is_wiley_envelope(parsed: Any) -> bool:
+    """A Scholar Gateway v2 envelope: a ``results`` list, or ``success: true``
+    (a zero-hit search may carry ``results`` as null or omit it)."""
+    return isinstance(parsed, dict) and (
+        isinstance(parsed.get("results"), list) or parsed.get("success") is True
+    )
+
+
+def _split_wiley_text_items(
+    content_items: List[Any],
+) -> tuple[List[Any], List[Optional[str]], bool]:
+    """Split content items into those to read and the non-envelope texts.
+
+    A valid Scholar Gateway v2 answer is a JSON envelope (``_is_wiley_envelope``).
+    A text item that is not one (a plain string such as ``ACCESS_DENIED: ...``,
+    which arrives with HTTP 200 and no error flag, or JSON without ``results``)
+    is never a document. Returns the items to keep (envelopes that carry a
+    results list and non-text items), the rejected texts, and whether any
+    envelope was seen. A rejected JSON or dict item is reported as None: it may
+    echo the user's query, so its text never reaches a log or an error row.
+    """
+    kept: List[Any] = []
+    rejected: List[Optional[str]] = []
+    has_envelope = False
+    for item in content_items or []:
+        if isinstance(item, dict):
+            if "text" not in item:
+                kept.append(item)
+                continue
+            text = item["text"]
+        else:
+            text = item
+        parsed = _parse_wiley_text(text)
+        if _is_wiley_envelope(parsed):
+            has_envelope = True
+            # A zero-hit envelope without a results list carries no document;
+            # handing it to the extractor would turn the envelope into one.
+            if isinstance(parsed.get("results"), list):
+                kept.append(item)
+            continue
+        rejected.append(text if isinstance(text, str) and parsed is None else None)
+    return kept, rejected, has_envelope
+
+
+_WILEY_AUTH_ERROR_RE = re.compile(
+    r"\b401\b|\bunauthori[sz]ed\b|ACCESS_DENIED", re.IGNORECASE
+)
+
+
+def _raise_if_turn_cancelled(cancel_event: Optional[asyncio.Event]) -> None:
+    """Raise CancelledError when the turn was stopped or the task is cancelling."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError()
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError()
 
 
 async def get_mcp_context(
@@ -778,27 +917,7 @@ async def get_mcp_context(
     error_logger = get_error_logger()
     mcp_client = MultiServerMCPClientService.get_shared()
 
-    # If frontend provided filters that include anything other than year,
-    # we must NOT call Wiley MCP. In that case, return empty context/results.
-    def _has_non_year_filters(filters: Any) -> bool:
-        try:
-            if not isinstance(filters, dict) or not filters:
-                return False
-            for top_key, value in filters.items():
-                if top_key != "must" and value:
-                    return True
-            conditions = filters.get("must") or []
-            if not isinstance(conditions, list):
-                return True
-            for cond in conditions:
-                key = cond.get("key")
-                if key != "year":
-                    return True
-            return False
-        except Exception:
-            return True
-
-    if _has_non_year_filters(getattr(request, "filters", None)):
+    if not wiley_supports_all_filters(getattr(request, "filters", None)):
         return (
             [],
             {
@@ -811,11 +930,13 @@ async def get_mcp_context(
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError()
 
-    # Build tool arguments
+    # Build tool arguments (Scholar Gateway v2 has no score threshold)
     args: Dict[str, Any] = {
         "query": request.query,
         "topN": min(MCP_MAX_TOP_N, request.k * 2),
-        "threshold": request.score_threshold,
+        # The collection picker promises that retracted articles are excluded:
+        # say so instead of relying on the server default.
+        "includeRetractedContent": False,
     }
     start_year, end_year = extract_year_bounds_from_filters(request.filters)
     if start_year is None and end_year is None:
@@ -826,16 +947,20 @@ async def get_mcp_context(
     if end_year is not None:
         args["end_year"] = end_year
 
-    # Call tool with latency measurement (with one retry on auth/session expiry)
-    def _is_auth_error(raw_payload: Any) -> bool:
-        """Detect auth/session expiry messages in MCP tool response.
+    # Call tool with latency measurement. The v2 API key is static, so an auth
+    # failure is not retried: a reconnect would send the same key again.
+    def _auth_error_text(raw_payload: Any) -> Optional[str]:
+        """The plain text item that reports an auth failure, if any.
 
         Handles both top-level and nested {result: {content: [...]}} payloads and
-        items shaped as {type: 'text', text: '...'} or plain dicts/strings.
+        items shaped as {type: 'text', text: '...'} or plain strings. Only plain
+        text that is not JSON is read, so a valid envelope (and the user's query
+        it echoes) never counts; markers are word-bounded, so "1401 journals"
+        is not a 401.
         """
         try:
             if not isinstance(raw_payload, dict):
-                return False
+                return None
 
             # Support responses wrapped under 'result'
             payload = (
@@ -859,35 +984,48 @@ async def get_mcp_context(
                             return val
                 return ""
 
-            auth_markers = (
-                "oauth 2.0 token has expired",
-                "unauthorized",
-                "401",
-            )
-
             for it in items:
-                lower = _extract_text(it).lower()
-                if lower and any(marker in lower for marker in auth_markers):
-                    return True
+                text = _extract_text(it)
+                if not text or _parse_wiley_text(text) is not None:
+                    continue
+                if _WILEY_AUTH_ERROR_RE.search(text):
+                    return text
         except Exception:
-            return False
-        return False
+            return None
+        return None
 
     # Early cancellation check
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError()
 
+    # One deadline for the whole Wiley call (initialize plus tool call), so a
+    # hung gateway costs the turn its Wiley documents and nothing else.
     mcp_start = time.perf_counter()
-    raw = await mcp_client.call_tool_on_server("eve-mcp-demo", "semanticSearch", args)
+    try:
+        async with asyncio.timeout(WILEY_MCP_TIMEOUT_S):
+            raw = await mcp_client.call_tool_on_server(
+                WILEY_MCP_SERVER_NAME, WILEY_SEARCH_TOOL, args
+            )
+    except TimeoutError as e:
+        _raise_if_turn_cancelled(cancel_event)
+        mcp_retrieval_latency = time.perf_counter() - mcp_start
+        logger.error(f"Wiley MCP call timed out after {WILEY_MCP_TIMEOUT_S:g} s")
+        await error_logger.log_error(
+            error=e,
+            component=Component.RETRIEVAL,
+            pipeline_stage=PipelineStage.RETRIEVAL,
+            description=f"MCP retrieval timed out after {WILEY_MCP_TIMEOUT_S:g} s",
+            error_type=type(e).__name__,
+        )
+        return [], {"mcp_retrieval_latency": mcp_retrieval_latency}
+    # A Stop that lands while a failure (a 429, say) is being processed must
+    # end the turn, not leave a spurious error row behind.
+    _raise_if_turn_cancelled(cancel_event)
     mcp_retrieval_latency = time.perf_counter() - mcp_start
-    # If auth expired, re-establish connection and retry once
-    if _is_auth_error(raw):
-        error_msg = (
-            raw.get("error", "MCP auth error") if isinstance(raw, dict) else str(raw)
-        )
-        error_obj = (
-            Exception(error_msg) if not isinstance(error_msg, Exception) else error_msg
-        )
+    auth_text = _auth_error_text(raw)
+    if auth_text is not None:
+        logger.error(f"Wiley MCP auth error: {auth_text[:200]}")
+        error_obj = Exception(auth_text[:200])
         await error_logger.log_error(
             error=error_obj,
             component=Component.RETRIEVAL,
@@ -895,26 +1033,7 @@ async def get_mcp_context(
             description="MCP auth error",
             error_type=type(error_obj).__name__,
         )
-        try:
-            await mcp_client.close()
-        except Exception:
-            pass
-        try:
-            # Reset shared instance to force reconnection with fresh token
-            logger.info(
-                "Resetting shared instance to force reconnection with fresh token"
-            )
-            MultiServerMCPClientService._shared_instance = None
-        except Exception:
-            pass
-        mcp_client = MultiServerMCPClientService.get_shared()
-        if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError()
-        mcp_start = time.perf_counter()
-        raw = await mcp_client.call_tool_on_server(
-            "eve-mcp-demo", "semanticSearch", args
-        )
-        mcp_retrieval_latency = time.perf_counter() - mcp_start
+        return [], {"mcp_retrieval_latency": mcp_retrieval_latency}
 
     # Normalize response payload
     content_items = []
@@ -931,14 +1050,60 @@ async def get_mcp_context(
         error_obj = (
             Exception(error_msg) if not isinstance(error_msg, Exception) else error_msg
         )
+        # A bad key (401) or an exhausted allowance (429) arrives as an HTTP
+        # status at the transport; name it so the row is readable.
+        http_status = raw.get("http_status") if isinstance(raw, dict) else None
+        description = (
+            f"MCP retrieval failed: HTTP {http_status}"
+            if http_status
+            else "MCP retrieval failed"
+        )
         await error_logger.log_error(
             error=error_obj,
             component=Component.RETRIEVAL,
             pipeline_stage=PipelineStage.RETRIEVAL,
-            description="MCP retrieval failed",
+            description=description,
             error_type=type(error_obj).__name__,
         )
         return [], {}
+
+    failed = _failed_wiley_envelope(content_items)
+    if failed is not None:
+        message = failed.get("error") or failed.get("message")
+        allowance = failed.get("allowance")
+        logger.error(
+            f"Wiley search answered success false: {message or 'no message'}"
+            f" (allowance {allowance})"
+        )
+        error_obj = Exception(str(message or "Wiley search answered success false"))
+        await error_logger.log_error(
+            error=error_obj,
+            component=Component.RETRIEVAL,
+            pipeline_stage=PipelineStage.RETRIEVAL,
+            description="MCP retrieval failed: success false",
+            error_type=type(error_obj).__name__,
+        )
+        return [], {"mcp_retrieval_latency": mcp_retrieval_latency}
+
+    content_items, rejected, has_envelope = _split_wiley_text_items(content_items)
+    if rejected and not has_envelope:
+        # No envelope at all: the gateway failed. Only a plain string is quoted:
+        # JSON may echo the user's query, which must not reach a log or a row.
+        plain = rejected[0]
+        detail = plain[:200] if plain is not None else "no results envelope"
+        logger.error(f"Wiley search answered without a results envelope: {detail}")
+        error_obj = Exception(detail)
+        await error_logger.log_error(
+            error=error_obj,
+            component=Component.RETRIEVAL,
+            pipeline_stage=PipelineStage.RETRIEVAL,
+            description=f"MCP retrieval failed: {detail}",
+            error_type=type(error_obj).__name__,
+        )
+        return [], {"mcp_retrieval_latency": mcp_retrieval_latency}
+    if rejected:
+        # An envelope is present: an extra notice is not a document either.
+        logger.debug(f"Ignoring {len(rejected)} Wiley text item(s) without a results envelope")
 
     # Extract result items from various possible shapes. The raw items are kept
     # as-is here: they are normalised once, further down the classic pipeline.
@@ -986,7 +1151,7 @@ async def should_use_rag(
             temperature=0,
             response_format={"type": "json_object"},
         ).with_structured_output(ShouldUseRagDecision)
-        result = await structured_llm.ainvoke(prompt)
+        result = await structured_llm.ainvoke(prompt, config=llm_purpose("rag_decision"))
         logger.info(f"should_use_rag result: {result}")
         # with_structured_output returns a Pydantic object matching the schema
         if isinstance(result, ShouldUseRagDecision):
@@ -1006,7 +1171,9 @@ async def should_use_rag(
             structured_fallback_llm = fallback_llm.bind(
                 temperature=0
             ).with_structured_output(ShouldUseRagDecision)
-            result = await structured_fallback_llm.ainvoke(prompt)
+            result = await structured_fallback_llm.ainvoke(
+                prompt, config=llm_purpose("rag_decision")
+            )
             logger.info(f"should_use_rag result from fallback model: {result}")
             if isinstance(result, ShouldUseRagDecision):
                 return result, prompt, True
@@ -1043,6 +1210,7 @@ async def get_rag_context(
             filters=request.filters,
             private_collections_map=request.private_collections_map,
             user_id=request.user_id,
+            unfiltered_private_ids=request.unfiltered_private_collections,
         )
     except Exception as e:
         logger.error(f"Failed to get RAG context from vector store: {e}")
@@ -1119,11 +1287,11 @@ async def setup_rag_and_context(
                 if text_str and "API call failed" not in text_str:
                     candidate_texts.append(text_str)
 
-        # Rerank candidates using JSC first, with DeepInfra as fallback.
+        # Rerank through RERANK_PROVIDER_ORDER (DeepInfra, then JSC by default).
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
         latency = time.perf_counter()
-        reranked = await _maybe_rerank_jsc(candidate_texts, request.query)
+        reranked = await rerank_candidates(candidate_texts, request.query)
         latencies["reranking_latency"] = time.perf_counter() - latency
         # Attach reranking_score to each result
         formated_results = [extract_document_data(e) for e in merged_results]
@@ -1166,7 +1334,9 @@ async def check_policy(
         structured_llm = base_llm.bind(temperature=0).with_structured_output(
             PolicyCheck
         )
-        policy_result = await structured_llm.ainvoke(policy_prompt)
+        policy_result = await structured_llm.ainvoke(
+            policy_prompt, config=llm_purpose("policy_check")
+        )
         logger.info(f"policy_result: {policy_result}")
         return policy_result, policy_prompt
     except Exception as e:
@@ -1175,7 +1345,9 @@ async def check_policy(
         structured_llm = base_llm.bind(temperature=0).with_structured_output(
             PolicyCheck
         )
-        policy_result = await structured_llm.ainvoke(policy_prompt)
+        policy_result = await structured_llm.ainvoke(
+            policy_prompt, config=llm_purpose("policy_check")
+        )
         logger.info(f"policy_result from fallback model: {policy_result}")
         return policy_result, policy_prompt
 
@@ -1255,7 +1427,7 @@ async def generate_answer(
         # only second chance.
         chain = llm_manager.resolve_chain(request.llm_type)
         candidate = chain[0]
-        circuit_open = [name for name in chain if llm_manager.health.is_open(name)]
+        circuit_open = llm_manager.open_circuits(request.llm_type, chain)
 
         # Build messages for LangGraph memory + generation
         messages_for_turn: List[Any] = []
@@ -1303,9 +1475,15 @@ async def generate_answer(
                 # Single invoke to append assistant response to memory (async)
                 gen_start = time.perf_counter()
                 # Pass temperature to the graph via state config
-                graph, mode = await _get_or_create_compiled_graph()
+                if conversation_id:
+                    graph, _mode = await _get_or_create_compiled_graph()
+                    config = llm_purpose(
+                        "classic_answer", {"configurable": {"thread_id": conversation_id}}
+                    )
+                else:
+                    graph = await _get_or_create_stateless_graph()
+                    config = llm_purpose("classic_answer")
                 if graph is not None:
-                    config = {"configurable": {"thread_id": conversation_id}}
                     state = {
                         "messages": add_messages([], messages_for_turn),
                         "temperature": request.temperature,
@@ -1506,6 +1684,7 @@ async def generate_answer_stream_generator_helper(
         user_id=user_id,
         message_id=message_id,
         attributes={"eve.pipeline": "classic", "eve.stream": True},
+        stop_event=cancel_event,
     ) as root_span:
         async with contextlib.aclosing(
             _classic_stream_events(
@@ -1541,6 +1720,7 @@ async def _classic_stream_events(
     llm_manager = get_shared_llm_manager()
     llm_manager.set_selected_llm_type(request.llm_type)
     origin_query = request.query
+    final_emitted = False
 
     try:
         logger.info(
@@ -1583,6 +1763,8 @@ async def _classic_stream_events(
                     _get_conversation_history_from_db(conversation_id)
                 )
             except asyncio.CancelledError:
+                if not cancelled():
+                    raise  # not a Stop: the outer handler saves the failed turn
                 await persist_message_state(message_id, stopped=True)
                 yield f"data: {json.dumps({'type': 'stopped'})}\n\n"
                 return
@@ -1610,6 +1792,8 @@ async def _classic_stream_events(
                 )
             )
         except asyncio.CancelledError:
+            if not cancelled():
+                raise  # not a Stop: the outer handler saves the failed turn
             await persist_message_state(message_id, stopped=True)
             yield f"data: {json.dumps({'type': 'stopped'})}\n\n"
             return
@@ -1632,6 +1816,8 @@ async def _classic_stream_events(
                 if len(results) == 0:
                     raise Exception("No RAG results found for the query")
             except asyncio.CancelledError:
+                if not cancelled():
+                    raise  # not a Stop: the outer handler saves the failed turn
                 await persist_message_state(
                     message_id,
                     trace_id=trace_id,
@@ -1747,7 +1933,7 @@ async def _classic_stream_events(
             if len(chain) > 1 and chain[-1] == LLMType.Fallback.value
             else chain
         )
-        circuit_open = [name for name in chain if llm_manager.health.is_open(name)]
+        circuit_open = llm_manager.open_circuits(request.llm_type, chain)
         endpoint_attempts: List[Dict[str, str]] = []
         answered_by: Optional[str] = None
         stream_error: Optional[BaseException] = None
@@ -1764,12 +1950,16 @@ async def _classic_stream_events(
             for candidate in walkable:
                 try:
                     gen_start = time.perf_counter()
+                    attempt_started_at = time.time()
                     graph, mode = await _get_or_create_compiled_graph()
                     if graph is not None:
                         logger.info(
                             f"Using optimized LangGraph streaming with mode: {mode}"
                         )
-                        config = {"configurable": {"thread_id": conversation_id}}
+                        config = llm_purpose(
+                            "classic_answer",
+                            {"configurable": {"thread_id": conversation_id}},
+                        )
 
                         state = {
                             "messages": add_messages(
@@ -1879,7 +2069,9 @@ async def _classic_stream_events(
                             used_stream = True
                             answered_by = candidate
                             candidate_span.set_attribute("eve.llm.answered", candidate)
-                            llm_manager.health.record_success(candidate)
+                            llm_manager.health.record_success(
+                                candidate, started_at=attempt_started_at
+                            )
                         except TimeoutError as e:
                             logger.warning(
                                 "LangGraph streaming on endpoint %s timed out",
@@ -2043,14 +2235,19 @@ async def _classic_stream_events(
             retrieved_docs=retrieved_docs,
             generated_model_name=generated_model_name,
             endpoint=endpoint_metadata,
+            clear_error=bool(answer),
         )
 
         if background_tasks:
             background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
         else:
-            asyncio.create_task(maybe_rollup_and_trim_history(conversation_id))
+            asyncio.create_task(
+                maybe_rollup_and_trim_history(conversation_id),
+                context=context_without_stop(),
+            )
 
         # Final event
+        final_emitted = True
         if output_format == "json":
             final_payload = {
                 "type": "final",
@@ -2063,7 +2260,14 @@ async def _classic_stream_events(
         else:
             yield "data: [DONE]\n\n"
 
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, GeneratorExit) as exc:
+        # GeneratorExit: the Stop landed while the consumer was publishing a
+        # chunk, and it closed this generator. Only a Stop sets the event; any
+        # other close is not a stop and is left to the consumer. Past the final
+        # event the answer is persisted: a Stop must not replace it.
+        stop = cancel_event is not None and cancel_event.is_set()
+        if final_emitted or (isinstance(exc, GeneratorExit) and not stop):
+            raise
         logger.info("Cancelled during generation")
         await persist_message_state(
             message_id,
@@ -2078,8 +2282,13 @@ async def _classic_stream_events(
             prompts=locals().get("prompts") or {},
             retrieved_docs=locals().get("retrieved_docs") or [],
             generated_model_name=locals().get("generated_model_name"),
-            stopped=True,
+            stopped=stop,
+            error=None if stop else build_error_payload(exc),
         )
+        if not stop:
+            # Worker shutdown or the deadline: a failed turn with its partial
+            # output, and the cancel goes on to the caller.
+            raise
         return
     except Exception as e:
         logger.error(f"Error during generation: {e}")
@@ -2091,11 +2300,6 @@ async def _classic_stream_events(
             error_type=type(e).__name__,
         )
         error_info = build_error_payload(e)
-        err_payload = {
-            "type": "error",
-            "code": error_info["code"],
-            "message": error_info["message"],
-        }
         # The mid-stream commit-to-partial raise lands here: the walk state is
         # in scope, and the partial is exactly the message the endpoint
         # attribution exists to explain.
@@ -2135,7 +2339,7 @@ async def _classic_stream_events(
             error=error_info,
         )
 
-        yield f"data: {json.dumps(err_payload)}\n\n"
+        yield error_event(error_info)
 
 
 async def generate_answer_stream_generator(
@@ -2147,16 +2351,19 @@ async def generate_answer_stream_generator(
     user_id: Optional[str] = None,
 ):
     """Generate streaming answer using RAG and LLM."""
-    async for chunk in generate_answer_stream_generator_helper(
-        request,
-        conversation_id,
-        message_id,
-        "plain",
-        background_tasks,
-        cancel_event,
-        user_id,
-    ):
-        yield chunk
+    async with contextlib.aclosing(
+        generate_answer_stream_generator_helper(
+            request,
+            conversation_id,
+            message_id,
+            "plain",
+            background_tasks,
+            cancel_event,
+            user_id,
+        )
+    ) as chunks:
+        async for chunk in chunks:
+            yield chunk
 
 
 async def generate_answer_json_stream_generator(
@@ -2168,16 +2375,183 @@ async def generate_answer_json_stream_generator(
     user_id: Optional[str] = None,
 ):
     """Generate streaming answer using RAG and LLM with JSON format."""
-    async for chunk in generate_answer_stream_generator_helper(
-        request,
-        conversation_id,
-        message_id,
-        "json",
-        background_tasks,
-        cancel_event,
-        user_id,
+    async with contextlib.aclosing(
+        generate_answer_stream_generator_helper(
+            request,
+            conversation_id,
+            message_id,
+            "json",
+            background_tasks,
+            cancel_event,
+            user_id,
+        )
+    ) as chunks:
+        async for chunk in chunks:
+            yield chunk
+
+
+class GenerationDeadlineExceeded(TimeoutError):
+    """A streamed generation outlived its overall deadline (code "turn_deadline")."""
+
+    def __init__(self, message: str, limit_s: Optional[float] = None):
+        super().__init__(message)
+        self.limit_s = limit_s
+
+
+def _deadline_exceeded(seconds: Optional[float]) -> GenerationDeadlineExceeded:
+    return GenerationDeadlineExceeded(
+        f"Generation did not finish within {seconds or 0:g} seconds", limit_s=seconds
+    )
+
+
+def raise_if_deadline_expired(deadline: asyncio.Timeout, seconds: Optional[float]) -> None:
+    """Turn a deadline the generator absorbed into a failure.
+
+    The stream generators catch CancelledError to persist a stopped turn and
+    return normally, so the cancel ``asyncio.timeout`` uses to cut them never
+    reaches its own exit as a TimeoutError. ``expired()`` still says it fired.
+    """
+    if deadline.expired():
+        raise _deadline_exceeded(seconds)
+
+
+def deadline_error(
+    exc: BaseException, deadline: asyncio.Timeout, seconds: Optional[float]
+) -> BaseException:
+    """The error to report: a cut that landed outside the generator surfaces as a
+    bare TimeoutError with no message, so name it like the absorbed case."""
+    if deadline.expired() and not isinstance(exc, GenerationDeadlineExceeded):
+        return _deadline_exceeded(seconds)
+    return exc
+
+
+def deadline_overrides(deadline: asyncio.Timeout) -> Dict[str, Any]:
+    """Extra persist fields for a turn the deadline cut.
+
+    The generator persisted it as stopped while absorbing the cancel; it was
+    not stopped by the user, it failed, and the frontend must offer a retry.
+    """
+    return {"stopped": False} if deadline.expired() else {}
+
+
+_TERMINAL_EVENT_TYPES = {"final", "error", "stopped"}
+
+
+def is_terminal_event(chunk: str) -> bool:
+    """True for the SSE event that ends a turn: the generator persisted the
+    turn before yielding it, so a Stop landing on its publish changes nothing."""
+    if chunk.strip() == "data: [DONE]":
+        return True
+    if not chunk.startswith('data: {"type": ') or chunk.startswith(
+        'data: {"type": "token"'
     ):
-        yield chunk
+        return False
+    try:
+        payload = json.loads(chunk[len("data: ") :])
+    except ValueError:
+        return False
+    return payload.get("type") in _TERMINAL_EVENT_TYPES
+
+
+def release_stop_handle(conversation_id: str, message_id: str) -> None:
+    """Make the turn unreachable for the Stop route once its last event is out.
+
+    The runner still charges the tokens and closes the bus after that event: a
+    Stop landing there would cancel the charge (a free turn) and publish
+    ``stopped`` after ``final``. Idempotent with the clean-up in finally.
+    """
+    with contextlib.suppress(Exception):
+        cm = get_cancel_manager()
+        cm.clear_mapping_for(conversation_id, message_id)
+        cm.clear(message_id)
+
+
+def _stop_reason(message_id: str) -> Optional[str]:
+    """``metadata.stop_reason`` of a stopped turn: None for a Stop.
+
+    ``client_disconnected`` when the AG-UI client closed the request before
+    the run ended (a deploy rollover looks the same: the load balancer closes
+    the connection), so a client can offer a retry instead of "stopped".
+    """
+    with contextlib.suppress(Exception):
+        return get_cancel_manager().cancel_reason(message_id)
+    return None
+
+
+async def mark_message_stopped(message_id: str) -> None:
+    """Set ``stopped`` with one update and no read.
+
+    Unlike ``persist_message_state`` it touches no other field, so it cannot
+    overwrite the partial output the generator saved a moment earlier.
+    """
+    update: Dict[str, Any] = {"stopped": True}
+    reason = _stop_reason(message_id)
+    if reason:
+        update["metadata.stop_reason"] = reason
+    try:
+        await Message.get_collection().update_one(
+            {"_id": ObjectId(message_id)}, {"$set": update}
+        )
+    except Exception as e:
+        logger.error(f"Failed to mark message stopped: {e}")
+
+
+async def persist_runner_cancel(
+    message_id: str, cancel_event: Optional[asyncio.Event], exc: BaseException
+) -> None:
+    """Persist a cancel the bus runner caught outside the generator.
+
+    Only a Stop sets the event. Any other cancel is the worker going away (an
+    ECS rollover, say): the turn failed and the frontend must offer a retry.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        await mark_message_stopped(message_id)
+        return
+    with contextlib.suppress(Exception):
+        await persist_message_state(
+            message_id, error=build_error_payload(exc), stopped=False
+        )
+
+
+# Strong references to the finishers below until they end (asyncio keeps weak ones).
+_unstarted_stop_finishers: set = set()
+
+
+def finish_turn_if_cancelled_unstarted(
+    task: asyncio.Task,
+    conversation_id: str,
+    message_id: str,
+    cancel_event: Optional[asyncio.Event],
+) -> None:
+    """Persist the stop of a generation task cancelled before its first step.
+
+    A Stop that lands between ``create_task`` and the task's first step cancels
+    a coroutine that never runs: no handler, no finally. The task then ends
+    cancelled, which the bus runners never do otherwise (they absorb the
+    cancel), so this callback finishes the turn in their place. A cancel
+    without the event set is not a Stop and is left alone.
+    """
+
+    def _on_done(done: asyncio.Task) -> None:
+        if not done.cancelled():
+            return
+        if cancel_event is None or not cancel_event.is_set():
+            return
+
+        async def _finish() -> None:
+            await mark_message_stopped(message_id)
+            with contextlib.suppress(Exception):
+                await get_stream_bus().close(message_id)
+            with contextlib.suppress(Exception):
+                cm = get_cancel_manager()
+                cm.clear_mapping_for(conversation_id, message_id)
+                cm.clear(message_id)
+
+        finisher = asyncio.get_running_loop().create_task(_finish())
+        _unstarted_stop_finishers.add(finisher)
+        finisher.add_done_callback(_unstarted_stop_finishers.discard)
+
+    task.add_done_callback(_on_done)
 
 
 async def run_generation_to_bus(
@@ -2188,57 +2562,71 @@ async def run_generation_to_bus(
     cancel_event: Optional[asyncio.Event] = None,
     user_id: Optional[str] = None,
     stream_ready: Optional[asyncio.Event] = None,
+    deadline_seconds: Optional[float] = None,
 ):
     """
     Run generation in the background and publish chunks to a per-message bus.
     This decouples generation from HTTP connection lifetime.
+
+    ``deadline_seconds`` bounds the whole generation (None: no bound). On expiry
+    the turn ends like any other failure: error persisted, error event, bus
+    closed, so the task ends and frees its load shedding slot.
     """
-    if stream_ready is not None:
-        try:
-            await asyncio.wait_for(stream_ready.wait(), timeout=10.0)
-        except asyncio.TimeoutError:
-            logger.warning(
-                "stream subscriber not ready within timeout message_id=%s",
-                message_id,
-            )
     bus = get_stream_bus()
+    deadline = asyncio.timeout(deadline_seconds)
+    terminal_sent = False
     try:
-        async for chunk in generate_answer_json_stream_generator(
-            request=request,
-            conversation_id=conversation_id,
-            message_id=message_id,
-            background_tasks=background_tasks,
-            cancel_event=cancel_event,
-            user_id=user_id,
-        ):
-            # Forward SSE-formatted chunks as-is
-            await bus.publish(message_id, chunk)
-    except asyncio.CancelledError:
-        # Task was cancelled (via stop endpoint). Do not publish error; just exit.
-        pass
+        # Inside the try: a Stop that lands while waiting must still reach the
+        # handler below and the cleanup in finally.
+        if stream_ready is not None:
+            try:
+                await asyncio.wait_for(stream_ready.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "stream subscriber not ready within timeout message_id=%s",
+                    message_id,
+                )
+        async with deadline:
+            # aclosing: a cancel that lands on publish closes the generator in
+            # this task instead of leaving it to the event loop's finaliser.
+            async with contextlib.aclosing(
+                generate_answer_json_stream_generator(
+                    request=request,
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                    background_tasks=background_tasks,
+                    cancel_event=cancel_event,
+                    user_id=user_id,
+                )
+            ) as chunks:
+                async for chunk in chunks:
+                    terminal_sent = is_terminal_event(chunk)
+                    # Forward SSE-formatted chunks as-is
+                    await bus.publish(message_id, chunk)
+                    if terminal_sent:
+                        release_stop_handle(conversation_id, message_id)
+        raise_if_deadline_expired(deadline, deadline_seconds)
+    except asyncio.CancelledError as exc:
+        # Do not publish error. Cancelled outside the generator (before it
+        # started, or on publish), nothing persisted the turn yet; the stop
+        # write is idempotent when the generator did. On the publish of the
+        # last event the turn is already persisted.
+        if not terminal_sent:
+            await persist_runner_cancel(message_id, cancel_event, exc)
     except Exception as e:
         # Outer safety net: it fires exactly when the inner handlers did not,
         # so it must persist the marker itself or the turn stays a blank shell.
-        error_info = build_error_payload(e)
+        error_info = build_error_payload(deadline_error(e, deadline, deadline_seconds))
         with contextlib.suppress(Exception):
-            await persist_message_state(message_id, error=error_info)
+            await persist_message_state(
+                message_id, error=error_info, **deadline_overrides(deadline)
+            )
         await bus.publish(
             message_id,
-            f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n",
+            error_event(error_info),
         )
     finally:
-        if user_id:
-            try:
-                user = await User.find_by_id(user_id)
-                message = await Message.find_by_id(message_id)
-                if user and message:
-                    token_count = count_tokens_for_texts(message.input, message.output)
-                    await consume_tokens_for_user(user, token_count)
-            except Exception as consume_error:
-                logger.warning(
-                    "Failed to apply token usage for streamed generation: %s",
-                    consume_error,
-                )
+        # Model spend is charged per call by the llm_usage callback.
         # Signal end-of-data for subscribers
         await bus.close(message_id)
         # Cleanup cancel manager state for this message

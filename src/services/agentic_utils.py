@@ -8,7 +8,6 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
 
 from src.database.models.message import Message
 from src.schemas.generation_request import GenerationRequest
@@ -34,7 +33,13 @@ def is_agentic_generation_request(
     message: Optional[Message] = None,
 ) -> bool:
     """Return True when the stored request should use the agentic pipeline."""
-    if request.custom_model_id or request.agent or request.public_mcp_servers:
+    if (
+        request.custom_model_id
+        or request.agent
+        or request.public_mcp_servers
+        or request.auto_select
+        or request.skills
+    ):
         return True
     if message is None:
         return False
@@ -50,8 +55,98 @@ def is_agentic_generation_request(
 # ─── Text-format tool-call parsing (EVE-Instruct / Mistral) ───────────────────
 
 
+def _call_args(item: Dict[str, Any]) -> Dict[str, Any]:
+    """Arguments from either key the text format uses.
+
+    History is rewritten with ``arguments``. The ``name{...}`` form and some
+    model replies use ``args``. A string value is one more JSON object.
+    """
+    args = item.get("arguments", item.get("args", {}))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except json.JSONDecodeError:
+            return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _relax_json_escapes(text: str) -> tuple[str, List[int]]:
+    """Keep valid JSON escapes and double the rest.
+
+    A shell command such as ``\\(`` is not a JSON escape. ``json.loads``
+    rejects the whole tool call, and the turn then ends with an empty answer.
+    Also returns the offsets in *text* where a backslash was inserted.
+    """
+    inserted: List[int] = []
+
+    def _escape(match: "re.Match[str]") -> str:
+        if match.group(1) in '"\\/bfnrtu':
+            return match.group(0)
+        inserted.append(match.start())
+        return "\\\\" + match.group(1)
+
+    return re.sub(r"\\(.)", _escape, text), inserted
+
+
+def _decode_json_value(text: str) -> tuple[Any, int]:
+    """Decode one JSON value. Return ``(value, end)`` with *end* in *text*.
+
+    The second try repairs invalid escapes, which lengthens the string, so
+    the end is mapped back to *text* before returning.
+    """
+    try:
+        return json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError:
+        repaired, inserted = _relax_json_escapes(text)
+        if not inserted:
+            raise
+        value, end = json.JSONDecoder().raw_decode(repaired)
+        shift = sum(1 for k, pos in enumerate(inserted) if pos + k < end)
+        return value, end - shift
+
+
+def _json_array_tool_calls(
+    text: str, *, start_index: int = 0
+) -> Optional[tuple[List[Dict[str, Any]], str]]:
+    """Parse ``[{"name": "...", "arguments": {...}}]`` and the text after it.
+
+    ``None`` when *text* is not that array. That is the shape written back
+    into the thread after a tool call, and the shape the model copies.
+    """
+    stripped = text.lstrip()
+    if not stripped.startswith("["):
+        return None
+    try:
+        payload, end = _decode_json_value(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, list) or not payload:
+        return None
+    calls: List[Dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            return None
+        name = item.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        calls.append(
+            {
+                "id": f"call_{start_index + len(calls)}_{name}",
+                "name": name,
+                "args": _call_args(item),
+                "type": "tool_call",
+            }
+        )
+    lead = len(text) - len(stripped)
+    return calls, text[:lead] + stripped[end:]
+
+
 def parse_text_tool_calls(content: str) -> List[Dict[str, Any]]:
-    """Parse ``[TOOL_CALLS]tool_name{"key": "val"} ...`` into structured dicts.
+    """Parse ``[TOOL_CALLS]`` text into structured tool calls.
+
+    Two shapes. ``[TOOL_CALLS]tool_name{"key": "val"}`` is the Mistral form.
+    ``[TOOL_CALLS] [{"name": "tool_name", "arguments": {...}}]`` is the form
+    written into history, which the model then copies.
 
     Returns a list compatible with ``AIMessage.tool_calls``.
     """
@@ -61,6 +156,9 @@ def parse_text_tool_calls(content: str) -> List[Dict[str, Any]]:
     text = content[
         content.index(_TEXT_TOOL_CALL_MARKER) + len(_TEXT_TOOL_CALL_MARKER) :
     ].strip()
+    parsed = _json_array_tool_calls(text)
+    if parsed is not None:
+        return parsed[0]
     calls: List[Dict[str, Any]] = []
     i = 0
     while i < len(text):
@@ -140,6 +238,12 @@ def split_tool_calls_and_answer_text(content: str) -> tuple[List[Dict[str, Any]]
     while text.startswith(_TEXT_TOOL_CALL_MARKER):
         rest = text[len(_TEXT_TOOL_CALL_MARKER) :]
         stripped = rest.lstrip()
+        parsed = _json_array_tool_calls(stripped, start_index=len(calls))
+        if parsed is not None:
+            more, remainder = parsed
+            calls.extend(more)
+            text = remainder.lstrip("\n")
+            continue
         m = re.match(r"([A-Za-z_]\w*)", stripped)
         if not m:
             break
@@ -202,71 +306,5 @@ def might_be_incomplete_text_tool_call(content: str) -> bool:
 # These functions depend on LangChain message types which may not be installed.
 # Import them lazily so the module stays importable regardless.
 
-def reformat_messages_for_text_tool_model(
-    messages: List[Any],
-    *,
-    AIMessage: Any,
-    ToolMessage: Any,
-    HumanMessage: Any,
-) -> List[Any]:
-    """Convert structured tool_calls / ToolMessage objects back to the plain-text
-    format used by Mistral-family models (e.g. EVE-Instruct).
-
-    The caller passes in the LangChain message classes to avoid a hard dependency.
-    """
-    if not (AIMessage and ToolMessage and HumanMessage):
-        return messages
-
-    result: List[Any] = []
-    for msg in messages:
-        if (
-            isinstance(msg, AIMessage)
-            and not msg.content
-            and getattr(msg, "tool_calls", None)
-        ):
-            calls = [
-                {"name": tc["name"], "arguments": tc.get("args", {})}
-                for tc in msg.tool_calls
-            ]
-            result.append(AIMessage(content=f"[TOOL_CALLS] {json.dumps(calls)}"))
-        elif isinstance(msg, ToolMessage):
-            result.append(HumanMessage(content=f"[TOOL_RESULTS]\n{msg.content}"))
-        else:
-            result.append(msg)
-    return result
-
-
-def strip_content_from_tool_call_messages(
-    messages: List[Any],
-    *,
-    AIMessage: Any,
-) -> List[Any]:
-    """Strip text content from AIMessages that also carry tool_calls.
-
-    Some LLM APIs (Mistral) reject assistant messages with both non-empty
-    content AND tool_calls.  The text was already streamed to the user so
-    nothing is lost.
-    """
-    return [
-        AIMessage(content="", tool_calls=m.tool_calls, id=m.id)
-        if (
-            isinstance(m, AIMessage)
-            and m.content
-            and getattr(m, "tool_calls", None)
-        )
-        else m
-        for m in messages
-    ]
-
 
 # ─── Tool input schemas ───────────────────────────────────────────────────────
-
-
-class SearchWileyInput(BaseModel):
-    query: str = Field(description="Search query for scientific articles")
-    start_year: Optional[int] = Field(
-        default=None, description="Start year filter (inclusive)"
-    )
-    end_year: Optional[int] = Field(
-        default=None, description="End year filter (inclusive)"
-    )

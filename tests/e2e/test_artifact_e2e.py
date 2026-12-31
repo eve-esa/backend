@@ -39,13 +39,18 @@ import pytest_asyncio
 
 from src.database.models.artifact import Artifact
 from src.database.mongo import async_mongo_manager
-from src.services.agents.core.interceptors import ErrorLoggingInterceptor
+from src.services.agents.core.interceptors import (
+    ErrorLoggingInterceptor,
+    RepeatGuardInterceptor,
+)
 from src.services.agents.graphs_bundle import graphs_base_module
 from src.services.mcp.artifact_context import (
     reset_artifact_context,
     set_artifact_context,
 )
 from src.services.mcp.artifact_ingestion import ArtifactInterceptor
+from src.services.mcp.retrieval_ingestion import RetrievalContextInterceptor
+from src.services.mcp.tool_loader import TracingInterceptor
 from src.utils.helpers import get_mongodb_uri
 from tests.utils.cleaner import cleanup_models
 from tests.utils.utils import create_test_user_and_token
@@ -111,7 +116,7 @@ async def _use_real_database():
 
 @pytest_asyncio.fixture
 async def mcp_client():
-    """Build the same interceptor stack runner.py uses, against the dummy server.
+    """Build the interceptor stack of ``tool_loader.py``, in its order, against the dummy server.
 
     Returns (tools, client): the LangChain tool wrappers don't keep a strong
     reference to the underlying MultiServerMCPClient (confirmed directly: a
@@ -126,9 +131,12 @@ async def mcp_client():
         {"dummy": {"transport": "streamable_http", "url": DUMMY_MCP_URL, "headers": {}}},
         tool_name_prefix=True,
         tool_interceptors=[
+            TracingInterceptor(),
+            interceptor,
+            RepeatGuardInterceptor(),
             LatencyInterceptor(),
             ErrorLoggingInterceptor(),
-            interceptor,
+            RetrievalContextInterceptor(),
         ],
     )
     interceptor.bind_client(client)
@@ -199,7 +207,9 @@ async def test_artifact_capture_and_serving_e2e(mcp_client):
         assert image_artifact.source.tool_name == "get_sample_image"
         assert image_artifact.user_id == owner.id
         assert image_artifact.conversation_id == conversation_id
-        assert image_artifact.key.startswith(f"users/{owner.id}/artifacts/")
+        assert image_artifact.key.startswith(
+            f"users/{owner.id}/conversations/{conversation_id}/artifacts/"
+        )
 
         # (2) resource-link tool → CSV persisted via resources/read.
         assert csv_artifact.source.type == "mcp_tool"
@@ -213,7 +223,7 @@ async def test_artifact_capture_and_serving_e2e(mcp_client):
         csv_stub = _parse_stub(str(report_result[0]["text"]))
         assert csv_stub["artifact_id"] == csv_artifact.id
 
-        # Object really present in MinIO under users/{uid}/artifacts/ (independent
+        # Object really present in MinIO under the conversation prefix (independent
         # verification via boto3, not our own storage_service abstraction).
         import boto3
         from botocore.config import Config as BotoConfig
@@ -235,7 +245,8 @@ async def test_artifact_capture_and_serving_e2e(mcp_client):
             config=BotoConfig(signature_version="s3v4"),
         )
         listing = s3.list_objects_v2(
-            Bucket=S3_BUCKET_NAME, Prefix=f"users/{owner.id}/artifacts/"
+            Bucket=S3_BUCKET_NAME,
+            Prefix=f"users/{owner.id}/conversations/{conversation_id}/artifacts/",
         )
         s3_keys = {obj["Key"] for obj in listing.get("Contents", [])}
         assert image_artifact.key in s3_keys
@@ -325,7 +336,9 @@ async def test_compute_metrics_effis_pattern_e2e(mcp_client):
         assert metrics_artifact.source.tool_name == "compute_metrics"
         assert metrics_artifact.user_id == owner.id
         assert metrics_artifact.conversation_id == conversation_id
-        assert metrics_artifact.key.startswith(f"users/{owner.id}/artifacts/")
+        assert metrics_artifact.key.startswith(
+            f"users/{owner.id}/conversations/{conversation_id}/artifacts/"
+        )
 
         # Result content: the plain-text summary passes through untouched, and
         # the ResourceLink block was replaced by the provenance stub carrying

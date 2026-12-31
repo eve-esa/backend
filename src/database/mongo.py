@@ -14,9 +14,16 @@ class AsyncMongoDBManager:
         self.database: Optional[AsyncIOMotorDatabase] = None
 
     async def connect(
-        self, connection_string: Optional[str] = None
+        self,
+        connection_string: Optional[str] = None,
+        *,
+        ensure_indexes: bool = True,
     ) -> AsyncIOMotorDatabase:
-        """Connect to MongoDB and return the database instance."""
+        """Connect to MongoDB and return the database instance.
+
+        ``ensure_indexes=False`` skips index creation, so a read-only command
+        can connect with the reader credential, which may not create indexes.
+        """
         if connection_string is None:
             connection_string = get_mongodb_uri()
 
@@ -27,7 +34,8 @@ class AsyncMongoDBManager:
 
             # Get the database
             self.database = self.client.get_database()
-            await self._ensure_indexes()
+            if ensure_indexes:
+                await self._ensure_indexes()
             return self.database
 
         except Exception as e:
@@ -42,6 +50,15 @@ class AsyncMongoDBManager:
         documents = self.database["documents"]
         await documents.create_index("user_id")
         await documents.create_index([("collection_id", 1), ("timestamp", -1)])
+        # Every chat turn in a conversation looks up its attached documents by
+        # these two fields (services/conversation_documents.py).
+        await self.database["collections"].create_index(
+            [("user_id", 1), ("conversation_id", 1)]
+        )
+        # One credential row per user and toolkit.
+        await self.database["mcp_server_credentials"].create_index(
+            [("user_id", 1), ("server_id", 1)], unique=True
+        )
 
     def get_collection(self, collection_name: str) -> AsyncIOMotorCollection:
         """Get a collection from the database."""

@@ -2,7 +2,7 @@
 
 Persists tool-call failures to MongoDB via :class:`ErrorLogger`.
 Designed to compose with :class:`LatencyInterceptor` from
-``src.services.agents.graphs.base`` which handles latency tracking independently.
+``agents.graphs.base`` which handles latency tracking independently.
 
 Does not re-raise returned MCP errors (``isError``, structured, text). Exceptions
 are logged and re-raised so the tools node can swallow them into a ToolMessage.
@@ -17,6 +17,13 @@ import re
 import time
 from typing import Any, Optional, Tuple
 
+from src.services.mcp.call_errors import describe_call_failure
+from src.services.agents.core.repeat_guard import (
+    begin_tool_call,
+    finish_tool_call,
+    mark_refused_span,
+)
+from src.services.storage_quota import STORAGE_QUOTA_MESSAGE
 from src.utils.error_logger import get_error_logger, redact_secrets
 
 try:
@@ -32,6 +39,10 @@ except Exception:
 
 class ToolReturnedError(Exception):
     """MCP tool completed but reported failure in the result payload."""
+
+
+class ToolkitCallError(Exception):
+    """A toolkit call that failed on the way, with a text a person can read."""
 
 
 # Tight heuristic for tools that return auth/HTTP failures as plain text.
@@ -112,8 +123,12 @@ def classify_mcp_tool_result(result: Any) -> Optional[Tuple[str, str]]:
 
     Signals: ``is_error`` (MCP ``isError`` / JSON-RPC error), ``structured``
     (``{error: ...}``), ``text`` (tight 401-ish heuristic). ``None`` on success.
+    A storage-quota refusal is expected, so that exact text is not a fault.
     """
     if result is None:
+        return None
+    text = _text_from_result(result).strip()
+    if text == STORAGE_QUOTA_MESSAGE or text == f"Tool error: {STORAGE_QUOTA_MESSAGE}":
         return None
 
     if isinstance(result, dict) and _is_error_payload(result.get("error")) and (
@@ -156,14 +171,15 @@ class ErrorLoggingInterceptor:
 
     Follows the ``ToolCallInterceptor`` protocol from ``langchain-mcp-adapters``.
     Exceptions are logged as ``kind=tool_error`` / ``signal=exception`` then
-    re-raised (the tools node still swallows them). Returned failures
+    re-raised (the tools node still swallows them), an ExceptionGroup as a
+    :class:`ToolkitCallError` with a readable text. Returned failures
     (``isError``, structured ``{error: ...}``, 401-ish text) are logged and
     the result is returned so the graph continues.
 
-    Compose with :class:`~src.services.agents.graphs.base.LatencyInterceptor` for
+    Compose with :class:`~agents.graphs.base.LatencyInterceptor` for
     latency tracking::
 
-        from src.services.agents.graphs.base import LatencyInterceptor
+        from agents.graphs.base import LatencyInterceptor
 
         client = MultiServerMCPClient(
             connections,
@@ -191,6 +207,13 @@ class ErrorLoggingInterceptor:
                 signal="exception",
                 elapsed=elapsed,
             )
+            # The MCP client wraps a failed request in an ExceptionGroup whose
+            # text is "unhandled errors in a TaskGroup". The graph shows the
+            # exception's text to the user and the model, so raise one that
+            # says what happened, as call_tool_on_server does for the direct
+            # tool API (call_errors). Other exceptions already read well.
+            if isinstance(exc, ExceptionGroup):
+                raise ToolkitCallError(describe_call_failure(exc)) from exc
             raise
 
         elapsed = time.perf_counter() - start
@@ -231,6 +254,45 @@ class ErrorLoggingInterceptor:
                 "tool": tool_name,
                 "server": server_name,
             },
+        )
+
+
+class RepeatGuardInterceptor:
+    """Refuses an MCP tool call that keeps returning the same result in this turn.
+
+    Counts through :func:`~src.services.agents.core.repeat_guard.begin_tool_call`,
+    keyed by the graph facing name (``<server>_<tool>``) and the arguments,
+    and records each result (an error or a raised exception included), so a
+    call whose result changes is never refused. A refused call never reaches
+    the server: the model reads the refusal as a plain text result (not
+    ``isError``, which the adapter would raise). Outside an agentic turn
+    there is no guard and every call runs.
+    """
+
+    async def __call__(
+        self,
+        request: "MCPToolCallRequest",
+        handler: Any,
+    ) -> "MCPToolCallResult":
+        tool_name = getattr(request, "name", "unknown")
+        server_name = getattr(request, "server_name", None)
+        graph_name = f"{server_name}_{tool_name}" if server_name else tool_name
+        refusal, ticket = begin_tool_call(
+            graph_name, getattr(request, "args", None) or {}
+        )
+        if refusal is None:
+            try:
+                result = await handler(request)
+            except Exception as exc:
+                finish_tool_call(ticket, exc)
+                raise
+            finish_tool_call(ticket, result)
+            return result
+        mark_refused_span(graph_name)
+        from mcp.types import CallToolResult, TextContent
+
+        return CallToolResult(
+            content=[TextContent(type="text", text=refusal)], isError=False
         )
 
 

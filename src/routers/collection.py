@@ -17,6 +17,7 @@ from src.database.mongo_model import PaginatedResponse, get_pagination_metadata
 from src.middlewares.auth import get_current_user
 from src.schemas.collection import CollectionRequest, CollectionUpdate
 from src.schemas.common import Pagination
+from src.services.document_ingest import delete_document_files
 from src.services.private_document_limit import release_private_document_slots
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,9 @@ async def list_collections(
     """
     List collections owned by the current user.
 
+    Collections holding a conversation's attached documents are left out: they
+    belong to that conversation, not to My collections.
+
     Args:
         request (Pagination): Pagination parameters.
         request_user (User): Authenticated user injected by dependency.
@@ -107,7 +111,8 @@ async def list_collections(
     return await Collection.find_all_with_pagination(
         limit=request.limit,
         page=request.page,
-        filter_dict={"user_id": request_user.id},
+        # None matches rows without the field, so every older row stays listed.
+        filter_dict={"user_id": request_user.id, "conversation_id": None},
         sort=[("timestamp", -1)],
     )
 
@@ -185,9 +190,11 @@ async def create_collection(
     await collection.save()
 
     try:
-        VectorStoreManager(
-            embeddings_model=request.embeddings_model
-        ).ensure_private_collection()
+        await anyio.to_thread.run_sync(
+            VectorStoreManager(
+                embeddings_model=request.embeddings_model
+            ).ensure_private_collection
+        )
     except HTTPException as e:
         raise e
     except Exception as e:
@@ -292,10 +299,21 @@ async def delete_collection(
                 detail=f"Failed to delete vector points: {str(e)}",
             )
 
+        stored = await Document.get_primary_collection().find(
+            {"collection_id": collection_id}, {"_id": 1, "storage_key": 1, "storage_bytes": 1}
+        ).to_list(length=None)
         documents_deleted = await Document.delete_many({"collection_id": collection_id})
         if documents_deleted:
             await release_private_document_slots(
                 requesting_user.id, documents_deleted
+            )
+        # Originals and parser files of the deleted documents (best effort, as the points).
+        for row in stored:
+            await delete_document_files(
+                requesting_user.id,
+                str(row["_id"]),
+                row.get("storage_key"),
+                row.get("storage_bytes"),
             )
 
         await collection.delete()

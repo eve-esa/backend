@@ -4,10 +4,10 @@ This page covers chat generation, streaming, retry, feedback, and testing endpoi
 
 ## API call order
 
-1. Authenticate first (`/signup` + `/verify` + `/login`).
+1. Authenticate first: an identity provider access token or an `eve_` API key ([Auth](routers-auth.md)).
 2. Create conversation with `POST /conversations`.
 3. Get valid collection names via `GET /collections/public` (and/or private collection names you own).
-4. Call message or generate endpoints with `conversation_id` and collection names.
+4. Call the [agentic generation](#agentic-generation) endpoints with `conversation_id` and collection names.
 5. Optionally run retry, feedback, hallucination, and stats endpoints.
 
 Shared request setup is documented once in [API index](https://eve-esa.github.io/eve-guide/backend/docs/).
@@ -24,6 +24,8 @@ See [Collection API](./routers-collection.md) for endpoint details and examples.
 ## Create message (non-streaming)
 
 `POST /conversations/{conversation_id}/messages`
+
+Deprecated since 1.2 and removed in a later release: use `POST /conversations/{conversation_id}/generate-agentic` ([Agentic generation](#agentic-generation)) instead.
 
 ::: routers.message.create_message
     options:
@@ -77,6 +79,8 @@ Runs retrieval + generation and stores the response in the conversation.
 ## Create message (SSE streaming)
 
 `POST /conversations/{conversation_id}/stream_messages`
+
+Deprecated since 1.2 and removed in a later release: use `POST /conversations/{conversation_id}/stream-generate-agentic` ([Agentic generation](#agentic-generation)) instead.
 
 ::: routers.message.create_message_stream
     options:
@@ -163,6 +167,8 @@ Re-runs generation using the stored request input of that message.
 
 `POST /conversations/{conversation_id}/stream-generate-agentic`
 
+With `"agent": "deep"`, the turn runs inside the conversation sandbox. A file written in one message is still there on the next message of that conversation. See [Sandbox](../sandbox.md).
+
 ::: routers.message.create_agentic_message
     options:
       show_root_heading: false
@@ -227,6 +233,19 @@ the model's to pick.
   call came back as an error, returns `false`.
 - `public_mcp_servers` selects which MCP servers are attached as tools for the
   request; only enabled servers present in the MCP server store are resolved.
+- `artifact_ids` (legacy alias `image_ids`) attaches files from `POST /artifacts`.
+  Each one moves into the conversation's `artifacts/` folder, and a turn with a
+  sandbox lists their `/artifacts/{artifact_id}/{filename}` paths in an
+  `## Attached files` block after the query. See
+  [Attached files](../sandbox.md#attached-files).
+
+## Busy service (429 `overloaded`)
+
+Every generation route (`/messages`, `/stream_messages`, `.../retry`, `/generate-agentic`,
+`/stream-generate-agentic`) answers `429` with `Retry-After: 10` and
+`{"detail": {"code": "overloaded", "message": "The service is busy, retry in a few seconds"}}`
+when the server already runs its maximum of concurrent generations. Wait `Retry-After`
+seconds, then send the request again. See [Generation failures](generation-errors.md).
 
 ## Update message feedback
 
@@ -386,36 +405,6 @@ Streams hallucination detection lifecycle events.
 ### Notes
 
 - Useful for progressive moderation/validation UX.
-
-## LLM-only generation
-
-`POST /generate-llm`
-
-::: routers.message.generate_llm
-    options:
-      show_root_heading: false
-      show_source: false
-
-### Usage
-
-```python
-resp = requests.post(
-    f"{BASE_URL}/generate-llm",
-    json={"query": "What is Earth Observation?"},
-    headers=headers,
-    timeout=60,
-)
-resp.raise_for_status()
-print(resp.json())
-```
-
-### Explanation
-
-Runs direct LLM generation (main model path) without retrieval or conversation persistence.
-
-### Notes
-
-- Useful for baseline/debug scenarios.
 
 ## One-off full generate
 
@@ -582,4 +571,4 @@ Returns average pipeline latency metrics for the selected date range.
 
 ## Full API reference
 
-For exhaustive schema details, use [Swagger API](./swagger-api.md).
+For exhaustive schema details, use [Swagger API](https://eve-esa.github.io/eve-guide/backend-swagger/).

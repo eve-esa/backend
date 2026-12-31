@@ -1,9 +1,10 @@
 import asyncio
+import contextlib
 import json
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
@@ -11,24 +12,38 @@ from langchain_core.messages import HumanMessage
 from bson import ObjectId
 from pydantic import BaseModel, Field
 
-from src.config import IS_PROD, MODEL_TIMEOUT
+from src.config import (
+    AGENTIC_TURN_DEADLINE,
+    CLASSIC_GENERATION_TIMEOUT,
+    IS_PROD,
+)
 from src.core.llm_manager import LLMType
 from src.database.models.co2eq_comparison import CO2EQComparison
 from src.database.models.collection import Collection as CollectionModel
 from src.database.models.conversation import Conversation
 from src.database.models.mcp_server import MCPServer
+from src.services.mcp import user_credentials
+from src.database.models.skill import Skill
 from src.database.models.message import Message
 from src.database.models.user import User
-from src.middlewares.auth import get_bearer_token, get_current_user
+from src.middlewares.auth import get_bearer_token, get_current_user, get_toolkit_user
 from src.schemas.co2 import CO2EquivalenceComparison, CO2EquivalenceResult
 from src.schemas.generation_request import GenerationRequest
 from src.schemas.message import CreateMessageResponse, MessageUpdate
 from src.services.cancel_manager import get_cancel_manager
+from src.services.conversation_documents import (
+    collection_for_chat,
+    documents_in_sandbox,
+)
 from src.services.generate_answer import (
     build_empty_answer_payload,
     build_error_payload,
+    error_event,
+    finish_turn_if_cancelled_unstarted,
     generate_answer,
     get_shared_llm_manager,
+    is_empty_answer,
+    is_terminal_event,
     maybe_rollup_and_trim_history,
     persist_message_state,
     resolve_generated_model_name,
@@ -37,6 +52,7 @@ from src.services.generate_answer import (
     should_use_rag,
 )
 from src.database.models.artifact import Artifact
+from src.routers.artifact import move_to_conversation
 from src.services.generate_answer_agentic import (
     generate_answer_agentic,
     run_agentic_generation_to_bus,
@@ -45,17 +61,22 @@ from src.services.agentic_utils import is_agentic_generation_request
 from src.services.custom_model_service import get_owned_custom_model
 from src.services.hallucination_detector import (
     HallucinationDetector,
+    answer_clock_time,
+    build_tool_evidence,
+    hallucination_answer_prompt,
     load_new_turn_history_prefix,
+    stream_answer,
 )
 from src.services.langfuse_scores import schedule_feedback_scores
-from src.services.llm_inference import invoke_llm_and_consume_tokens
+from src.services.load_shedding import acquire_generation_slot_or_raise
+from src.services.request_rate_limiter import enforce_request_rate
 from src.services.stream_bus import get_stream_bus
 from src.services.token_rate_limiter import (
-    consume_tokens_for_user,
-    count_tokens_for_texts,
+    check_token_budget,
     enforce_token_budget_or_raise,
+    enforce_turn_budget_or_raise,
 )
-from src.observability.context import current_trace_id
+from src.observability.context import current_trace_id, log_turn_latencies, note_feedback
 from src.utils.error_logger import (
     Component,
     PipelineStage,
@@ -78,6 +99,97 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Per-user request rate limit (src/services/request_rate_limiter.py): resolved
+# after get_current_user (cached per request) and before the body runs, so a
+# refused request takes no generation slot and spends no token budget.
+CHAT_RATE_LIMIT = Depends(enforce_request_rate("chat"))
+RETRIEVE_RATE_LIMIT = Depends(enforce_request_rate("retrieve", get_toolkit_user))
+
+# How long a retry waits for the generation it pre-empts to unwind. Two runs
+# on one conversation write to the same checkpoint thread.
+RETRY_PREEMPT_TIMEOUT_S = 30.0
+
+
+async def _signal_stop(conversation_id: str) -> Optional[str]:
+    """Cancel the conversation's in-flight generation; return its message id."""
+    cancel_mgr = get_cancel_manager()
+    # Prefer async lookup to support Redis-backed mapping across workers
+    try:
+        message_id = await cancel_mgr.get_message_for_conversation_async(
+            conversation_id
+        )  # type: ignore
+    except Exception:
+        message_id = cancel_mgr.get_message_for_conversation(conversation_id)
+    if not message_id:
+        return None
+
+    cancel_mgr.cancel(message_id)
+    try:
+        bus = get_stream_bus()
+        await bus.stop(message_id, f"data: {json.dumps({'type': 'stopped'})}\n\n")
+    except Exception as e:
+        logger.warning(
+            "generation.stop.signal_failed conversation_id=%s message_id=%s err=%s",
+            conversation_id,
+            message_id,
+            str(e),
+        )
+    return message_id
+
+
+async def stop_active_generation(conversation_id: str, timeout_s: float) -> bool:
+    """Stop the conversation's in-flight generation (the /stop path) and wait.
+
+    Returns True when nothing runs any more, False when the turn did not
+    unwind within ``timeout_s``.
+    """
+    message_id = await _signal_stop(conversation_id)
+    if not message_id:
+        return True
+    return await get_cancel_manager().wait_until_finished(
+        conversation_id, message_id, timeout_s
+    )
+
+
+async def _preempt_active_generation(conversation_id: str) -> None:
+    """Stop the conversation's in-flight generation and wait for it to end."""
+    message_id = await _signal_stop(conversation_id)
+    if not message_id:
+        return
+    logger.info(
+        "generation.retry.preempting conversation_id=%s message_id=%s",
+        conversation_id,
+        message_id,
+    )
+    finished = await get_cancel_manager().wait_until_finished(
+        conversation_id, message_id, RETRY_PREEMPT_TIMEOUT_S
+    )
+    if not finished:
+        logger.warning(
+            "generation.retry.preempt_timeout conversation_id=%s message_id=%s",
+            conversation_id,
+            message_id,
+        )
+
+
+def _empty_answer_http_error() -> HTTPException:
+    """An agentic turn that left nothing to show, as the sync routes report a
+    failed generation: HTTP 500 with ``detail: {"code", "message"}``."""
+    payload = build_empty_answer_payload()
+    return HTTPException(
+        status_code=500,
+        detail={"code": payload["code"], "message": payload["message"]},
+    )
+
+
+def _agent_summarizes(prompts: Any) -> bool:
+    """True when the agentic turn ran the deep graph.
+
+    That graph writes its own summary and the runner stores it, so the
+    rolling summary would overwrite it.
+    """
+    return isinstance(prompts, dict) and prompts.get("agent_graph_type") == "deep"
+
 
 async def resolve_artifact_attachments(
     artifact_ids: Optional[list], conversation_id: str, requesting_user: User
@@ -86,9 +198,9 @@ async def resolve_artifact_attachments(
 
     The request field is named ``artifact_ids`` (the legacy alias ``image_ids``
     is still accepted for backward compatibility). Validates that each artifact
-    exists and belongs to the requesting user, backfills the owning
-    conversation, and returns the attachment payloads to be persisted on the
-    message.
+    exists and belongs to the requesting user, binds it to the conversation
+    (moving its object into the conversation's ``artifacts/`` folder), and
+    returns the attachment payloads to be persisted on the message.
 
     Args:
         artifact_ids (list | None): IDs of previously uploaded artifacts to attach.
@@ -99,7 +211,7 @@ async def resolve_artifact_attachments(
         A list of attachment dicts, or None if no artifacts were requested.
 
     Raises:
-        HTTPException: 404 if any artifact is missing; 403 if any belongs to another user.
+        HTTPException: 404 if any artifact is missing or belongs to another user.
     """
     if not artifact_ids:
         return None
@@ -109,18 +221,15 @@ async def resolve_artifact_attachments(
 
     attachments = []
     for artifact_id in unique_artifact_ids:
-        artifact = await Artifact.find_by_id(artifact_id)
-        if not artifact:
+        # Primary: the upload may be the previous request, and a secondary
+        # that has not caught up would answer "not found". Another user's
+        # artifact answers the same 404, so its existence is not confirmed.
+        artifact = await Artifact.find_by_id_on_primary(artifact_id)
+        if not artifact or artifact.user_id != requesting_user.id:
             raise HTTPException(
                 status_code=404, detail=f"Image {artifact_id} not found"
             )
-        if artifact.user_id != requesting_user.id:
-            raise HTTPException(
-                status_code=403, detail="You are not allowed to use this image"
-            )
-        if artifact.conversation_id != conversation_id:
-            artifact.conversation_id = conversation_id
-            await artifact.save()
+        await move_to_conversation(artifact, conversation_id)
         attachments.append(
             {
                 "image_id": artifact.id,
@@ -132,6 +241,78 @@ async def resolve_artifact_attachments(
             }
         )
     return attachments
+
+
+async def resolve_document_attachments(
+    document_ids: Optional[list], conversation_id: str, requesting_user: User
+) -> list:
+    """Attachment records for the conversation documents sent with a message.
+
+    Only the user's ready documents of this conversation are kept; any other id
+    is dropped, not refused: the documents were checked when they were uploaded
+    and a stale id must not fail the turn. The record carries what the client
+    shows after a reload: the file chip and the document's steps.
+    """
+    if not document_ids:
+        return []
+    from src.services.conversation_documents import (
+        get_conversation_collection,
+        ingested_documents,
+    )
+
+    collection = await get_conversation_collection(requesting_user.id, conversation_id)
+    if collection is None:
+        return []
+    ids = [ObjectId(d) for d in dict.fromkeys(document_ids) if ObjectId.is_valid(d)]
+    from src.database.models.document import Document as DocumentModel
+
+    rows = await DocumentModel.get_primary_collection().find(
+        {
+            **ingested_documents(collection.id),
+            "_id": {"$in": ids},
+            "user_id": requesting_user.id,
+        }
+    ).to_list(length=len(ids))
+    by_id = {str(row["_id"]): row for row in rows}
+    attachments = []
+    for document_id in dict.fromkeys(document_ids):
+        row = by_id.get(document_id)
+        if row is None:
+            continue
+        attachments.append(
+            {
+                "kind": "document",
+                "document_id": document_id,
+                "url": f"/conversations/{conversation_id}/documents/{document_id}/file",
+                "filename": row.get("name") or row.get("filename") or "document",
+                "content_type": _DOCUMENT_CONTENT_TYPES.get(
+                    str(row.get("file_type") or "").lower(), "application/octet-stream"
+                ),
+                "size_bytes": row.get("file_size"),
+                "pages": row.get("pages"),
+                "parser": row.get("parser"),
+                "parse_seconds": row.get("parse_seconds"),
+            }
+        )
+    return attachments
+
+
+_DOCUMENT_CONTENT_TYPES = {"pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown"}
+
+
+async def resolve_message_attachments(
+    request: Any, conversation_id: str, requesting_user: User
+) -> Optional[list]:
+    """The attachments a message is stored with: its artifacts, then its documents."""
+    attachments = await resolve_artifact_attachments(
+        getattr(request, "artifact_ids", None), conversation_id, requesting_user
+    )
+    documents = await resolve_document_attachments(
+        getattr(request, "document_ids", None), conversation_id, requesting_user
+    )
+    if not documents:
+        return attachments
+    return [*(attachments or []), *documents]
 
 
 async def get_lower_bound(usage_kg: float) -> Optional[CO2EquivalenceComparison]:
@@ -173,11 +354,18 @@ async def closest_with_direction(usage_kg: float) -> Optional[CO2EquivalenceComp
         return None
 
 
+class NoComparisonItemsError(RuntimeError):
+    """No enabled row in `co2eq_comparisons`: an empty collection, not a failure."""
+
+
+_no_comparison_items_logged = False
+
+
 async def build_equivalence_sentence(usage_kg: float) -> CO2EquivalenceResult:
     """Build an equivalence sentence for CO2 usage."""
     doc = await closest_with_direction(usage_kg)
     if not doc:
-        raise RuntimeError("No comparison items in DB")
+        raise NoComparisonItemsError("No comparison items in DB")
     base = doc.co2eq_kg
     title = doc.title
 
@@ -200,8 +388,13 @@ async def build_equivalence_sentence(usage_kg: float) -> CO2EquivalenceResult:
 async def apply_private_collections_to_request(
     request: GenerationRequest,
     user_id: str,
+    conversation_id: Optional[str] = None,
 ) -> None:
-    """Resolve private collection IDs and finalize collection_ids on the request."""
+    """Resolve private collection IDs and finalize collection_ids on the request.
+
+    With a conversation_id, the documents attached to that conversation are
+    searched too, without the user selecting them.
+    """
     collection_object_ids = []
     for collection_id in request.private_collections:
         try:
@@ -212,13 +405,42 @@ async def apply_private_collections_to_request(
     user_collections = []
     if collection_object_ids:
         user_collections = await CollectionModel.find_all(
-            filter_dict={
-                "user_id": user_id,
-                "_id": {"$in": collection_object_ids},
-            }
+            filter_dict={"user_id": user_id, "_id": {"$in": collection_object_ids}}
         )
+        # The agent's retrieve call reaches POST /retrieve with the conversation
+        # collection in private_collections and no conversation id. On the turn
+        # right after the upload that created it, a secondary may not have the
+        # row yet, and a collection missing from private_collections_map is not
+        # searched. Only the ids the secondary did not return go to the primary.
+        found = {c.id for c in user_collections}
+        missing = [oid for oid in collection_object_ids if str(oid) not in found]
+        if missing:
+            user_collections += await CollectionModel.find_all(
+                filter_dict={"user_id": user_id, "_id": {"$in": missing}},
+                primary=True,
+            )
+
+    attached = await collection_for_chat(user_id, conversation_id)
+    request.attached_collection_id = attached.id if attached is not None else None
+    # Read in the sandbox, the documents have no points: the turn copies them in
+    # (runner._attached_document_files) and the retrieve tool does not search them.
+    if attached is not None and not documents_in_sandbox():
+        if attached.id not in {c.id for c in user_collections}:
+            user_collections.append(attached)
+        # The agentic runner hands private_collections, not collection_ids, to
+        # the retrieve tool (_rag_mcp_tool_defaults), so the id goes in both.
+        if attached.id not in request.private_collections:
+            request.private_collections = list(request.private_collections) + [
+                attached.id
+            ]
 
     request.private_collections_map = {c.id: c.name for c in user_collections}
+    # Attached documents have no year or citation count, so the UI filters on
+    # those fields would hide them while the prompt says they are searched.
+    # Known by the row, so POST /retrieve (no conversation id) does the same.
+    request.unfiltered_private_collections = [
+        c.id for c in user_collections if getattr(c, "conversation_id", None)
+    ]
     request.user_id = user_id
     if user_collections:
         request.collection_ids = request.collection_ids + [
@@ -246,12 +468,6 @@ class HallucinationDetectResponse(BaseModel):
     rewritten_question: Optional[str] = None
     final_answer: Optional[str] = None
     latencies: Optional[Dict[str, Optional[float]]] = None
-
-
-class GenerateLLMRequest(BaseModel):
-    """Request body for LLM-only generation (EVE-Instruct v5, no RAG, no conversation)."""
-
-    query: str = Field(..., description="User prompt to send to the LLM")
 
 
 @router.get("/conversations/messages/average-latencies")
@@ -415,6 +631,15 @@ async def get_my_message_stats(
         try:
             equivalence_data = await build_equivalence_sentence(usage_kg)
             text = equivalence_data.text
+        except NoComparisonItemsError:
+            # An empty comparison set is an expected state (the rows are seeded by hand):
+            # say so once per process and answer the totals without the comparison text.
+            global _no_comparison_items_logged
+            if not _no_comparison_items_logged:
+                _no_comparison_items_logged = True
+                logger.warning(
+                    "No enabled rows in co2eq_comparisons: stats answer without the CO2 comparison text"
+                )
         except Exception as e:
             logger.error(f"Failed to get CO2 equivalence data: {str(e)}", exc_info=True)
 
@@ -430,7 +655,9 @@ async def get_my_message_stats(
 
 
 @router.post(
-    "/conversations/{conversation_id}/messages", response_model=CreateMessageResponse
+    "/conversations/{conversation_id}/messages", response_model=CreateMessageResponse,
+    dependencies=[CHAT_RATE_LIMIT],
+    deprecated=True,
 )
 async def create_message(
     request: GenerationRequest,
@@ -440,6 +667,8 @@ async def create_message(
 ) -> CreateMessageResponse:
     """
     Create a new message in a conversation and generate an answer.
+
+    Deprecated since 1.2 and removed in a later release: use `POST /conversations/{conversation_id}/generate-agentic` instead.
 
     Validates conversation ownership, normalizes requested public collections, persists a placeholder `Message`, runs generation, updates the message with answer and retrieval metadata, and schedules rollup/trimming of history.
 
@@ -453,10 +682,11 @@ async def create_message(
         Message id, query, answer, documents, flags, and metadata.
 
     Raises:
-        HTTPException: 404 if conversation is not found; 403 if ownership/collections invalid; 500 for server errors.
+        HTTPException: 404 if conversation is not found; 403 if ownership/collections invalid; 429 ``overloaded`` past the worker's in-flight cap; 500 for server errors.
     """
     set_user_context(requesting_user.id)
     set_conversation_context(conversation_id)
+    slot = await acquire_generation_slot_or_raise("messages")
 
     message = None
     try:
@@ -470,7 +700,6 @@ async def create_message(
                 detail="You are not allowed to add a message to this conversation",
             )
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
 
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
@@ -494,7 +723,9 @@ async def create_message(
 
         request.collection_ids = request.collection_ids + request.public_collections
 
-        await apply_private_collections_to_request(request, requesting_user.id)
+        await apply_private_collections_to_request(
+            request, requesting_user.id, conversation_id
+        )
 
         # Extract year range from filters for MCP usage
         try:
@@ -504,8 +735,8 @@ async def create_message(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -559,9 +790,7 @@ async def create_message(
             )
         message.metadata = existing_metadata
         await message.save()
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
+        log_turn_latencies(message.id, latencies, documents_data)
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -598,9 +827,14 @@ async def create_message(
             except Exception:
                 pass
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+    finally:
+        slot.release()
 
 
-@router.post("/conversations/{conversation_id}/messages/{message_id}/retry")
+@router.post(
+    "/conversations/{conversation_id}/messages/{message_id}/retry",
+    dependencies=[CHAT_RATE_LIMIT],
+)
 async def retry(
     conversation_id: str,
     message_id: str,
@@ -623,8 +857,9 @@ async def retry(
         Response payload mirroring create_message with updated answer and metadata.
 
     Raises:
-        HTTPException: 404 if conversation/message not found; 403 if ownership invalid; 400 if message cannot be retried; 500 for server errors.
+        HTTPException: 404 if conversation/message not found; 403 if ownership invalid; 400 if message cannot be retried; 429 ``overloaded`` past the worker's in-flight cap; 500 for server errors, and 500 ``empty_answer`` when an agentic retry left no text and no artifact (stored as ``metadata.error``).
     """
+    slot = await acquire_generation_slot_or_raise("retry")
     # Hoisted so the failure handler reads plain locals. ownership_validated
     # arms the error persist only after the caller's right to touch this
     # message is proven; generation_persisted disarms it once a fresh answer
@@ -658,11 +893,15 @@ async def retry(
                 detail="This message cannot be retried",
             )
         ownership_validated = True
-        await enforce_token_budget_or_raise(requesting_user)
+        # A stored custom model always retries on the agentic pipeline.
+        await enforce_turn_budget_or_raise(
+            requesting_user, message.request_input.custom_model_id
+        )
+        await _preempt_active_generation(conversation_id)
 
         if is_agentic_generation_request(message.request_input, message):
             request = await _prepare_agentic_request(
-                message.request_input, requesting_user
+                message.request_input, requesting_user, message.conversation_id
             )
             request.mcp_proxy_bearer_token = bearer_token
             request.mcp_user_id = str(requesting_user.id)
@@ -679,7 +918,11 @@ async def retry(
                 request,
                 user_id=requesting_user.id,
                 conversation_id=conversation_id,
+                message_id=message.id,
             )
+            empty_answer = is_empty_answer(answer, artifact_ids)
+            if empty_answer:
+                answer = ""
 
             message.output = answer
             message.documents = documents
@@ -694,26 +937,35 @@ async def retry(
             endpoint = (
                 prompts.pop("endpoint", None) if isinstance(prompts, dict) else None
             )
+            notices = prompts.pop("notices", None) if isinstance(prompts, dict) else None
             existing_metadata.update({"latencies": latencies, "prompts": prompts})
             if endpoint:
                 existing_metadata["endpoint"] = endpoint
                 existing_metadata["generated_model_name"] = (
                     resolve_generated_model_name(endpoint)
                 )
-            if answer:
-                existing_metadata.pop("error", None)
-            else:
+            elif isinstance(prompts, dict) and prompts.get("custom_model_id"):
+                # The custom model answered this time: it has no endpoint
+                # payload, so the first attempt's fallback attribution goes,
+                # or the footer names the fallback model for this answer.
+                existing_metadata.pop("endpoint", None)
+                existing_metadata.pop("generated_model_name", None)
+            if empty_answer:
                 # An empty regeneration is not a success: without a marker the
                 # frontend would render a blank bubble with no explanation.
                 existing_metadata["error"] = build_empty_answer_payload()
+            else:
+                existing_metadata.pop("error", None)
             message.metadata = existing_metadata
             await message.save()
             generation_persisted = True
-            await consume_tokens_for_user(
-                requesting_user, count_tokens_for_texts(message.input, answer)
-            )
+            log_turn_latencies(message.id, latencies, documents)
+            if empty_answer:
+                # Persisted above; the caller gets the failed retry's shape.
+                raise _empty_answer_http_error()
 
-            background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
+            if not _agent_summarizes(prompts):
+                background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
 
             return {
                 "id": message.id,
@@ -728,6 +980,7 @@ async def retry(
                     "latencies": latencies,
                     "prompts": prompts,
                 },
+                **({"notices": notices} if notices else {}),
             }
 
         if message.request_input is not None:
@@ -776,9 +1029,7 @@ async def retry(
         message.metadata = existing_metadata
         await message.save()
         generation_persisted = True
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(message.input, answer)
-        )
+        log_turn_latencies(message.id, latencies, documents_data)
 
         # Schedule rollup as background task to avoid blocking response
         background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
@@ -814,6 +1065,8 @@ async def retry(
             status_code=500,
             detail={"code": error_info["code"], "message": error_info["message"]},
         ) from e
+    finally:
+        slot.release()
 
 
 @router.patch("/conversations/{conversation_id}/messages/{message_id}")
@@ -887,6 +1140,11 @@ async def update_message(
             message.hallucination["was_copied"] = request.hallucination_was_copied
 
         await message.save()
+        note_feedback(
+            message,
+            thumbs=request.feedback,
+            hallucination=request.hallucination_feedback,
+        )
         # Off by default; without a trace_id there is nothing to attach to.
         schedule_feedback_scores(message)
 
@@ -901,6 +1159,8 @@ async def update_message(
 @router.post(
     "/conversations/{conversation_id}/stream_messages",
     response_class=StreamingResponse,
+    dependencies=[CHAT_RATE_LIMIT],
+    deprecated=True,
 )
 async def create_message_stream(
     request: GenerationRequest,
@@ -910,6 +1170,8 @@ async def create_message_stream(
 ) -> StreamingResponse:
     """
     Create a new message and stream generation via Server-Sent Events (SSE).
+
+    Deprecated since 1.2 and removed in a later release: use `POST /conversations/{conversation_id}/stream-generate-agentic` instead.
 
     Sets up a per-message stream bus and runs generation in a decoupled task. Yields SSE-formatted chunks including status updates, tokens, and final payloads.
 
@@ -923,10 +1185,14 @@ async def create_message_stream(
         SSE stream for the generation lifecycle.
 
     Raises:
-        HTTPException: 404 if conversation is not found; 403 if ownership/collections invalid; 500 for server errors.
+        HTTPException: 404 if conversation is not found; 403 if ownership/collections invalid; 429 ``overloaded`` past the worker's in-flight cap; 500 for server errors.
     """
     set_user_context(requesting_user.id)
     set_conversation_context(conversation_id)
+    # Held by the generation task once it exists (it outlives a client that
+    # goes away), released here if the request fails before that.
+    slot = await acquire_generation_slot_or_raise("stream_messages")
+    gen_task = None
 
     message = None
     try:
@@ -963,7 +1229,9 @@ async def create_message_stream(
 
         request.collection_ids = request.collection_ids + request.public_collections
 
-        await apply_private_collections_to_request(request, requesting_user.id)
+        await apply_private_collections_to_request(
+            request, requesting_user.id, conversation_id
+        )
 
         # Extract year range from filters for MCP usage
         try:
@@ -973,8 +1241,8 @@ async def create_message_stream(
         except Exception:
             request.year = None
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -1007,9 +1275,18 @@ async def create_message_stream(
                 cancel_event=cancel_event,
                 user_id=requesting_user.id,
                 stream_ready=stream_ready,
+                deadline_seconds=(
+                    CLASSIC_GENERATION_TIMEOUT
+                    if CLASSIC_GENERATION_TIMEOUT > 0
+                    else None
+                ),
             )
         )
+        slot.release_when_done(gen_task)
         cancel_mgr.set_task(message.id, gen_task)
+        finish_turn_if_cancelled_unstarted(
+            gen_task, conversation_id, message.id, cancel_event
+        )
 
         async def _gen():
             # Optional catch-up from currently saved output (usually empty right after create)
@@ -1018,8 +1295,19 @@ async def create_message_stream(
                     yield f"data: {json.dumps({'type': 'partial', 'content': message.output})}\n\n"
             except Exception:
                 pass
-            async for data in bus.subscribe(message.id, ready=stream_ready):
-                yield data
+            # Nothing after the terminal event is forwarded (a Stop landing
+            # during the clean-up), but the stream stays open until the runner
+            # closes the bus after the token charge, so a client that refreshes
+            # its usage when the stream ends reads the charged value.
+            async with contextlib.aclosing(
+                bus.subscribe(message.id, ready=stream_ready)
+            ) as events:
+                finished = False
+                async for data in events:
+                    if finished:
+                        continue
+                    yield data
+                    finished = is_terminal_event(data)
 
         response = StreamingResponse(
             with_sse_keepalive(_gen()), media_type="text/event-stream"
@@ -1051,6 +1339,9 @@ async def create_message_stream(
                 error_type=type(e).__name__,
             )
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+    finally:
+        if gen_task is None:
+            slot.release()
 
 
 @router.post("/conversations/{conversation_id}/stop")
@@ -1088,14 +1379,7 @@ async def stop_conversation(
                 detail="You are not allowed to access this conversation",
             )
 
-        cancel_mgr = get_cancel_manager()
-        # Prefer async lookup to support Redis-backed mapping across workers
-        try:
-            message_id = await cancel_mgr.get_message_for_conversation_async(
-                conversation_id
-            )  # type: ignore
-        except Exception:
-            message_id = cancel_mgr.get_message_for_conversation(conversation_id)
+        message_id = await _signal_stop(conversation_id)
         if not message_id:
             # Nothing active to stop; respond success for idempotency
             logger.info(
@@ -1104,27 +1388,12 @@ async def stop_conversation(
                 conversation_id,
             )
             return {"status": "no_active_generation"}
-
-        cancel_mgr.cancel(message_id)
-        try:
-            bus = get_stream_bus()
-            await bus.publish(
-                message_id, f"data: {json.dumps({'type': 'stopped'})}\n\n"
-            )
-            await bus.close(message_id)
-            logger.info(
-                "generation.stop.signaled user_id=%s conversation_id=%s message_id=%s",
-                requesting_user.id,
-                conversation_id,
-                message_id,
-            )
-        except Exception as e:
-            logger.warning(
-                "generation.stop.signal_failed conversation_id=%s message_id=%s err=%s",
-                conversation_id,
-                message_id,
-                str(e),
-            )
+        logger.info(
+            "generation.stop.signaled user_id=%s conversation_id=%s message_id=%s",
+            requesting_user.id,
+            conversation_id,
+            message_id,
+        )
         return {"status": "stopping", "message_id": message_id}
     except HTTPException:
         raise
@@ -1154,11 +1423,13 @@ async def get_source_logs(
         Confirmation message upon successful append.
 
     Raises:
-        HTTPException: 404 if conversation/message not found or mismatched; 500 for server errors.
+        HTTPException: 404 if conversation/message not found or mismatched, or if the conversation belongs to another user; 500 for server errors.
     """
     try:
         conversation = await Conversation.find_by_id(conversation_id)
-        if not conversation:
+        # Another user's conversation answers like a missing one: a 403 would
+        # confirm that the id exists.
+        if not conversation or conversation.user_id != requesting_user.id:
             raise HTTPException(status_code=404, detail="Conversation not found")
 
         message = await Message.find_by_id(message_id)
@@ -1186,13 +1457,18 @@ async def get_source_logs(
         return {"message": "Source logs stored successfully"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+    except Exception:
+        logger.exception("source_logs failed message_id=%s", message_id)
+        raise HTTPException(status_code=500, detail="Server error")
 
 
+# Not load shed yet: the hallucination routes below and /generate
+# call models without a generation slot, as does the /v1 OpenAI proxy
+# (routers/openai_proxy.py). Follow-up, logged in the backlog.
 @router.post(
     "/conversations/{conversation_id}/messages/{message_id}/hallucination",
     response_model=HallucinationDetectResponse,
+    dependencies=[CHAT_RATE_LIMIT],
 )
 async def hallucination_detect(
     conversation_id: str,
@@ -1232,6 +1508,8 @@ async def hallucination_detect(
         raise HTTPException(
             status_code=400, detail="Message does not belong to this conversation"
         )
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     try:
         total_start = time.perf_counter()
@@ -1255,6 +1533,8 @@ async def hallucination_detect(
             docs=build_context(message.documents),
             llm_type=message.request_input.llm_type,
             conversation=conversation_prefix,
+            tool_evidence=build_tool_evidence(getattr(message, "trace", None)),
+            now=answer_clock_time(message),
         )
         total_latency = time.perf_counter() - total_start
 
@@ -1302,6 +1582,7 @@ async def hallucination_detect(
 @router.post(
     "/conversations/{conversation_id}/messages/{message_id}/stream-hallucination",
     response_class=StreamingResponse,
+    dependencies=[CHAT_RATE_LIMIT],
 )
 async def stream_hallucination(
     conversation_id: str,
@@ -1345,12 +1626,12 @@ async def stream_hallucination(
             status_code=400, detail="Message does not belong to this conversation"
         )
     await enforce_token_budget_or_raise(requesting_user)
+    set_conversation_context(conversation_id)
+    set_message_context(message.id)
 
     async def _generator():
         import json
         import time
-
-        from src.utils.template_loader import get_template
 
         total_start = time.perf_counter()
         detector = HallucinationDetector()
@@ -1370,6 +1651,8 @@ async def stream_hallucination(
                 docs=build_context(message.documents),
                 llm_type=message.request_input.llm_type,
                 conversation=conversation_prefix,
+                tool_evidence=build_tool_evidence(getattr(message, "trace", None)),
+                now=answer_clock_time(message),
             )
             detect_latency = time.perf_counter() - t0
 
@@ -1397,16 +1680,6 @@ async def stream_hallucination(
                     await message.save()
                 except Exception:
                     pass
-                try:
-                    await consume_tokens_for_user(
-                        requesting_user,
-                        count_tokens_for_texts(message.input, reason),
-                    )
-                except Exception as consume_error:
-                    logger.warning(
-                        "Failed to apply token usage for streamed hallucination: %s",
-                        consume_error,
-                    )
 
                 final_payload = {
                     "type": "final",
@@ -1469,6 +1742,7 @@ async def stream_hallucination(
             rewritten_request.user_id = requesting_user.id
 
             context = ""
+            results = []
             retrieved_docs = []
             rag_latencies = {}
             try:
@@ -1485,73 +1759,25 @@ async def stream_hallucination(
                 context = ""
 
             # Step 4: Stream final answer from LLM using the hallucination answer template
-            template = get_template(
-                "llm_answer_template", filename="hallucination_detector.yaml"
-            )
             # Inject retrieved context for better grounding
-            prompt = template.format(query=rewritten_question or message.input)
+            prompt = hallucination_answer_prompt(
+                rewritten_question or message.input, answer_clock_time(message)
+            )
             if context:
                 prompt = f"{prompt}\n\nContext:\n{context}"
 
             yield f"data: {json.dumps({'type': 'status', 'content': 'Generating answer...'})}\n\n"
             final_answer_chunks = []
             t2 = time.perf_counter()
-            # Try primary provider streaming first with a first-token timeout, then fallback to Mistral
-            llm = detector.llm_manager.get_client_for_model(
-                message.request_input.llm_type
-            )
-            used_stream = False
-            try:
-                astream = llm.astream(prompt)
-                # Enforce first token timeout similar to generate_answer
-                llm_instruct_timeout = MODEL_TIMEOUT
-                async with asyncio.timeout(llm_instruct_timeout):
-                    first = await astream.__anext__()
-                    first_text = getattr(first, "content", None)
-                    if first_text:
-                        final_answer_chunks.append(first_text)
-                        yield f"data: {json.dumps({'type': 'token', 'content': first_text})}\n\n"
-                # Continue without timeout
-                async for token in astream:
-                    text = getattr(token, "content", None)
-                    if not text:
-                        continue
-                    final_answer_chunks.append(text)
-                    yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
-                used_stream = True
-            except Exception:
-                used_stream = False
-
-            # Fallback to Mistral streaming if needed
-            if not used_stream:
-                logger.info("Hallucination Falling back to Mistral streaming")
-                async for (
-                    token,
-                    _prompt,
-                ) in detector.llm_manager.generate_answer_mistral_stream(
-                    query=rewritten_question or message.input,
-                    context=context or "",
-                    temperature=getattr(message.request_input, "temperature", 0.3),
-                    conversation_context="",
-                ):
-                    if not token:
-                        continue
-                    final_answer_chunks.append(str(token))
-                    yield f"data: {json.dumps({'type': 'token', 'content': str(token)})}\n\n"
+            async for text in stream_answer(
+                detector.llm_manager, prompt, llm_type=message.request_input.llm_type
+            ):
+                final_answer_chunks.append(text)
+                yield f"data: {json.dumps({'type': 'token', 'content': text})}\n\n"
 
             final_latency = time.perf_counter() - t2
 
             final_answer = "".join(final_answer_chunks)
-            try:
-                await consume_tokens_for_user(
-                    requesting_user,
-                    count_tokens_for_texts(message.input, final_answer),
-                )
-            except Exception as consume_error:
-                logger.warning(
-                    "Failed to apply token usage for streamed hallucination: %s",
-                    consume_error,
-                )
             total_latency = time.perf_counter() - total_start
             latencies = {
                 "detect": detect_latency,
@@ -1600,7 +1826,7 @@ async def stream_hallucination(
                 await message.save()
             except Exception:
                 pass
-            yield f"data: {json.dumps({'type': 'error', 'code': error_info['code'], 'message': error_info['message']})}\n\n"
+            yield error_event(error_info)
 
     response = StreamingResponse(
         with_sse_keepalive(_generator()), media_type="text/event-stream"
@@ -1611,32 +1837,10 @@ async def stream_hallucination(
     return response
 
 
-@router.post("/generate-llm")
-async def generate_llm(
-    request: GenerateLLMRequest,
-    requesting_user: User = Depends(get_current_user),
-) -> dict:
-    """
-    Call EVE-Instruct (v5) (Main model) with a single query. No RAG, no conversation context.
-
-    Body: query. Returns the model reply only.
-    """
-    try:
-        content = await invoke_llm_and_consume_tokens(
-            user=requesting_user,
-            model=LLMType.Main.value,
-            messages=[HumanMessage(content=request.query)],
-            prompt_for_token_count=request.query,
-        )
-        return {"answer": content}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("generate_llm failed: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/generate")
+@router.post(
+    "/generate",
+    dependencies=[CHAT_RATE_LIMIT],
+)
 async def generate(
     request: GenerationRequest,
     requesting_user: User = Depends(get_current_user),
@@ -1671,7 +1875,6 @@ async def generate(
     message = None
     try:
         await enforce_token_budget_or_raise(requesting_user)
-        original_query = request.query
         # Normalize and validate requested public collections against allowed lists
         request.public_collections = normalize_public_collections_selection(
             request.public_collections,
@@ -1712,9 +1915,6 @@ async def generate(
             prompts,
             retrieved_docs,
         ) = await generate_answer(request)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(original_query, answer)
-        )
 
         documents_data = []
         if results:
@@ -1734,9 +1934,15 @@ async def generate(
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
 
 
-@router.post("/retrieve")
+# Uncapped on purpose: inside an agentic turn the eve_retrieval tool on AgentCore
+# calls back into /retrieve while the turn holds a generation slot, so a cap
+# here would deadlock every worker at the limit.
+@router.post(
+    "/retrieve",
+    dependencies=[RETRIEVE_RATE_LIMIT],
+)
 async def retrieve(
-    request: GenerationRequest, requesting_user: User = Depends(get_current_user)
+    request: GenerationRequest, requesting_user: User = Depends(get_toolkit_user)
 ) -> dict:
     """
     Run the entire retrieval pipeline and return all documents.
@@ -1817,12 +2023,6 @@ async def retrieve(
             latencies = dict(latencies) if latencies else {}
             latencies["rewrite"] = rewrite_latency
 
-        token_usage_inputs = [original_query]
-        if requery and requery != original_query:
-            token_usage_inputs.append(requery)
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(*token_usage_inputs)
-        )
 
         return {
             "retrieved_docs": results,
@@ -1839,11 +2039,42 @@ async def retrieve(
 # ─── Agentic endpoints ────────────────────────────────────────────────────────
 
 
+async def _auto_mcp_servers(user_id: str) -> list[MCPServer]:
+    """Every enabled MCP server the user may use, for auto mode.
+
+    Same ownership clause as a named request. A server that declares user
+    credentials the user has not saved (or saved before a field was added) is
+    left out when the spec marks them required: the agent could only call it
+    into an authentication error. Optional credentials do not block, as in the
+    Toolkits panel.
+    """
+    mcp_docs = await MCPServer.find_all(
+        filter_dict={
+            "enabled": True,
+            "deleted_at": None,
+            "$or": [{"user_id": user_id}, {"user_id": None}],
+        }
+    )
+    specs = {s.id: user_credentials.effective_spec(s) for s in mcp_docs}
+    needs = [sid for sid, spec in specs.items() if spec is not None and spec.required]
+    saved = await user_credentials.status_for(user_id=user_id, server_ids=needs)
+    usable = []
+    for server in mcp_docs:
+        spec = specs[server.id]
+        if spec is not None and spec.required:
+            row = saved.get(server.id)
+            if row is None or not user_credentials.is_complete(row, spec):
+                continue
+        usable.append(server)
+    return usable
+
+
 async def _prepare_agentic_request(
     request: GenerationRequest,
     requesting_user: User,
+    conversation_id: Optional[str] = None,
 ) -> GenerationRequest:
-    """Normalise collections and resolve MCP servers on the request."""
+    """Normalise collections and resolve MCP servers and skills on the request."""
     request.public_collections = normalize_public_collections_selection(
         request.public_collections,
         is_prod=IS_PROD,
@@ -1853,7 +2084,9 @@ async def _prepare_agentic_request(
     # Only the private collections the user actually selected in the UI, like
     # the classic endpoints do. Appending every collection the user owns would
     # make the retrieval tool search collections nobody asked for.
-    await apply_private_collections_to_request(request, requesting_user.id)
+    await apply_private_collections_to_request(
+        request, requesting_user.id, conversation_id
+    )
 
     # The retry path re-prepares an already prepared request, so the same ids
     # would pile up on every attempt without this.
@@ -1881,12 +2114,21 @@ async def _prepare_agentic_request(
     # one the MCP proxy already applies (routers/mcp_proxy.py): without it any
     # authenticated user could name another user's enabled server and have it
     # attached to their own run. user_id None means a globally managed server and
-    # stays available to everybody.
-    if request.public_mcp_servers:
+    # stays available to everybody. A soft-deleted row is left out, as in the
+    # Toolkits list and the proxy: the proxy would refuse it anyway.
+    if request.auto_select:
+        request.mcp_server_configs = await _auto_mcp_servers(requesting_user.id)
+        logger.info(
+            "Auto mode: resolved %d MCP server(s): %s",
+            len(request.mcp_server_configs),
+            [s.name for s in request.mcp_server_configs],
+        )
+    elif request.public_mcp_servers:
         mcp_docs = await MCPServer.find_all(
             filter_dict={
                 "name": {"$in": request.public_mcp_servers},
                 "enabled": True,
+                "deleted_at": None,
                 "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
             }
         )
@@ -1901,11 +2143,52 @@ async def _prepare_agentic_request(
             [s.name for s in mcp_docs],
         )
 
+    # Same ownership rule as MCP servers. An empty list loads no Mongo skills.
+    # Packaged skills are not filtered here; the loader always adds them.
+    if request.auto_select:
+        skill_docs = await Skill.find_all(
+            filter_dict={
+                "enabled": True,
+                "deleted_at": None,
+                "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
+            }
+        )
+        request.skill_configs = list(skill_docs)
+        logger.info(
+            "Auto mode: resolved %d skill(s): %s",
+            len(skill_docs),
+            [skill.name for skill in skill_docs],
+        )
+    elif request.skills:
+        skill_docs = await Skill.find_all(
+            filter_dict={
+                "name": {"$in": request.skills},
+                "enabled": True,
+                "deleted_at": None,
+                "$or": [{"user_id": requesting_user.id}, {"user_id": None}],
+            }
+        )
+        found_names = {skill.name for skill in skill_docs}
+        missing = set[str](request.skills) - found_names
+        if missing:
+            logger.warning("Requested skills not found or disabled: %s", missing)
+        request.skill_configs = list(skill_docs)
+        logger.info(
+            "Resolved %d skill(s): %s",
+            len(skill_docs),
+            [skill.name for skill in skill_docs],
+        )
+
     if request.custom_model_id:
         request.resolved_custom_model = await get_owned_custom_model(
             request.custom_model_id,
             requesting_user.id,
             action="use",
+        )
+        # The EVE fallback model costs EVE tokens. With the budget spent, a
+        # broken key must not turn into free EVE answers.
+        request.platform_fallback_allowed = (
+            await check_token_budget(requesting_user) is None
         )
 
     return request
@@ -1914,6 +2197,7 @@ async def _prepare_agentic_request(
 @router.post(
     "/conversations/{conversation_id}/generate-agentic",
     response_model=CreateMessageResponse,
+    dependencies=[CHAT_RATE_LIMIT],
 )
 async def create_agentic_message(
     request: GenerationRequest,
@@ -1933,6 +2217,10 @@ async def create_agentic_message(
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before generation starts.
 
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
+
     Args:
         request (GenerationRequest): Generation parameters including query, collections, and model settings.
         conversation_id (str): Target conversation identifier.
@@ -1944,12 +2232,18 @@ async def create_agentic_message(
         ``trace`` contains the agentic execution steps captured during generation.
 
     Raises:
-        HTTPException: 404 if conversation is not found; 403 if ownership invalid; 500 for server errors.
+        HTTPException: 404 if conversation is not found; 403 if ownership invalid; 429 ``overloaded`` past the worker's in-flight cap; 500 for server errors, and 500 ``empty_answer`` when the turn left no text and no artifact (stored as ``metadata.error``).
     """
     set_user_context(requesting_user.id)
     set_conversation_context(conversation_id)
+    slot = await acquire_generation_slot_or_raise(
+        "generate-agentic", slow_after=AGENTIC_TURN_DEADLINE
+    )
 
     message = None
+    # Set once the turn is saved: a later HTTPException (the empty answer) must
+    # not replace the stored metadata.error.
+    generation_persisted = False
     try:
         conversation = await Conversation.find_by_id(conversation_id)
         if not conversation:
@@ -1959,7 +2253,7 @@ async def create_agentic_message(
                 status_code=403,
                 detail="You are not allowed to add a message to this conversation",
             )
-        await enforce_token_budget_or_raise(requesting_user)
+        await enforce_turn_budget_or_raise(requesting_user, request.custom_model_id)
 
         other_users_collections = await CollectionModel.find_all(
             filter_dict={
@@ -1973,13 +2267,15 @@ async def create_agentic_message(
                 detail="You are not allowed to use collections from other users",
             )
 
-        request = await _prepare_agentic_request(request, requesting_user)
+        request = await _prepare_agentic_request(
+            request, requesting_user, conversation_id
+        )
         request.mcp_proxy_bearer_token = bearer_token
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2003,8 +2299,14 @@ async def create_agentic_message(
             trace_entries,
             artifact_ids,
         ) = await generate_answer_agentic(
-            request, user_id=requesting_user.id, conversation_id=conversation_id
+            request,
+            user_id=requesting_user.id,
+            conversation_id=conversation_id,
+            message_id=message.id,
         )
+        empty_answer = is_empty_answer(answer, artifact_ids)
+        if empty_answer:
+            answer = ""
 
         message.output = answer
         message.documents = documents
@@ -2017,19 +2319,26 @@ async def create_agentic_message(
         # Same lift as the retry branches: metadata.endpoint is the contract
         # location, prompts is only the transport out of the generator.
         endpoint = prompts.pop("endpoint", None) if isinstance(prompts, dict) else None
+        notices = prompts.pop("notices", None) if isinstance(prompts, dict) else None
         existing_metadata.update({"latencies": latencies, "prompts": prompts})
         if endpoint:
             existing_metadata["endpoint"] = endpoint
             existing_metadata["generated_model_name"] = resolve_generated_model_name(
                 endpoint
             )
+        if empty_answer:
+            # Same marker as the stream: the turn ended with nothing to show.
+            existing_metadata["error"] = build_empty_answer_payload()
         message.metadata = existing_metadata
         await message.save()
-        await consume_tokens_for_user(
-            requesting_user, count_tokens_for_texts(request.query, answer)
-        )
+        generation_persisted = True
+        log_turn_latencies(message.id, latencies, documents)
+        if empty_answer:
+            # Persisted above; an API client must not read it as a success.
+            raise _empty_answer_http_error()
 
-        background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
+        if not _agent_summarizes(prompts):
+            background_tasks.add_task(maybe_rollup_and_trim_history, conversation_id)
 
         return {
             "id": message.id,
@@ -2041,9 +2350,10 @@ async def create_agentic_message(
             "collection_ids": request.collection_ids,
             "trace": trace_entries if trace_entries else None,
             "metadata": {"latencies": latencies},
+            **({"notices": notices} if notices else {}),
         }
     except HTTPException as http_exc:
-        if message:
+        if message and not generation_persisted:
             try:
                 existing_metadata = dict(getattr(message, "metadata", {}) or {})
                 existing_metadata["error"] = build_error_payload(http_exc)
@@ -2062,11 +2372,14 @@ async def create_agentic_message(
             except Exception:
                 pass
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+    finally:
+        slot.release()
 
 
 @router.post(
     "/conversations/{conversation_id}/stream-generate-agentic",
     response_class=StreamingResponse,
+    dependencies=[CHAT_RATE_LIMIT],
 )
 async def create_agentic_message_stream(
     request: GenerationRequest,
@@ -2082,6 +2395,10 @@ async def create_agentic_message_stream(
     request. Pass server names in ``request.public_mcp_servers``; only enabled
     servers found in the MCP server store are resolved and attached to the
     request as tool configs before streaming generation starts.
+
+    With ``auto_select`` true, every enabled MCP server and skill the user may
+    use is attached instead, and ``public_mcp_servers`` and ``skills`` are
+    ignored. A server whose required user credentials are not saved is left out.
 
     Streams structured events:
     - ``tool_call``   — agent is searching (with the query used)
@@ -2102,10 +2419,15 @@ async def create_agentic_message_stream(
         The ``final`` event includes ``trace`` with the agentic execution steps captured during generation.
 
     Raises:
-        HTTPException: 404 if conversation is not found; 403 if ownership invalid; 500 for server errors.
+        HTTPException: 404 if conversation is not found; 403 if ownership invalid; 429 ``overloaded`` past the worker's in-flight cap; 500 for server errors.
     """
     set_user_context(requesting_user.id)
     set_conversation_context(conversation_id)
+    # Same hand-off as create_message_stream: the generation task holds it.
+    slot = await acquire_generation_slot_or_raise(
+        "stream-generate-agentic", slow_after=AGENTIC_TURN_DEADLINE
+    )
+    gen_task = None
 
     message = None
     try:
@@ -2117,7 +2439,7 @@ async def create_agentic_message_stream(
                 status_code=403,
                 detail="You are not allowed to add a message to this conversation",
             )
-        await enforce_token_budget_or_raise(requesting_user)
+        await enforce_turn_budget_or_raise(requesting_user, request.custom_model_id)
 
         other_users_collections = await CollectionModel.find_all(
             filter_dict={
@@ -2131,13 +2453,15 @@ async def create_agentic_message_stream(
                 detail="You are not allowed to use collections from other users",
             )
 
-        request = await _prepare_agentic_request(request, requesting_user)
+        request = await _prepare_agentic_request(
+            request, requesting_user, conversation_id
+        )
         request.mcp_proxy_bearer_token = bearer_token
         request.mcp_user_id = str(requesting_user.id)
         logger.info("Agentic stream collection IDs: %s", request.collection_ids)
 
-        attachments = await resolve_artifact_attachments(
-            request.artifact_ids, conversation_id, requesting_user
+        attachments = await resolve_message_attachments(
+            request, conversation_id, requesting_user
         )
 
         message = await Message.create(
@@ -2156,6 +2480,8 @@ async def create_agentic_message_stream(
         cancel_event = cancel_mgr.create(message.id)
         cancel_mgr.link_conversation(conversation_id, message.id)
         subscriber_ready = asyncio.Event()
+        # Cuts the turn at AGENTIC_TURN_DEADLINE. AGENTIC_TIMEOUT only bounds
+        # the wait for the next answer token, and restarts on each tool step.
         gen_task = asyncio.create_task(
             run_agentic_generation_to_bus(
                 request=request,
@@ -2165,9 +2491,14 @@ async def create_agentic_message_stream(
                 background_tasks=background_tasks,
                 cancel_event=cancel_event,
                 subscriber_ready=subscriber_ready,
+                deadline_seconds=AGENTIC_TURN_DEADLINE,
             )
         )
+        slot.release_when_done(gen_task)
         cancel_mgr.set_task(message.id, gen_task)
+        finish_turn_if_cancelled_unstarted(
+            gen_task, conversation_id, message.id, cancel_event
+        )
 
         bus = get_stream_bus()
 
@@ -2177,8 +2508,19 @@ async def create_agentic_message_stream(
                     yield f"data: {json.dumps({'type': 'partial', 'content': message.output})}\n\n"
             except Exception:
                 pass
-            async for data in bus.subscribe(message.id, ready=subscriber_ready):
-                yield data
+            # Nothing after the terminal event is forwarded (a Stop landing
+            # during the clean-up), but the stream stays open until the runner
+            # closes the bus after the token charge, so a client that refreshes
+            # its usage when the stream ends reads the charged value.
+            async with contextlib.aclosing(
+                bus.subscribe(message.id, ready=subscriber_ready)
+            ) as events:
+                finished = False
+                async for data in events:
+                    if finished:
+                        continue
+                    yield data
+                    finished = is_terminal_event(data)
 
         response = StreamingResponse(
             with_sse_keepalive(_gen()), media_type="text/event-stream"
@@ -2210,3 +2552,6 @@ async def create_agentic_message_stream(
                 error_type=type(e).__name__,
             )
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
+    finally:
+        if gen_task is None:
+            slot.release()

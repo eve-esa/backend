@@ -34,6 +34,7 @@ from src.services.account_notifications import (
 )
 from src.services.approval import APPROVAL_PENDING, next_approval_status
 from src.services.oidc import fetch_userinfo
+from src.services.plans import default_plan_id
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +142,7 @@ async def _claim_identity(
     Written before the user row on purpose. A duplicate key means another worker
     got there first for the same ``(issuer, subject)``, and the answer is to
     adopt its user id rather than create a second account for the same person.
+    The winner is read on the primary: a secondary may not hold its row yet.
     """
     identity = ExternalIdentity(
         user_id=user_id,
@@ -152,12 +154,12 @@ async def _claim_identity(
     try:
         await identity.save()
     except ValueError:
-        winner = await ExternalIdentity.find_one(
-            {"issuer": issuer, "subject": subject}
+        winner = await ExternalIdentity.get_primary_collection().find_one(
+            {"issuer": issuer, "subject": subject}, projection={"user_id": 1}
         )
         if winner is None:
             raise
-        return winner.user_id
+        return winner["user_id"]
     return user_id
 
 
@@ -173,6 +175,7 @@ async def _insert_user(
         first_name=profile.get("given_name") or None,
         last_name=profile.get("family_name") or None,
         approval_status=approval_status,
+        rate_limit_group=default_plan_id(),
     )
     document = user.to_dict()
     document["_id"] = user_id

@@ -39,8 +39,9 @@ The proxy strips only the provider segment and forwards the model id unchanged:
 import asyncio
 import json
 import logging
+import math
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -48,25 +49,36 @@ from src.config import (
     EVE_JSC_API_KEY,
     EVE_JSC_BASE_URL,
     EVE_JSC_MODEL_NAME,
+    JSC_LARGE_MODEL_NAME,
     MAIN_MODEL_API_KEY,
     MAIN_MODEL_NAME,
     OPENAI_PROXY_API_KEY,
     OPENAI_PROXY_UPSTREAM_URL,
 )
+from src.core.llm_health import EndpointHealth, EndpointRateLimited, RateLimitPermit
 from src.database.models.user import User
 from src.middlewares.auth import (
+    UserNotFound,
     extract_bearer_token,
+    note_refused_request,
     resolve_principal_from_bearer_token,
 )
 from src.services.approval import PENDING_APPROVAL_DETAIL, ApprovalPending
 from src.services.oidc import IdentityProviderUnavailable
 from src.services.openai_usage import track_usage
+from src.services.request_rate_limiter import (
+    LIMITER_UNAVAILABLE_DETAIL,
+    RateLimiterUnavailable,
+    RequestRateLimited,
+    check_or_raise,
+)
 from src.services.token_rate_limiter import (
     TokenBudgetExceeded,
     count_tokens_for_texts,
     reserve_token_budget,
     settle_reserved_tokens,
 )
+from src.services.model_prices import call_cost_nano_usd, estimate_cost_nano_usd
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +183,95 @@ def resolve_proxy_route(model: Optional[str]) -> tuple[str, str, Optional[str]]:
     return upstream_base, upstream_api_key, upstream_model
 
 
+def _endpoint_health() -> EndpointHealth:
+    """The chat's breaker: a ``jsc/`` request spends the same Blablador bucket."""
+    from src.services.generate_answer import get_shared_llm_manager
+
+    return get_shared_llm_manager().health
+
+
+def _rate_limited_endpoint(model: Optional[str]) -> Optional[str]:
+    """The chat endpoint whose rate limit window a request shares, or None.
+
+    Blablador limits per key and per model, so only a ``jsc/`` request for a
+    model the chat calls shares that endpoint's window; any other model is its
+    own bucket and passes as before.
+    """
+    provider, upstream_model = parse_proxy_model(model)
+    if provider != "jsc" or not upstream_model:
+        return None
+    if upstream_model == EVE_JSC_MODEL_NAME:
+        return "eve_jsc"
+    if JSC_LARGE_MODEL_NAME and upstream_model == JSC_LARGE_MODEL_NAME:
+        return "jsc_large"
+    return None
+
+
+class _ProbeAnswer:
+    """Accounts one upstream answer against the endpoint's rate limit window.
+
+    A 429 opens the window at once. A probe closes it only when the endpoint
+    really answered: a JSON or event-stream response whose body (or first
+    ``data:`` event) is a JSON object without ``error``. Blablador's
+    throttling answer is a ``200 text/plain`` body, so the status alone never
+    closes the window.
+    """
+
+    # The first event of a real stream arrives in the first few KB.
+    _MAX_SCAN = 64 * 1024
+
+    def __init__(
+        self,
+        endpoint: Optional[str],
+        permit: Optional[RateLimitPermit],
+        status: int,
+        headers,
+    ) -> None:
+        self._endpoint = endpoint
+        self._permit = permit
+        content_type = (headers.get("content-type") or "").split(";")[0].strip().lower()
+        self._json = content_type == "application/json"
+        self._sse = content_type == "text/event-stream"
+        self._pending = permit is not None and permit.probe and status < 300
+        self._buffer = b""
+        if permit is not None and status == 429:
+            _endpoint_health().record_rate_limit(endpoint, headers.get("retry-after"))
+
+    def feed_json(self, parsed) -> None:
+        if self._pending and self._json:
+            self._settle(isinstance(parsed, dict) and "error" not in parsed)
+
+    def feed_stream(self, chunk: bytes) -> None:
+        if not self._pending:
+            return
+        if not self._sse:
+            self._pending = False
+            return
+        self._buffer += chunk
+        *lines, self._buffer = self._buffer.split(b"\n")
+        for line in lines:
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == b"[DONE]":
+                continue
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                event = None
+            self._settle(isinstance(event, dict) and "error" not in event)
+            return
+        if len(self._buffer) > self._MAX_SCAN:
+            self._pending = False
+
+    def _settle(self, answered: bool) -> None:
+        self._pending = False
+        if answered:
+            _endpoint_health().close_rate_limit_window(
+                self._endpoint, self._permit.started_at
+            )
+
+
 def _build_forward_body(
     body: bytes,
     req_body: Optional[dict],
@@ -216,9 +317,11 @@ def _parse_sse_chunks(chunks: list[bytes]) -> tuple[tuple, Optional[dict]]:
 
     # Usage — scan in reverse for a chunk that carries it
     usage = (None, None, None)
+    raw_usage = None
     for p in reversed(payloads):
         if p.get("usage"):
             usage = _parse_usage(p)
+            raw_usage = p["usage"]
             break
 
     # Reconstruct final message by concatenating content deltas. Chat
@@ -246,6 +349,9 @@ def _parse_sse_chunks(chunks: list[bytes]) -> tuple[tuple, Optional[dict]]:
         "model": first.get("model"),
         "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}],
     }
+    if raw_usage is not None:
+        # As a non-streamed response carries it; llm_usage stores it unchanged.
+        reconstructed["usage"] = raw_usage
     return usage, reconstructed
 
 
@@ -325,7 +431,7 @@ def _tokens_to_bill(
     req_body: Optional[dict],
     response_body,
 ) -> int:
-    """What ``consume_tokens_for_user`` charges for one proxied call.
+    """The tokens one proxied call is billed for (``openai_usage.billed_tokens``).
 
     Prefer what the upstream actually reported (``total_tokens``, else
     ``prompt_tokens + completion_tokens``); fall back to counting the request
@@ -346,6 +452,31 @@ def _tokens_to_bill(
     resp_texts = _response_texts_for_estimate(response_body)
     estimate = count_tokens_for_texts(*req_texts, *resp_texts) + token_array_len
     return max(estimate, 1)
+
+
+def _cost_to_bill(
+    *,
+    endpoint: Optional[str],
+    billed_tokens: int,
+    input_tokens: Optional[int],
+    output_tokens: Optional[int],
+    response_body: Any,
+) -> int:
+    """What one proxied call costs, in nano-USD.
+
+    The upstream ``usage`` priced as-is when there is one (cached tokens at
+    the cache price), else the reported counts, else ``billed_tokens`` (the
+    text estimate) at the input price.
+    """
+    usage = response_body.get("usage") if isinstance(response_body, dict) else None
+    if isinstance(usage, dict) and usage:
+        return call_cost_nano_usd(endpoint, usage)
+    if input_tokens is not None or output_tokens is not None:
+        return call_cost_nano_usd(
+            endpoint,
+            {"prompt_tokens": int(input_tokens or 0), "completion_tokens": int(output_tokens or 0)},
+        )
+    return estimate_cost_nano_usd(endpoint, billed_tokens)
 
 
 class OpenAIProxyDispatcher:
@@ -416,12 +547,14 @@ class OpenAIProxyDispatcher:
                 except PermissionError as exc:
                     if response_started["value"]:
                         raise
+                    note_refused_request(exc, scope)
                     await self._send_error(send, 401, str(exc))
-                except ApprovalPending:
+                except ApprovalPending as exc:
                     # Same body the REST routes answer with, so a client can
                     # branch on the code whichever door it came through.
                     if response_started["value"]:
                         raise
+                    note_refused_request(exc, scope)
                     await self._send_json(
                         send, 403, {"detail": PENDING_APPROVAL_DETAIL}
                     )
@@ -479,9 +612,26 @@ class OpenAIProxyDispatcher:
             response_started["value"] = True
             return
 
+        # Per-user request rate limit, after the allowlist (an unknown path is
+        # still a 404) and before the user lookup, the body and the token
+        # budget: a refused call reads no body and reserves nothing. Mongo is
+        # still touched by the principal lookup above (an API key's
+        # last_used_at stamp, the approval check); only the edge rule on API
+        # keys keeps a key flood off Mongo.
+        try:
+            await check_or_raise(principal, "proxy")
+        except RequestRateLimited as limited:
+            await self._send_rate_limited(send, limited.detail, limited.retry_after_s)
+            response_started["value"] = True
+            return
+        except RateLimiterUnavailable:
+            await self._send_limiter_unavailable(send)
+            response_started["value"] = True
+            return
+
         user = await User.find_by_id(principal.user_id)
         if not user:
-            raise PermissionError("User not found")
+            raise UserNotFound("User not found")
 
         # Strip /v1 prefix so it isn't doubled when the upstream URL already ends with /v1
         upstream_path = path[3:] if path.startswith("/v1") else path
@@ -526,10 +676,38 @@ class OpenAIProxyDispatcher:
         # reserving before this would leave those tokens held for good.
         upstream_base, upstream_api_key, upstream_model = resolve_proxy_route(model)
 
+        # Inside a rate limit window nothing is sent, and nothing reserved:
+        # every request Blablador receives during a block doubles it.
+        endpoint = _rate_limited_endpoint(model)
+        permit: Optional[RateLimitPermit] = None
+        if endpoint is not None:
+            try:
+                permit = _endpoint_health().admit(endpoint)
+            except EndpointRateLimited as limited:
+                retry_after = math.ceil(limited.retry_after_s)
+                await self._send_rate_limited(
+                    send,
+                    {
+                        "code": "endpoint_rate_limited",
+                        "message": (
+                            f"The model endpoint is rate limited, retry after {retry_after}s"
+                        ),
+                    },
+                    retry_after,
+                )
+                response_started["value"] = True
+                return
+
         req_texts, token_array_len = _request_texts_for_estimate(req_body)
         estimated_tokens = count_tokens_for_texts(*req_texts) + token_array_len
-        exceeded, reserved_tokens = await reserve_token_budget(user, estimated_tokens)
+        usage_endpoint = endpoint or parse_proxy_model(model)[0]
+        exceeded, reservation = await reserve_token_budget(
+            user, estimate_cost_nano_usd(usage_endpoint, estimated_tokens)
+        )
         if exceeded is not None:
+            if permit is not None:
+                # Nothing is sent: free the probe for the next request now.
+                _endpoint_health().release_probe(endpoint, permit)
             await self._send_budget_exceeded(send, exceeded)
             response_started["value"] = True
             return
@@ -562,6 +740,7 @@ class OpenAIProxyDispatcher:
             client = self._get_client()
             async with client.stream(method, url, headers=fwd_headers, content=fwd_body) as resp:
                 status = resp.status_code
+                probe = _ProbeAnswer(endpoint, permit, status, resp.headers)
                 resp_headers = [
                     [k.lower().encode(), v.encode()]
                     for k, v in resp.headers.items()
@@ -578,6 +757,7 @@ class OpenAIProxyDispatcher:
                     chunks: list[bytes] = []
                     async for chunk in resp.aiter_bytes():
                         chunks.append(chunk)
+                        probe.feed_stream(chunk)
                         await send({"type": "http.response.body", "body": chunk, "more_body": True})
                     await send({"type": "http.response.body", "body": b""})
 
@@ -591,6 +771,7 @@ class OpenAIProxyDispatcher:
 
                     try:
                         parsed = json.loads(full_body)
+                        probe.feed_json(parsed)
                         input_tokens, output_tokens, total_tokens = _parse_usage(parsed)
                         response_body = parsed
                     except (json.JSONDecodeError, AttributeError):
@@ -607,6 +788,7 @@ class OpenAIProxyDispatcher:
             # here regardless of status: a connection error never billed
             # anything, and the whole pre-flight claim must be refunded.
             billed_tokens = 0
+            billed_nano_usd = 0
             if status is not None and status < 400:
                 billed_tokens = _tokens_to_bill(
                     input_tokens=input_tokens,
@@ -615,12 +797,19 @@ class OpenAIProxyDispatcher:
                     req_body=req_body,
                     response_body=response_body,
                 )
+                billed_nano_usd = _cost_to_bill(
+                    endpoint=usage_endpoint,
+                    billed_tokens=billed_tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    response_body=response_body,
+                )
 
             try:
                 await settle_reserved_tokens(
                     user,
-                    reserved_tokens,
-                    billed_tokens if (status is not None and status < 400) else None,
+                    reservation,
+                    billed_nano_usd if (status is not None and status < 400) else None,
                 )
             except Exception:
                 logger.exception(
@@ -636,6 +825,7 @@ class OpenAIProxyDispatcher:
                     path=path,
                     method=method,
                     model=model,
+                    endpoint=usage_endpoint,
                     streaming=is_streaming,
                     request_body=req_body,
                     response_body=response_body,
@@ -646,6 +836,7 @@ class OpenAIProxyDispatcher:
                     outcome="success" if status < 400 else "error",
                     latency_ms=latency_ms,
                     billed_tokens=billed_tokens,
+                    billed_nano_usd=billed_nano_usd,
                 )
 
     @staticmethod
@@ -668,6 +859,49 @@ class OpenAIProxyDispatcher:
             },
         }).encode()
         await send({"type": "http.response.start", "status": 429, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    async def _send_rate_limited(send, detail: dict, retry_after_s: int) -> None:
+        """429 in the OpenAI envelope, so the SDK honours Retry-After and retries.
+
+        *detail* is ``{"code", "message"}``: ``rate_limited`` from the
+        per-user limiter, ``endpoint_rate_limited`` from the model endpoint's
+        rate limit window (nothing was sent upstream).
+        """
+        headers = [
+            [b"content-type", b"application/json"],
+            [b"x-should-retry", b"true"],
+            [b"retry-after", str(retry_after_s).encode()],
+        ]
+        body = json.dumps({
+            "detail": detail,
+            "error": {
+                "message": detail["message"],
+                "type": "rate_limit_error",
+                "code": detail["code"],
+                "param": None,
+            },
+        }).encode()
+        await send({"type": "http.response.start", "status": 429, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    @staticmethod
+    async def _send_limiter_unavailable(send) -> None:
+        headers = [
+            [b"content-type", b"application/json"],
+            [b"x-should-retry", b"true"],
+        ]
+        body = json.dumps({
+            "detail": LIMITER_UNAVAILABLE_DETAIL,
+            "error": {
+                "message": LIMITER_UNAVAILABLE_DETAIL["message"],
+                "type": "api_error",
+                "code": LIMITER_UNAVAILABLE_DETAIL["code"],
+                "param": None,
+            },
+        }).encode()
+        await send({"type": "http.response.start", "status": 503, "headers": headers})
         await send({"type": "http.response.body", "body": body})
 
     @staticmethod

@@ -1,0 +1,772 @@
+{
+  "fetched_at": "2026-12-01T18:12:43Z",
+  "providers": {
+    "claude": {
+      "claude-fable-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Fable 5",
+        "input_cost_per_mtok": 10,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 50,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-fable-5-1": {
+        "context_window": 1000000,
+        "display_name": "Claude Fable 5.1",
+        "input_cost_per_mtok": 10,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 50,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-fable-5-2": {
+        "context_window": 1000000,
+        "display_name": "Claude Fable 5.2",
+        "input_cost_per_mtok": 8,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 40,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-haiku-4-5": {
+        "context_window": 200000,
+        "display_name": "Claude Haiku 4.5 (latest)",
+        "input_cost_per_mtok": 1,
+        "max_output_tokens": 64000,
+        "output_cost_per_mtok": 5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-haiku-4-5-20251001": {
+        "context_window": 200000,
+        "display_name": "Claude Haiku 4.5",
+        "input_cost_per_mtok": 1,
+        "max_output_tokens": 64000,
+        "output_cost_per_mtok": 5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-haiku-5-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Haiku 5.5",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 0.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-4-5": {
+        "context_window": 200000,
+        "display_name": "Claude Opus 4.5 (latest)",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 64000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-4-5-20251101": {
+        "context_window": 200000,
+        "display_name": "Claude Opus 4.5",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 64000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-4-6": {
+        "context_window": 1000000,
+        "display_name": "Claude Opus 4.6",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-4-7": {
+        "context_window": 1000000,
+        "display_name": "Claude Opus 4.7",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-4-8": {
+        "context_window": 1000000,
+        "display_name": "Claude Opus 4.8",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Opus 5",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-opus-5-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Opus 5.5",
+        "input_cost_per_mtok": 4,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 20,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-sonnet-4-6": {
+        "context_window": 1000000,
+        "display_name": "Claude Sonnet 4.6",
+        "input_cost_per_mtok": 3,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 15,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-sonnet-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Sonnet 5",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "claude-sonnet-5-5": {
+        "context_window": 1000000,
+        "display_name": "Claude Sonnet 5.5",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      }
+    },
+    "mistral": {
+      "codestral-2508": {
+        "context_window": 256000,
+        "display_name": "Codestral 25.08",
+        "input_cost_per_mtok": 0.3,
+        "max_output_tokens": 8192,
+        "output_cost_per_mtok": 0.9,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": false
+      },
+      "codestral-latest": {
+        "context_window": 256000,
+        "display_name": "Codestral (latest)",
+        "input_cost_per_mtok": 0.3,
+        "max_output_tokens": 4096,
+        "output_cost_per_mtok": 0.9,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": false
+      },
+      "deepseek-v4-1-flash-1017": {
+        "context_window": 1048576,
+        "display_name": "DeepSeek V4.1 Flash 1017",
+        "input_cost_per_mtok": 0.3,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 1.2,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "magistral-medium-latest": {
+        "context_window": 262144,
+        "display_name": "Magistral Medium (latest)",
+        "input_cost_per_mtok": 1.5,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 7.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-14b-2512": {
+        "context_window": 262144,
+        "display_name": "Ministral 3 14B",
+        "input_cost_per_mtok": 0.2,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 0.2,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-14b-latest": {
+        "context_window": 262144,
+        "display_name": "Ministral 3 14B (latest)",
+        "input_cost_per_mtok": 0.2,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 0.2,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-3b-2512": {
+        "context_window": 131072,
+        "display_name": "Ministral 3 3B",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 131072,
+        "output_cost_per_mtok": 0.1,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-3b-latest": {
+        "context_window": 131072,
+        "display_name": "Ministral 3 3B (latest)",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 131072,
+        "output_cost_per_mtok": 0.1,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-8b-2512": {
+        "context_window": 262144,
+        "display_name": "Ministral 3 8B",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 0.15,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "ministral-8b-latest": {
+        "context_window": 262144,
+        "display_name": "Ministral 3 8B (latest)",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 0.15,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-large-2512": {
+        "context_window": 262144,
+        "display_name": "Mistral Large 3",
+        "input_cost_per_mtok": 0.5,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 1.5,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-large-4": {
+        "context_window": 1048576,
+        "display_name": "Mistral Large 4",
+        "input_cost_per_mtok": 0.7,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 2.1,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-large-latest": {
+        "context_window": 1048576,
+        "display_name": "Mistral Large (latest)",
+        "input_cost_per_mtok": 0.7,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 2.1,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-medium-2604": {
+        "context_window": 262144,
+        "display_name": "Mistral Medium 3.5",
+        "input_cost_per_mtok": 1.5,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 7.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-medium-latest": {
+        "context_window": 262144,
+        "display_name": "Mistral Medium (latest)",
+        "input_cost_per_mtok": 1.5,
+        "max_output_tokens": 262144,
+        "output_cost_per_mtok": 7.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-small-2603": {
+        "context_window": 262144,
+        "display_name": "Mistral Small 4",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 256000,
+        "output_cost_per_mtok": 0.6,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "mistral-small-latest": {
+        "context_window": 262144,
+        "display_name": "Mistral Small (latest)",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 256000,
+        "output_cost_per_mtok": 0.6,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "voxtral-small-2507": {
+        "context_window": 32768,
+        "display_name": "Voxtral Small",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 32000,
+        "output_cost_per_mtok": 0.3,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": false
+      },
+      "voxtral-small-latest": {
+        "context_window": 32768,
+        "display_name": "Voxtral Small (latest)",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 32000,
+        "output_cost_per_mtok": 0.3,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": false
+      },
+      "zai-glm-5-3": {
+        "context_window": 1048576,
+        "display_name": "GLM-5.3",
+        "input_cost_per_mtok": 1.4,
+        "max_output_tokens": 131072,
+        "output_cost_per_mtok": 4.4,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": false
+      },
+      "zai-glm-5-3-flash": {
+        "context_window": 1048576,
+        "display_name": "GLM-5.3-Flash",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 131072,
+        "output_cost_per_mtok": 0.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      }
+    },
+    "openai": {
+      "gpt-4.1": {
+        "context_window": 1047576,
+        "display_name": "GPT-4.1",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 32768,
+        "output_cost_per_mtok": 8,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-4.1-mini": {
+        "context_window": 1047576,
+        "display_name": "GPT-4.1 mini",
+        "input_cost_per_mtok": 0.4,
+        "max_output_tokens": 32768,
+        "output_cost_per_mtok": 1.6,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-4o": {
+        "context_window": 128000,
+        "display_name": "GPT-4o",
+        "input_cost_per_mtok": 2.5,
+        "max_output_tokens": 16384,
+        "output_cost_per_mtok": 10,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-4o-2024-08-06": {
+        "context_window": 128000,
+        "display_name": "GPT-4o (2024-08-06)",
+        "input_cost_per_mtok": 2.5,
+        "max_output_tokens": 16384,
+        "output_cost_per_mtok": 10,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-4o-2024-11-20": {
+        "context_window": 128000,
+        "display_name": "GPT-4o (2024-11-20)",
+        "input_cost_per_mtok": 2.5,
+        "max_output_tokens": 16384,
+        "output_cost_per_mtok": 10,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-4o-mini": {
+        "context_window": 128000,
+        "display_name": "GPT-4o mini",
+        "input_cost_per_mtok": 0.15,
+        "max_output_tokens": 16384,
+        "output_cost_per_mtok": 0.6,
+        "reasoning": false,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5": {
+        "context_window": 400000,
+        "display_name": "GPT-5",
+        "input_cost_per_mtok": 1.25,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5-mini": {
+        "context_window": 400000,
+        "display_name": "GPT-5 Mini",
+        "input_cost_per_mtok": 0.25,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 2,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5-nano": {
+        "context_window": 400000,
+        "display_name": "GPT-5 Nano",
+        "input_cost_per_mtok": 0.05,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 0.4,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5-pro": {
+        "context_window": 400000,
+        "display_name": "GPT-5 Pro",
+        "input_cost_per_mtok": 15,
+        "max_output_tokens": 272000,
+        "output_cost_per_mtok": 120,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.1": {
+        "context_window": 400000,
+        "display_name": "GPT-5.1",
+        "input_cost_per_mtok": 1.25,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.2": {
+        "context_window": 400000,
+        "display_name": "GPT-5.2",
+        "input_cost_per_mtok": 1.75,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 14,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.2-pro": {
+        "context_window": 400000,
+        "display_name": "GPT-5.2 Pro",
+        "input_cost_per_mtok": 21,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 168,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.3-codex": {
+        "context_window": 400000,
+        "display_name": "GPT-5.3 Codex",
+        "input_cost_per_mtok": 1.75,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 14,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.4": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.4",
+        "input_cost_per_mtok": 2.5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 15,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.4-mini": {
+        "context_window": 400000,
+        "display_name": "GPT-5.4 mini",
+        "input_cost_per_mtok": 0.75,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 4.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.4-nano": {
+        "context_window": 400000,
+        "display_name": "GPT-5.4 nano",
+        "input_cost_per_mtok": 0.2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 1.25,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.4-pro": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.4 Pro",
+        "input_cost_per_mtok": 30,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 180,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.5": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.5",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 30,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.5-pro": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.5 Pro",
+        "input_cost_per_mtok": 30,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 180,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.6": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.6",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 30,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.6-luna": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.6 Luna",
+        "input_cost_per_mtok": 0.2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 1.2,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.6-sol": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.6 Sol",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 30,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-5.6-terra": {
+        "context_window": 1050000,
+        "display_name": "GPT-5.6 Terra",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 12,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6-astra": {
+        "context_window": 1050000,
+        "display_name": "GPT-6 Astra",
+        "input_cost_per_mtok": 10,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 50,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6-astra-healthcare": {
+        "context_window": 1050000,
+        "display_name": "GPT-6 Astra Healthcare",
+        "input_cost_per_mtok": 10,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 50,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6-luna": {
+        "context_window": 1050000,
+        "display_name": "GPT-6 Luna",
+        "input_cost_per_mtok": 0.1,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 0.5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6-sol": {
+        "context_window": 1050000,
+        "display_name": "GPT-6 Sol",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.1-sol": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.1 Sol",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.1-sol-healthcare": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.1 Sol Healthcare",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.1-terra": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.1 Terra",
+        "input_cost_per_mtok": 1,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 5,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.2-astra": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.2 Astra",
+        "input_cost_per_mtok": 8,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 40,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.2-astra-healthcare": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.2 Astra Healthcare",
+        "input_cost_per_mtok": 8,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 40,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.2-sol": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.2 Sol",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-6.2-sol-healthcare": {
+        "context_window": 1050000,
+        "display_name": "GPT-6.2 Sol Healthcare",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 10,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-daybreak-blue-latest": {
+        "context_window": 1050000,
+        "display_name": "Daybreak Blue",
+        "input_cost_per_mtok": 5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 30,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "gpt-daybreak-red-latest": {
+        "context_window": 400000,
+        "display_name": "Daybreak Red",
+        "input_cost_per_mtok": 12.5,
+        "max_output_tokens": 128000,
+        "output_cost_per_mtok": 75,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "o3": {
+        "context_window": 200000,
+        "display_name": "o3",
+        "input_cost_per_mtok": 2,
+        "max_output_tokens": 100000,
+        "output_cost_per_mtok": 8,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      },
+      "o3-pro": {
+        "context_window": 200000,
+        "display_name": "o3-pro",
+        "input_cost_per_mtok": 20,
+        "max_output_tokens": 100000,
+        "output_cost_per_mtok": 80,
+        "reasoning": true,
+        "tool_call": true,
+        "vision": true
+      }
+    }
+  },
+  "source": "https://models.dev/api.json"
+}

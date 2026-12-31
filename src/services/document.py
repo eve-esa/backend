@@ -18,10 +18,7 @@ from src.core.vector_store_manager import VectorStoreManager
 from src.utils.helpers import save_upload_file_to_temp
 from src.utils.file_parser import FileParser
 from src.schemas.documents import (
-    RetrieveRequest,
-    DeleteRequest,
     AddDocumentRequest,
-    UpdateDocumentRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,6 +98,8 @@ class DocumentService:
         metadata_urls: Optional[List[str] | str] = None,
         metadata_names: Optional[List[str] | str] = None,
         document_ids: Optional[List[str]] = None,
+        max_chunks: Optional[int] = None,
+        qdrant_timeout_s: Optional[float] = None,
     ) -> DocumentResult:
         """
         Add documents to a collection.
@@ -113,6 +112,10 @@ class DocumentService:
             metadata_urls: Optional metadata URLs
             metadata_names: Optional metadata names
             document_ids: Optional Mongo document IDs aligned with ``files``
+            max_chunks: Refuse the whole batch, before any embedding, when
+                all files together split into more chunks than this
+            qdrant_timeout_s: HTTP timeout of the Qdrant writes, for a caller
+                with a deadline; a client of its own, never the shared one
 
         Returns:
             DocumentResult: Result of the operation
@@ -130,13 +133,20 @@ class DocumentService:
             processed_names = self._process_metadata(metadata_names, len(files))
 
             # Initialize components
-            vector_store = self._get_vector_store_manager(request.embeddings_model)
+            if qdrant_timeout_s is None:
+                vector_store = self._get_vector_store_manager(request.embeddings_model)
+            else:
+                vector_store = VectorStoreManager(
+                    embeddings_model=request.embeddings_model,
+                    qdrant_timeout_s=qdrant_timeout_s,
+                )
             text_splitter = RecursiveCharacterTextSplitter(
                 chunk_size=request.chunk_size, chunk_overlap=request.chunk_overlap
             )
 
             all_documents = []
             ingested_document_ids: List[str] = []
+            chunk_counts: Dict[str, int] = {}
             ingested_file_count = 0
             aligned_ids = list(document_ids or [])
             if len(aligned_ids) < len(files):
@@ -175,10 +185,20 @@ class DocumentService:
                 if not split_docs:
                     logger.warning(f"No chunks produced from {file.filename}")
                     continue
+                if max_chunks and len(all_documents) + len(split_docs) > max_chunks:
+                    return DocumentResult(
+                        success=False,
+                        message="too_many_chunks",
+                        data={
+                            "collection": collection_id,
+                            "chunk_count": len(all_documents) + len(split_docs),
+                        },
+                    )
                 all_documents.extend(split_docs)
                 ingested_file_count += 1
                 if document_id:
                     ingested_document_ids.append(document_id)
+                    chunk_counts[document_id] = len(split_docs)
                 logger.info(f"Processed {len(split_docs)} chunks from {file.filename}")
 
             # Handle results
@@ -217,6 +237,7 @@ class DocumentService:
                         "chunk_count": len(valid_documents),
                         "file_count": ingested_file_count,
                         "ingested_document_ids": ingested_document_ids,
+                        "chunk_counts": chunk_counts,
                     },
                 )
 
@@ -242,154 +263,3 @@ class DocumentService:
                         os.unlink(temp_path)
                 except Exception as e:
                     logger.error(f"Failed to remove temp file {temp_path}: {str(e)}")
-
-    async def retrieve_documents(
-        self, collection_name: str, request: RetrieveRequest
-    ) -> DocumentResult:
-        """
-        Retrieve documents from a collection based on a query.
-
-        Args:
-            collection_name: Name of the collection
-            request: Retrieve request with query parameters
-
-        Returns:
-            DocumentResult: Result with retrieved documents
-        """
-        try:
-            vector_store = self._get_vector_store_manager(request.embeddings_model)
-            results = await vector_store.retrieve_documents_from_query(
-                collection_names=[collection_name],
-                query=request.query,
-                k=request.k,
-                score_threshold=request.score_threshold,
-                embeddings_model=request.embeddings_model,
-            )
-
-            if not results:
-                return DocumentResult(
-                    success=False,
-                    message="No documents found",
-                    data={"collection": collection_name, "results": []},
-                )
-
-            return DocumentResult(
-                success=True,
-                message="Documents retrieved successfully",
-                data={
-                    "collection": collection_name,
-                    "results": results,
-                    "count": len(results),
-                },
-            )
-
-        except Exception as e:
-            logger.error(f"Error retrieving documents: {str(e)}", exc_info=True)
-            return DocumentResult(
-                success=False,
-                message="Error retrieving documents",
-                error=str(e),
-                data={"collection": collection_name},
-            )
-
-    async def delete_documents(
-        self, collection_name: str, request: DeleteRequest, user_id: str
-    ) -> DocumentResult:
-        """
-        Delete documents from a collection.
-
-        Args:
-            collection_name: Name of the collection
-            request: Delete request with document list
-
-        Returns:
-            DocumentResult: Result of the deletion operation
-        """
-        try:
-            vector_store = self._get_vector_store_manager(request.embeddings_model)
-            errors = []
-            total_deleted_count = 0
-
-            for source in request.document_list:
-                try:
-                    result = vector_store.delete_private_docs(
-                        user_id=user_id,
-                        collection_id=collection_name,
-                        metadata={"metadata.source_name": source},
-                    )
-                    # Get the actual number of documents deleted
-                    deleted_count = getattr(result, "deleted", 0)
-                    total_deleted_count += deleted_count
-                    logger.info(
-                        f"Deleted {deleted_count} documents for source '{source}'"
-                    )
-                except Exception as e:
-                    errors.append(f"Failed to delete document {source}: {str(e)}")
-
-            if errors:
-                return DocumentResult(
-                    success=False,
-                    message="Some documents could not be deleted",
-                    error="; ".join(errors),
-                    data={
-                        "collection": collection_name,
-                        "deleted_count": total_deleted_count,
-                        "total_requested": len(request.document_list),
-                        "errors": errors,
-                    },
-                )
-
-            return DocumentResult(
-                success=True,
-                message="Documents deleted successfully",
-                data={
-                    "collection": collection_name,
-                    "deleted_documents": request.document_list,
-                    "deleted_count": total_deleted_count,
-                },
-            )
-
-        except Exception as e:
-            logger.error(f"Error deleting documents: {str(e)}", exc_info=True)
-            return DocumentResult(
-                success=False,
-                message="Error deleting documents",
-                error=str(e),
-                data={"collection": collection_name},
-            )
-
-    async def update_documents(
-        self, collection_name: str, request: UpdateDocumentRequest
-    ) -> DocumentResult:
-        """
-        Update document metadata in a collection.
-
-        Args:
-            collection_name: Name of the collection
-            request: Update request with new metadata
-
-        Returns:
-            DocumentResult: Result of the update operation
-        """
-        try:
-            vector_store = self._get_vector_store_manager(request.embeddings_model)
-
-            # This would need to be implemented in VectorStoreManager
-            # For now, return a placeholder result
-            return DocumentResult(
-                success=True,
-                message="Document update functionality not yet implemented",
-                data={
-                    "collection": collection_name,
-                    "source_name": request.source_name,
-                },
-            )
-
-        except Exception as e:
-            logger.error(f"Error updating documents: {str(e)}", exc_info=True)
-            return DocumentResult(
-                success=False,
-                message="Error updating documents",
-                error=str(e),
-                data={"collection": collection_name},
-            )

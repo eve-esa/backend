@@ -10,8 +10,13 @@ Same pattern as ``artifact_context.py``.
 
 import contextlib
 import contextvars
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from src.services.sources.citations import SourceRegistry
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -23,11 +28,15 @@ class RetrievalCall:
     ``documents`` are the complete Document-shaped records (id, score,
     payload, ...) as ``extract_document_data`` builds them; ``latencies`` is the
     ``latencies`` object the /retrieve endpoint returned, if any.
+    ``collections`` holds the collection arguments the tool actually received,
+    after the runner put the UI selection and the conversation collection in;
+    the model's own tool call in the trace does not show them.
     """
 
     tool_name: str
     documents: List[Dict[str, Any]] = field(default_factory=list)
     latencies: Dict[str, Any] = field(default_factory=dict)
+    collections: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -39,6 +48,11 @@ class RetrievalRequestContext:
     """
 
     calls: List[RetrievalCall] = field(default_factory=list)
+    # Set by a streamed run with FEATURE_INLINE_CITATIONS, the only path that
+    # rewrites the handles; ``sources`` then holds the Sources of this run and
+    # the handles the model saw them under.
+    cite: bool = False
+    sources: SourceRegistry = field(default_factory=SourceRegistry)
 
     @property
     def documents(self) -> List[Dict[str, Any]]:
@@ -75,8 +89,16 @@ def get_retrieval_context() -> Optional[RetrievalRequestContext]:
 
 
 def reset_retrieval_context(token: contextvars.Token) -> None:
-    """Reset the contextvar to its state before the matching ``set_retrieval_context``."""
-    _retrieval_context.reset(token)
+    """Reset the contextvar to its state before the matching ``set_retrieval_context``.
+
+    A generator closed from another task (the event loop finalising one that was
+    never closed) runs this in a different Context: there is nothing to reset
+    there, and raising would skip the rest of the caller's cleanup.
+    """
+    try:
+        _retrieval_context.reset(token)
+    except ValueError:
+        logger.debug("retrieval_context reset skipped: token from another Context")
 
 
 @contextlib.contextmanager

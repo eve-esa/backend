@@ -22,6 +22,7 @@ try:
 except Exception:  # pragma: no cover - defensive: langchain may move the class
     pass
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
@@ -154,3 +155,96 @@ async def async_client():
         transport=ASGITransport(app=app), base_url="http://test"
     ) as ac:
         yield ac
+
+
+@pytest.fixture(autouse=True)
+def artifact_cleanup_storage(monkeypatch):
+    """Keep the conversation delete cascade off real S3.
+
+    Every DELETE /conversations/{id} now lists the tool-result prefix. A test
+    that wants to see the objects patches the same name with its own fake.
+    """
+    from tests.utils.fake_storage import FakeStorage
+
+    monkeypatch.setattr(
+        "src.services.artifact_cleanup.storage_service", FakeStorage()
+    )
+
+
+@pytest.fixture(autouse=True)
+def artifact_uploads_on(monkeypatch):
+    """Open POST /artifacts for the suite: it defaults to off in src/config.py.
+
+    The flag tests switch it off again with the same monkeypatch.
+    """
+    monkeypatch.setattr("src.config.FEATURE_ARTIFACT_UPLOADS", True)
+
+
+@pytest.fixture(autouse=True)
+def sandbox_store():
+    """Give every test its own in-process sandbox map.
+
+    CI sets ``REDIS_URL``. A test that starts a sandbox must not write the
+    shared map, and must not see a sandbox a previous test left there.
+    """
+    from src.services.agents.core.sandbox_pool import (
+        MemorySandboxStore,
+        override_sandbox_store,
+        reset_sandbox_store,
+    )
+
+    store = MemorySandboxStore()
+    token = override_sandbox_store(store)
+    try:
+        yield store
+    finally:
+        reset_sandbox_store(token)
+
+
+@pytest.fixture(autouse=True)
+def _per_process_endpoint_breaker(monkeypatch):
+    """Keep every LLMManager on its own breaker, test by test.
+
+    CI and the compose stack set REDIS_URL, so a circuit one test opens would
+    reach the next through the live Redis. Set per test, not once at import:
+    tests/test_config.py reloads src.config, which re-reads the switch from the
+    environment. The shared path is tested with a stub in test_llm_health.py.
+    """
+    import src.config
+
+    monkeypatch.setattr(src.config, "ENDPOINT_BREAKER_SHARED", False)
+
+
+@pytest.fixture(scope="session")
+def genai_otel():
+    """One provider and one OpenLLMetry instrumentation for the whole run.
+
+    Production instruments once per worker. OpenLLMetry 0.62 does not survive
+    uninstrument then instrument in one process: callbacks keep going to the
+    first handler and its (by then shut down) provider. So every module that
+    needs real LangChain and LangGraph spans shares this one and clears the
+    exporter per test. Nothing global is registered: a test hands the provider
+    to the context helpers through ``observability._state``.
+    """
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from src import observability
+
+    content_switch = os.environ.get("TRACELOOP_TRACE_CONTENT")
+    exporter = InMemorySpanExporter()
+    provider = observability.build_tracer_provider(exporter, batch=False)
+    assert observability.instrument_genai(provider) is True
+    # instrument_genai writes the content switch; the tests set their own.
+    if content_switch is None:
+        os.environ.pop("TRACELOOP_TRACE_CONTENT", None)
+    else:
+        os.environ["TRACELOOP_TRACE_CONTENT"] = content_switch
+    try:
+        yield SimpleNamespace(exporter=exporter, provider=provider)
+    finally:
+        observability.uninstrument_genai()
+        provider.shutdown()
